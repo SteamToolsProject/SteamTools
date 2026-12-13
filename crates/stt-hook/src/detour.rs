@@ -14,7 +14,6 @@ use crate::error::{HookError, Result};
 const PATCH_LEN: usize = 12; // mov rax, imm64; jmp rax
 const MAX_STEAL: usize = 32;
 
-/// 写在目标 prologue 上的 64 位绝对跳转.
 #[derive(Debug)]
 pub struct InlineHook {
     target: *mut u8,
@@ -111,10 +110,7 @@ impl Drop for InlineHook {
     }
 }
 
-/// 带 trampoline 的 detour: detour 内可调用 `trampoline()` 执行原函数.
-///
-/// `steal_len` 须覆盖完整指令 (调用方保证边界); 目标处写 12 字节 jmp,
-/// 若 steal_len > 12 则多余字节填 nop.
+/// 带 trampoline 的 detour, detour 里可调用 `trampoline()` 执行原函数.
 #[derive(Debug)]
 pub struct TrampolineHook {
     target: *mut u8,
@@ -125,9 +121,7 @@ pub struct TrampolineHook {
     installed: bool,
 }
 
-// SAFETY: 两个裸指针都指向本进程内的固定地址 (目标函数入口与 VirtualAlloc 的
-// trampoline 页), 不随线程变化, 也不被本类型跨线程解引用 — attach/detach 都是
-// `unsafe fn`, 由调用方保证同一时刻只有一个所有者. 因此把所有权移到别的线程是安全的.
+// SAFETY: 指针都在本进程内固定, 不跨线程解引用; attach/detach 是 `unsafe fn`, 由调用方保证单一所有者.
 unsafe impl Send for TrampolineHook {}
 
 impl TrampolineHook {
@@ -164,8 +158,7 @@ impl TrampolineHook {
         let mut original = [0u8; MAX_STEAL];
         ptr::copy_nonoverlapping(target, original.as_mut_ptr(), steal_len);
 
-        // detour 里用 CALL 进 trampoline 时多压 8 字节返回地址.
-        // 序言若含 mov rax,rsp / mov [rsp+disp], … 必须按 +8 修正, 否则写穿栈必崩.
+        // CALL 进 trampoline 多压 8 字节, [rsp+disp] 和 [rax+disp] 的偏移都要 +8, 否则写穿栈.
         let mut stolen = original;
         fixup_stolen_for_call_frame(&mut stolen[..steal_len]);
 
@@ -271,11 +264,7 @@ fn abs_jmp_patch(dest: u64) -> [u8; PATCH_LEN] {
     patch
 }
 
-/// 把「原函数入口」序言改成适合「从 detour CALL 进来」的栈布局.
-///
-/// 原入口: `[rsp]=返回调用方, [rsp+8]=home rcx, …`
-/// CALL trampoline 后: `[rsp]=返回 detour, [rsp+8]=返回调用方, [rsp+10h]=home rcx, …`
-/// 故所有 `[rsp+d]` / `mov rax,rsp` 之后的 `[rax+d]` 的 d 都要 +8.
+/// CALL 进 trampoline 后栈多压 8 字节, 把 `[rsp+d]` 和 `[rax+d]` 的 d 都 +8.
 fn fixup_stolen_for_call_frame(code: &mut [u8]) {
     let mut i = 0;
     let mut rax_is_rsp = false;
@@ -286,7 +275,7 @@ fn fixup_stolen_for_call_frame(code: &mut [u8]) {
             i += 3;
             continue;
         }
-        // mov [rsp+disp8], r64: 48 89 xx 24 dd  (ModRM: mod=01, r/m=100, SIB=0x24)
+        // mov [rsp+disp8], r64: 48 89 xx 24 dd (ModRM: mod=01, r/m=100, SIB=0x24)
         if i + 4 < code.len()
             && code[i] == 0x48
             && code[i + 1] == 0x89
@@ -324,7 +313,7 @@ fn fixup_stolen_for_call_frame(code: &mut [u8]) {
             i += 4;
             continue;
         }
-        // push r64: 50-57 或 41 50-57 — 之后仍可能用 rsp, 但 rax 不再等于入口 rsp
+        // push r64: 50-57 或 41 50-57, 之后 rax 不再等于入口 rsp
         if code[i] >= 0x50 && code[i] <= 0x57 {
             rax_is_rsp = false;
             i += 1;
@@ -352,7 +341,6 @@ mod fixup_tests {
 
     #[test]
     fn fixes_check_app_ownership_style_prologue() {
-        // mov rax,rsp; mov [rax+10h],edx; mov [rax+8],rcx; push rbp; push rbx
         let mut code = [
             0x48, 0x8B, 0xC4, // mov rax, rsp
             0x89, 0x50, 0x10, // mov [rax+10h], edx
@@ -367,11 +355,10 @@ mod fixup_tests {
 
     #[test]
     fn fixes_get_package_info_style_prologue() {
-        // mov [rsp+18h],rbx; mov [rsp+10h],edx; push rbp; push rsi; push rdi; sub rsp,20h
         let mut code = [
             0x48, 0x89, 0x5C, 0x24, 0x18, // mov [rsp+18h], rbx
             0x89, 0x54, 0x24, 0x10, // mov [rsp+10h], edx
-            0x55, 0x56, 0x57, // pushes
+            0x55, 0x56, 0x57, // push rbp/rsi/rdi
             0x48, 0x83, 0xEC, 0x20, // sub rsp, 20h
         ];
         fixup_stolen_for_call_frame(&mut code);

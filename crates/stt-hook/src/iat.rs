@@ -1,7 +1,4 @@
 //! IAT hook: 改导入表里的函数指针, 不打 prologue.
-//!
-//! 适合 hook 由导入表调用的 API (如 steam.exe 的 `CreateProcessW`): 无需反汇编
-//! 猜指令边界, 版本无关, 卸载时把原指针写回即可.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -34,8 +31,6 @@ pub struct IatHook {
 unsafe impl Send for IatHook {}
 
 impl IatHook {
-    /// 在 `module_base` 的导入表里找出所有指向 `target` 的槽.
-    ///
     /// # Safety
     /// `module_base` 须为本进程已加载模块的基址; `target`/`detour` 非空且可调用.
     pub unsafe fn new(
@@ -66,8 +61,6 @@ impl IatHook {
         self.installed
     }
 
-    /// 把命中的槽全部改成 detour.
-    ///
     /// # Safety
     /// 调用后目标 API 的所有导入调用都会走 detour; detour 须与原型 ABI 一致.
     pub unsafe fn attach(&mut self) -> Result<()> {
@@ -81,8 +74,6 @@ impl IatHook {
         Ok(())
     }
 
-    /// 把槽写回原函数指针.
-    ///
     /// # Safety
     /// 同 `attach`.
     pub unsafe fn detach(&mut self) -> Result<()> {
@@ -114,7 +105,6 @@ impl std::fmt::Debug for IatHook {
     }
 }
 
-/// 改单个 IAT 槽 (先解保护, 写完刷指令缓存).
 unsafe fn write_slot(slot: *mut *const c_void, value: *const c_void) -> Result<()> {
     let mut old = PAGE_PROTECTION_FLAGS(0);
     VirtualProtect(
@@ -139,7 +129,6 @@ unsafe fn write_slot(slot: *mut *const c_void, value: *const c_void) -> Result<(
     Ok(())
 }
 
-/// 走导入描述符, 收集所有当前值等于 `target` 的 IAT 槽.
 unsafe fn find_iat_slots(base: *const u8, target: *const c_void) -> Vec<*mut *const c_void> {
     let mut slots = Vec::new();
     let e_lfanew = ptr::read_unaligned(base.add(DOS_E_LFANEW).cast::<u32>()) as usize;

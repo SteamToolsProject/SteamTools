@@ -40,7 +40,6 @@ unsafe extern "C" fn stt_hook_probe_detour(x: u32) -> u32 {
     x.wrapping_add(100)
 }
 
-/// 安装 -> 调用 -> 卸载本地 probe; 返回 detour 见到的调用次数.
 pub fn run_harmless_self_test() -> Result<u32> {
     let _guard = SELF_TEST_LOCK
         .lock()
@@ -80,23 +79,18 @@ pub fn run_harmless_self_test() -> Result<u32> {
     Ok(n)
 }
 
-/// 手写 x64 序言 (与 CHTMLWindow ctor 同布局 17 字节) + 返回 x+1.
-/// 验证 TrampolineHook steal=17 能正确回跳.
+/// 手写 17 字节序言, 验证 steal=17 能正确回跳.
 pub fn run_trampoline_self_test() -> Result<u32> {
     let _guard = SELF_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    // 序言 17 字节 (与 steamui ctor 对齐):
-    // mov [rsp+8], rbx; mov [rsp+10h], rsi; push rdi; sub rsp, 20h; xor edi, edi
-    // 然后: mov eax, ecx; inc eax; add rsp,20h; pop rdi; restore rbx/rsi; ret
-    // 中间 xor edi,edi 仅为占位对齐 steal 边界, 不影响返回值.
     let code: &[u8] = &[
         0x48, 0x89, 0x5C, 0x24, 0x08, // mov [rsp+8], rbx
         0x48, 0x89, 0x74, 0x24, 0x10, // mov [rsp+10h], rsi
         0x57, // push rdi
         0x48, 0x83, 0xEC, 0x20, // sub rsp, 20h
-        0x33, 0xFF, // xor edi, edi   <-- steal 17 落在此指令后
+        0x33, 0xFF, // xor edi, edi, steal 17 到此结束
         0x8B, 0xC1, // mov eax, ecx
         0xFF, 0xC0, // inc eax
         0x48, 0x83, 0xC4, 0x20, // add rsp, 20h
@@ -187,10 +181,7 @@ pub fn run_trampoline_self_test() -> Result<u32> {
     Ok(n)
 }
 
-/// IAT 往返自测: 把本模块导入的 `GetTickCount` 换成 detour, 调用后卸掉.
-///
-/// detour 返回固定哨兵值以证明"走的是 detour 而非原函数"; 卸载后再调必须落回
-/// kernel32 原实现. 与生产要 hook 的 `CreateProcessW` 走完全一样的 IAT 机制.
+/// IAT 往返自测: 把 `GetTickCount` 换成 detour, 卸掉后应落回原实现.
 pub fn run_iat_self_test() -> Result<u32> {
     use windows::core::s;
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
