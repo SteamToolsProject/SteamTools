@@ -11,7 +11,6 @@ pub struct ManifestOverride {
     pub size: u64,
 }
 
-/// 目录源 (或 Lua/TOML 应用) 得到的结构化结果.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogBundle {
     pub apps: Vec<AppId>,
