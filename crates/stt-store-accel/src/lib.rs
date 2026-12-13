@@ -46,7 +46,7 @@ const MAX_PROBE_HEADER_BYTES: usize = 8 * 1024;
 const LOOP_SLEEP: Duration = Duration::from_millis(20);
 static DNS_QUERY_ID: AtomicU16 = AtomicU16::new(1);
 
-/// 本进程共享的 stop 端点 token, run 时生成; host 与 DLL 同进程, request_stop 直接读取.
+/// 本进程共享的 stop token, run 时生成; host 与 DLL 同进程, 直接读取.
 static STOP_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Debug, Error)]
@@ -136,7 +136,7 @@ impl TryFrom<&StoreAccelSection> for HelperConfig {
     }
 }
 
-/// 在线程中运行 DLL 内的商店访问代理. 监听成功后才改 Windows PAC 设置.
+/// 监听成功后才改 Windows PAC 设置.
 pub fn run(steam_root: &Path, stop: Arc<AtomicBool>) -> Result<()> {
     let host = HostConfig::load_from_steam_root(steam_root)?;
     let config = HelperConfig::try_from(&host.store_accel)?;
@@ -162,7 +162,6 @@ pub fn run(steam_root: &Path, stop: Arc<AtomicBool>) -> Result<()> {
     }
 }
 
-/// 生成 16 字节随机 token 的 32 位小写十六进制字符串.
 fn generate_stop_token() -> Result<String> {
     let mut bytes = [0_u8; 16];
     let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
@@ -181,7 +180,7 @@ fn generate_stop_token() -> Result<String> {
     Ok(token)
 }
 
-/// 向当前 DLL 内运行时发送本机停止请求. 失败不会改任何系统设置.
+/// 向本机运行时发送停止请求; 失败不会改系统设置.
 pub fn request_stop(port: u16) -> Result<()> {
     let token = STOP_TOKEN
         .lock()
@@ -508,7 +507,6 @@ fn bearer_token(header: &[u8]) -> Option<&str> {
     None
 }
 
-/// 校验 stop 请求凭证: 缺失或与当前 token 不一致都拒绝.
 fn authorized(credential: Option<&str>, token: &str) -> bool {
     credential.is_some_and(|credential| credential == token)
 }
@@ -1375,7 +1373,7 @@ fn parse_dns_response(
         return Err(StoreAccelError::Dns("解析器返回错误".into()));
     }
     if flags & 0x0200 != 0 {
-        // R8: 截断的响应只含部分记录, 直接丢弃不缓存.
+        // 截断的响应只含部分记录, 直接丢弃不缓存.
         return Err(StoreAccelError::Dns("响应被截断 (TC 位)".into()));
     }
     let questions = usize::from(u16::from_be_bytes([response[4], response[5]]));
@@ -1385,7 +1383,7 @@ fn parse_dns_response(
     }
     let host_key = host.trim_end_matches('.').to_ascii_lowercase();
     let mut cursor = 12;
-    // M5: question 段必须与发出的查询一致, 防伪造/串台响应.
+    // question 段必须与发出的查询一致, 防伪造和串台响应.
     let question_name = read_dns_name(response, &mut cursor)?;
     if question_name.trim_end_matches('.') != host_key {
         return Err(StoreAccelError::Dns("question 域名与查询不一致".into()));
@@ -1396,7 +1394,7 @@ fn parse_dns_response(
         return Err(StoreAccelError::Dns("question 记录类型不匹配".into()));
     }
 
-    // M5: 每条 answer 的 owner 必须为查询 host, 或本响应先前 CNAME 的目标.
+    // 每条 answer 的 owner 必须为查询 host, 或本响应先前 CNAME 的目标.
     let mut acceptable_names = vec![host_key];
     let mut addresses = Vec::new();
     let mut min_ttl = None;
@@ -1453,7 +1451,7 @@ fn parse_dns_response(
     })
 }
 
-/// 解析 DNS 名称(支持压缩指针), 返回小写域名; 无指针时游标越过名称, 有指针时仅越过指针.
+/// 解析 DNS 名称 (支持压缩指针), 返回小写域名; 有指针时游标只越过指针本身.
 fn read_dns_name(input: &[u8], cursor: &mut usize) -> Result<String> {
     let mut offset = *cursor;
     let mut jumped = false;
@@ -1965,7 +1963,6 @@ mod tests {
         assert_eq!(answer.ttl, Duration::from_secs(60));
     }
 
-    /// 测试用: 把域名编码为未压缩的 DNS 名称.
     fn encode_name(name: &str) -> Vec<u8> {
         let mut out = Vec::new();
         for label in name.trim_end_matches('.').split('.') {
@@ -1976,7 +1973,7 @@ mod tests {
         out
     }
 
-    /// 测试用: 构造一个 question + answer 列表的伪响应 (无压缩, 无附加段).
+    /// 测试用: 无压缩, 无附加段的伪响应.
     fn fake_dns_response(
         id: u16,
         flags: u16,
