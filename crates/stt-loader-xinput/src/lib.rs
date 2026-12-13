@@ -1,7 +1,7 @@
-//! 代理 `xinput1_4.dll`, 在 steam.exe 下加载宿主.
+//! 代理 xinput1_4.dll, 只在 steam.exe 下加载宿主.
 
 #![cfg(windows)]
-// 面向 OS 的导出; 安全性由调用方 (游戏 / Steam) 负责.
+// 导出给系统调用, 参数安全由调用方负责.
 #![allow(clippy::missing_safety_doc)]
 
 use std::ffi::CStr;
@@ -42,7 +42,7 @@ struct RealXInput {
     o108: *mut core::ffi::c_void,
 }
 
-// 只加载一次, 初始化后不再改.
+// 只初始化一次, 之后只读, 可跨线程共享.
 unsafe impl Send for RealXInput {}
 unsafe impl Sync for RealXInput {}
 

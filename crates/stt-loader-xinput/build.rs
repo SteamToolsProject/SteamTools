@@ -1,5 +1,5 @@
-// 导出表写在这里 (与 stt-loader-dwmapi 同思路). 生成临时 .def:
-// MSVC 需要固定 ordinal / NONAME; 纯 /EXPORT 会被 rustc 自动 def 冲掉.
+// 用 .def 固定导出序号和 NONAME.
+// 纯 /EXPORT 会被 rustc 生成的 def 覆盖.
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() != "windows" {
