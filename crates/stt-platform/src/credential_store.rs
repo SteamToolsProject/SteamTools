@@ -1,8 +1,4 @@
-//! Steam 本机凭证: HKCU 下 per-app 的 AppTicket / ETicket / SteamID.
-//!
-//! 对齐 OST `OSTPlatform::SteamCredentialStore`:
-//! `Software\Valve\Steam\Apps\<appId>` 的 REG_BINARY / REG_SZ.
-//! 只读写本机注册表, 不落盘, 不进日志正文.
+//! 本机注册表里的 per-app 凭证.
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, WIN32_ERROR};
@@ -67,7 +63,7 @@ fn map_win_error(err: WIN32_ERROR) -> CredentialStatus {
     }
 }
 
-/// 把偶数位 hex 解成字节; 奇数长度时末尾补 `0` (对齐 OST ParseHexByte 循环).
+/// 解 hex 为字节, 奇数长度时末尾补 0.
 pub fn decode_ticket_hex(hex: &str) -> Result<Vec<u8>, CredentialError> {
     let hex = hex.trim();
     if hex.is_empty() {
@@ -198,23 +194,19 @@ fn read_binary(app_id: u32, value_name: &str) -> Result<Vec<u8>, CredentialStatu
     }
 }
 
-/// 写 AppOwnershipTicket (`AppTicket` REG_BINARY).
 pub fn write_app_ticket(app_id: u32, data: &[u8]) -> Result<(), CredentialError> {
     write_binary(app_id, VALUE_APP_TICKET, data)
 }
 
-/// 写 EncryptedAppTicket (`ETicket` REG_BINARY).
 pub fn write_eticket(app_id: u32, data: &[u8]) -> Result<(), CredentialError> {
     write_binary(app_id, VALUE_E_TICKET, data)
 }
 
-/// 从 hex 写 AppTicket (lua `setAppticket`).
 pub fn write_app_ticket_hex(app_id: u32, hex: &str) -> Result<(), CredentialError> {
     let data = decode_ticket_hex(hex)?;
     write_app_ticket(app_id, &data)
 }
 
-/// 从 hex 写 ETicket (lua `setEticket` / `setAppEticket`).
 pub fn write_eticket_hex(app_id: u32, hex: &str) -> Result<(), CredentialError> {
     let data = decode_ticket_hex(hex)?;
     write_eticket(app_id, &data)
@@ -228,7 +220,6 @@ pub fn read_eticket(app_id: u32) -> Result<Vec<u8>, CredentialStatus> {
     read_binary(app_id, VALUE_E_TICKET)
 }
 
-/// 写 per-app SteamID (REG_SZ 十进制).
 pub fn write_steam_id(app_id: u32, steam_id: u64) -> Result<(), CredentialError> {
     if app_id == 0 || steam_id == 0 {
         return Err(CredentialError::InvalidAppId);
@@ -281,7 +272,7 @@ mod tests {
     #[test]
     fn decode_even_and_odd_hex() {
         assert_eq!(decode_ticket_hex("0a0b").unwrap(), vec![0x0a, 0x0b]);
-        // 奇数: 末尾补 0 → nibble 'c' + '0'
+        // 奇数长度末尾补 0.
         assert_eq!(decode_ticket_hex("abc").unwrap(), vec![0xab, 0xc0]);
         assert!(matches!(
             decode_ticket_hex(""),

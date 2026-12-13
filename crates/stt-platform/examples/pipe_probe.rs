@@ -1,11 +1,4 @@
-//! 端到端验证 DevTools pipe: 用**我们自己**构造的 `CreateProcessW` 参数起一个
-//! Chromium, 走继承的 fd 3/4 发一条 CDP 命令并等回复.
-//!
-//! 目的是在碰 Steam 之前就把 CRT fd 块 + 句柄白名单 + STARTUPINFOEX 这条链路验穿.
-//!
-//! ```text
-//! cargo run -p stt-platform --example pipe_probe -- <chromium.exe> <user-data-dir>
-//! ```
+//! 用 fd 3/4 pipe 起 Chromium 并发一条 CDP 命令.
 
 #![cfg(windows)]
 

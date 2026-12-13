@@ -21,14 +21,12 @@ const MAX_HEADERS: usize = 32;
 const MAX_HEADER_CHARS: usize = 16 * 1024;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
-/// transport 允许的 HTTP 方法.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
     Get,
     Post,
 }
 
-/// WinHTTP 四段超时, 单位毫秒.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinHttpTimeouts {
     pub resolve_ms: u32,
@@ -48,14 +46,12 @@ impl Default for WinHttpTimeouts {
     }
 }
 
-/// 单次 GET 的资源限制.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinHttpGetOptions {
     pub timeouts: WinHttpTimeouts,
     pub max_body_bytes: usize,
 }
 
-/// 带可选请求体的 HTTP 请求资源限制.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinHttpRequestOptions {
     pub timeouts: WinHttpTimeouts,
@@ -82,19 +78,15 @@ impl Default for WinHttpGetOptions {
     }
 }
 
-/// HTTP 响应. 非 2xx 也会保留状态码并返回这里.
+/// 非 2xx 也返回这里, 不算错误.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
-    /// `Location` 响应头 (重定向场景用). 没有该头或为空时为 None.
-    ///
-    /// WinHTTP 默认会自动跟随重定向; 我们显式禁用 (REDIRECT_POLICY_NEVER),
-    /// 所以 3xx 的 Location 由调用方自己决定怎么走.
+    /// Location 响应头. 已禁用自动重定向, 由调用方处理.
     pub location: Option<String>,
 }
 
-/// WinHTTP transport 错误.
 #[derive(Debug, thiserror::Error)]
 pub enum HttpError {
     #[error("invalid HTTP URL: {0}")]
@@ -140,13 +132,7 @@ struct ParsedUrl {
     secure: bool,
 }
 
-/// 执行一次受限 GET.
-///
-/// 只接受 HTTP/HTTPS, 禁止重定向和 URL 用户信息, 并在读取过程中强制响应上限.
-///
-/// # Errors
-///
-/// URL 无效、WinHTTP 失败/超时或响应超过上限时返回 [`HttpError`].
+/// 执行一次受限 GET, 禁止重定向和 URL 用户信息.
 pub fn winhttp_get(url: &str, options: WinHttpGetOptions) -> Result<HttpResponse, HttpError> {
     let options = WinHttpRequestOptions {
         timeouts: options.timeouts,
@@ -157,10 +143,6 @@ pub fn winhttp_get(url: &str, options: WinHttpGetOptions) -> Result<HttpResponse
 }
 
 /// 执行一次受限 POST.
-///
-/// # Errors
-///
-/// URL/请求头无效、请求或响应超限、WinHTTP 失败/超时时返回 [`HttpError`].
 pub fn winhttp_post(
     url: &str,
     headers: &[(String, String)],
@@ -170,13 +152,7 @@ pub fn winhttp_post(
     winhttp_request(HttpMethod::Post, url, headers, body, options)
 }
 
-/// 执行一次受限 GET/POST.
-///
-/// 只接受 HTTP/HTTPS, 禁止重定向和 URL 用户信息, 并限制请求头、请求体和响应体.
-///
-/// # Errors
-///
-/// URL/请求头无效、请求或响应超限、WinHTTP 失败/超时时返回 [`HttpError`].
+/// 执行一次受限 GET/POST, 并限制请求头, 请求体和响应体.
 pub fn winhttp_request(
     method: HttpMethod,
     url: &str,
@@ -362,7 +338,7 @@ fn parse_url(url: &str) -> Result<ParsedUrl, HttpError> {
         dwExtraInfoLength: u32::MAX,
         ..URL_COMPONENTS::default()
     };
-    // SAFETY: `wide` 在解析和复制各 component 的整个过程中保持有效.
+    // SAFETY: wide 在解析和复制各 component 的整个过程中保持有效.
     unsafe { WinHttpCrackUrl(&wide, 0, &mut parts) }
         .map_err(|error| map_windows_error("crack_url", error))?;
 
@@ -409,7 +385,7 @@ fn copy_component(pointer: *mut u16, len: u32) -> Result<Vec<u16>, HttpError> {
         return Err(HttpError::InvalidUrl("URL component is missing"));
     }
     let len = usize::try_from(len).map_err(|_| HttpError::InvalidUrl("URL is too long"))?;
-    // SAFETY: WinHttpCrackUrl 返回指向输入 URL 的 component, `len` 由 WinHTTP 给出.
+    // SAFETY: WinHttpCrackUrl 返回指向输入 URL 的 component, len 由 WinHTTP 给出.
     Ok(unsafe { std::slice::from_raw_parts(pointer, len) }.to_vec())
 }
 
@@ -417,7 +393,7 @@ fn query_status(request: *mut c_void) -> Result<u16, HttpError> {
     let mut status = 0u32;
     let mut bytes = size_of::<u32>() as u32;
     let mut index = 0u32;
-    // SAFETY: `request` 在调用期间有效, status/buffer length/index 都指向可写栈变量.
+    // SAFETY: request 在调用期间有效, status/buffer length/index 都指向可写栈变量.
     let result = unsafe {
         WinHttpQueryHeaders(
             request,
@@ -432,11 +408,11 @@ fn query_status(request: *mut c_void) -> Result<u16, HttpError> {
     u16::try_from(status).map_err(|_| HttpError::InvalidUrl("invalid HTTP status code"))
 }
 
-/// 读 `Location` 响应头; 没有该头时返回 None.
+/// 读不到 Location 头时返回 None.
 fn query_location(request: *mut c_void) -> Result<Option<String>, HttpError> {
     let mut buf = [0u16; 2048];
     let mut index = 0u32;
-    // SAFETY: `request` 在调用期间有效, buf/index 都是可写缓冲.
+    // SAFETY: request 在调用期间有效, buf/index 都是可写缓冲.
     let result = unsafe {
         WinHttpQueryHeaders(
             request,
@@ -464,7 +440,7 @@ fn read_body(request: *mut c_void, limit: usize) -> Result<Vec<u8>, HttpError> {
         let requested = remaining_with_sentinel.clamp(1, READ_CHUNK_BYTES);
         let mut chunk = vec![0u8; requested];
         let mut read = 0u32;
-        // SAFETY: `request` 在调用期间有效, chunk/read 都是足够大的可写缓冲.
+        // SAFETY: request 在调用期间有效, chunk/read 都是足够大的可写缓冲.
         let result = unsafe {
             WinHttpReadData(
                 request,

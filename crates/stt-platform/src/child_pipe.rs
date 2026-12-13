@@ -1,12 +1,4 @@
-//! DevTools pipe: 用继承的 fd 3/4 替代 TCP 调试端口.
-//!
-//! Chromium 的 `--remote-debugging-pipe` 从 **fd 3 读、往 fd 4 写** CDP 消息
-//! (`\0` 分隔的裸 JSON, 没有 WebSocket 帧) — 已用本机 Edge 150 端到端实测.
-//! Windows 上 fd≥3 通过 CRT 的 `STARTUPINFOW::lpReserved2` 块继承; libuv/Node
-//! 正是靠这个给 Chromium 传 fd 3/4, Puppeteer 的 pipe 模式即建立在此之上.
-//!
-//! 换成 pipe 之后调试通道没有端口可扫、没有 URL 可连, 只有持有管道那一端的父
-//! 进程能用. 这是 ADR 0010 里的 B 档.
+//! DevTools pipe: 用继承的 fd 3/4 传 CDP 消息.
 
 use std::ffi::c_void;
 use std::io;
@@ -35,25 +27,13 @@ pub const CHILD_WRITE_FD: usize = 4;
 /// fd 表要覆盖 0..=4, 前三个留空.
 const FD_TABLE_LEN: usize = 5;
 
-/// `dwCreationFlags` 位: `lpStartupInfo` 实际指向 `STARTUPINFOEXW`.
-///
-/// 少了这个位, 我们挂上去的句柄白名单会被静默忽略.
+/// 少了这个位, 句柄白名单会被忽略.
 pub const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 
-/// x64 `STARTUPINFOW` 的字节大小.
-///
-/// 读别人传来的 `lpStartupInfo` 前拿它做一次合理性检查.
+/// 读别人传来的 lpStartupInfo 前做合理性检查.
 pub const STARTUPINFOW_SIZE: usize = std::mem::size_of::<STARTUPINFOW>();
 
-/// 构造 CRT 的 fd 继承块 (`STARTUPINFOW::lpReserved2`).
-///
-/// 布局 (MSVCRT/UCRT 私有约定, 但已是事实标准):
-///
-/// ```text
-/// [u32 count][u8 flags * count][usize handle * count]
-/// ```
-///
-/// `None` 表示该 fd 未打开 — 写 `INVALID_HANDLE_VALUE`, 标志为 0.
+/// 构造 CRT fd 继承块, 未打开的槽写 INVALID_HANDLE_VALUE.
 pub fn crt_fd_block(fds: &[Option<usize>]) -> Vec<u8> {
     let count = fds.len();
     let mut out = Vec::with_capacity(4 + count * (1 + std::mem::size_of::<usize>()));
@@ -63,7 +43,7 @@ pub fn crt_fd_block(fds: &[Option<usize>]) -> Vec<u8> {
         out.push(if fd.is_some() { FOPEN | FPIPE } else { 0 });
     }
     for fd in fds {
-        // 未占用的槽必须是 INVALID_HANDLE_VALUE, 不能是 0 — 0 是合法句柄值.
+        // 未占用的槽必须写 INVALID_HANDLE_VALUE, 不能写 0, 0 是合法句柄.
         let raw = fd.unwrap_or(INVALID_HANDLE_VALUE.0 as usize);
         out.extend_from_slice(&raw.to_ne_bytes());
     }
@@ -73,14 +53,14 @@ pub fn crt_fd_block(fds: &[Option<usize>]) -> Vec<u8> {
 /// 父进程这一侧的 CDP 管道端点.
 #[derive(Debug)]
 pub struct DevToolsPipe {
-    /// 我们写 → 子进程从 fd 3 读.
+    /// 我们写, 子进程从 fd 3 读.
     writer: OwnedHandle,
-    /// 子进程往 fd 4 写 → 我们读.
+    /// 子进程往 fd 4 写, 我们读.
     reader: OwnedHandle,
 }
 
 impl DevToolsPipe {
-    /// 写一条 CDP 消息 (自动补 `\0` 结束符).
+    /// 写一条 CDP 消息, 自动补 \0 结束符.
     pub fn send(&self, msg: &str) -> io::Result<()> {
         let mut buf = Vec::with_capacity(msg.len() + 1);
         buf.extend_from_slice(msg.as_bytes());
@@ -109,9 +89,7 @@ impl DevToolsPipe {
         Ok(())
     }
 
-    /// 读若干字节; 返回 0 表示对端已关闭.
-    ///
-    /// 匿名管道没有超时, 调用方要自己保证只在有数据时读 (见 `cdp_pipe` 的读线程).
+    /// 读若干字节, 返回 0 表示对端已关闭. 管道无超时, 调用方需保证有数据可读.
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         let mut got = 0u32;
         // SAFETY: 句柄由 OwnedHandle 保有且未关闭; 缓冲与长度来自同一个切片.
@@ -128,31 +106,23 @@ impl DevToolsPipe {
     }
 }
 
-/// 待交给 `CreateProcessW` 的一次性参数包.
-///
-/// 里面的缓冲被 `STARTUPINFOEXW` 按指针引用, **必须活到 `CreateProcessW` 返回**,
-/// 所以整包一起持有, 不拆开传.
+/// 持有传给 CreateProcessW 的缓冲, 必须活到调用返回.
 pub struct ChildPipeLaunch {
     startup: Box<STARTUPINFOEXW>,
-    /// 属性列表按裸指针引用它 — 只为保命, 不读.
+    /// 属性列表按裸指针引用, 只为保活, 不读.
     _attr_buf: Vec<u8>,
-    /// 属性列表按裸指针引用它 — 只为保命, 不读.
+    /// 属性列表按裸指针引用, 只为保活, 不读.
     _inherit_handles: Box<[HANDLE; 2]>,
-    /// `lpReserved2` 指向它 — 只为保命, 不读.
+    /// lpReserved2 指向它, 只为保活, 不读.
     _crt_block: Vec<u8>,
-    /// 交给子进程的两端; `CreateProcessW` 返回后即可丢弃.
+    /// 交给子进程的两端, CreateProcessW 返回后即可丢弃.
     _child_read: OwnedHandle,
     _child_write: OwnedHandle,
 }
 
 impl ChildPipeLaunch {
-    /// 传给 `CreateProcessW` 的 `lpStartupInfo`.
-    ///
-    /// 必须同时给 `dwCreationFlags` 加上 [`EXTENDED_STARTUPINFO_PRESENT`],
-    /// 并把 `bInheritHandles` 设为 `TRUE`, 否则句柄白名单会被忽略.
-    ///
-    /// 移动 `ChildPipeLaunch` 是安全的: 被引用的 `Vec`/`Box` 缓冲都在堆上,
-    /// 移动结构体不会挪动它们.
+    /// 传给 CreateProcessW 的 lpStartupInfo, 需配合 EXTENDED_STARTUPINFO_PRESENT 和 bInheritHandles.
+    /// 移动结构体不影响堆上缓冲.
     pub fn startup_info(&self) -> *const c_void {
         std::ptr::from_ref(&*self.startup).cast()
     }
@@ -168,20 +138,16 @@ impl Drop for ChildPipeLaunch {
     }
 }
 
-/// 建一对 CDP 管道, 并备好把它们作为 fd 3/4 传下去的 `CreateProcessW` 参数.
-///
-/// `template` 是调用方原本要传的 `STARTUPINFOW`; 我们在它基础上加 fd 表与句柄
-/// 白名单. 返回 `None` 表示这次别注入 (调用方应原样放行).
+/// 建一对 CDP 管道, 并备好传给 CreateProcessW 的参数. 返回 None 表示不注入.
 ///
 /// # Safety
-/// `template` 须为合法的 `STARTUPINFOW` 指针, 或空.
+/// template 须为合法的 STARTUPINFOW 指针, 或空.
 pub unsafe fn prepare_devtools_pipe(
     template: *const c_void,
 ) -> Option<(DevToolsPipe, ChildPipeLaunch)> {
-    // 两条单向匿名管道: 一条我们写子进程读, 一条子进程写我们读.
     let (child_read, our_write) = create_pipe_pair()?;
     let (our_read, child_write) = create_pipe_pair()?;
-    // 我们留着的两端不给子进程 — 句柄白名单已经限定了, 这里再清一道.
+    // 我们留着的两端不继承, 再清一道.
     set_inheritable(&our_write, false)?;
     set_inheritable(&our_read, false)?;
     set_inheritable(&child_read, true)?;
@@ -205,8 +171,7 @@ pub unsafe fn prepare_devtools_pipe(
     startup.StartupInfo.cbReserved2 = u16::try_from(crt_block.len()).ok()?;
     startup.StartupInfo.lpReserved2 = crt_block.as_ptr().cast_mut();
 
-    // 句柄白名单: 子进程**只**继承这两个, 其余可继承句柄一概不给.
-    // 这就是为什么把 bInheritHandles 打开不构成泄漏.
+    // 句柄白名单只给这两个句柄, 其余不继承.
     let inherit_handles = Box::new([
         HANDLE(child_read.as_raw_handle()),
         HANDLE(child_write.as_raw_handle()),
@@ -229,7 +194,7 @@ pub unsafe fn prepare_devtools_pipe(
     ))
 }
 
-/// 分配并填好 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`; 返回承载它的缓冲.
+/// 分配并填好 PROC_THREAD_ATTRIBUTE_HANDLE_LIST, 返回承载它的缓冲.
 fn build_handle_list_attributes(
     startup: &mut STARTUPINFOEXW,
     handles: &[HANDLE; 2],
@@ -264,7 +229,6 @@ fn build_handle_list_attributes(
     Some(buf)
 }
 
-/// `CreatePipe`, 两端都先建成可继承的.
 fn create_pipe_pair() -> Option<(OwnedHandle, OwnedHandle)> {
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,

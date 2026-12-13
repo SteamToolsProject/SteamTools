@@ -63,10 +63,7 @@ pub fn module_info_by_handle(module: HMODULE) -> Option<ModuleInfo> {
     })
 }
 
-/// 本进程当前加载的全部模块 (文件名 + 基址/大小).
-///
-/// IAT hook 不能只盯几个写死的模块名: 调用可能落在中间层里 (实测 Steam 的
-/// `tier0_s64.dll` 同样静态导入 `CreateProcessW`), 漏挂就等于没挂.
+/// 本进程全部模块. 不能只盯写死的模块名, 调用可能落在中间层.
 pub fn enumerate_modules() -> Vec<(String, ModuleInfo)> {
     const SLOT: usize = std::mem::size_of::<HMODULE>();
     let proc = unsafe { GetCurrentProcess() };
@@ -96,7 +93,7 @@ pub fn enumerate_modules() -> Vec<(String, ModuleInfo)> {
         .collect()
 }
 
-/// 主可执行模块 (steam.exe) 的基址; IAT hook 要在这张导入表里找槽.
+/// 主 exe 基址, IAT hook 在这里找槽.
 pub fn main_module_base() -> Option<*const core::ffi::c_void> {
     // GetModuleHandleW(NULL) = 主 exe.
     let h = unsafe { GetModuleHandleW(PCWSTR::null()).ok()? };
@@ -106,17 +103,14 @@ pub fn main_module_base() -> Option<*const core::ffi::c_void> {
     Some(h.0.cast_const().cast())
 }
 
-/// 已加载模块的导出地址; 找 hook 目标用.
 pub fn proc_address(module: &str, symbol: &CStr) -> Option<*const core::ffi::c_void> {
     let h = module_handle(module)?;
     let addr = unsafe { GetProcAddress(h, PCSTR(symbol.as_ptr().cast())) }?;
     Some(addr as *const core::ffi::c_void)
 }
 
-/// 把本进程模块映像读进 Vec (离线式扫描 / 测试用).
-///
 /// # Safety
-/// `info.base` 须指向可读, 长度为 `info.size` 的模块映射.
+/// info.base 须指向可读, 长度为 info.size 的模块映射.
 pub unsafe fn read_module_bytes(info: ModuleInfo) -> Vec<u8> {
     let slice = std::slice::from_raw_parts(info.base as *const u8, info.size);
     slice.to_vec()
