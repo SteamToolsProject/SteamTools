@@ -8,67 +8,49 @@ use stt_core::{AppId, CatalogBundle, DepotId, ManifestOverride};
 use crate::validate::validate_bundle_with_limits;
 use crate::{CatalogError, CatalogLimits, CatalogResult};
 
-/// 当前支持的 Catalog wire schema 版本.
 pub const CATALOG_SCHEMA_V1: u32 = 1;
 
-/// 完整 Catalog 响应的 v1 wire 文档.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogWireV1 {
-    /// 固定为 `1`.
     pub schema_version: u32,
-    /// 响应包含的 app 列表.
     pub apps: Vec<CatalogAppV1>,
 }
 
-/// v1 中的 app 条目.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogAppV1 {
-    /// Steam AppId.
     pub app_id: AppId,
-    /// PICS access token 的十进制字符串.
+    // 十进制字符串, 避免 JSON 数字丢 u64 精度.
     #[serde(default)]
     pub access_token: Option<String>,
-    /// 可选购买时间, Unix 秒.
     #[serde(default)]
     pub purchase_time: Option<u32>,
-    /// 该 app 需要的 depot.
     #[serde(default)]
     pub depots: Vec<CatalogDepotV1>,
 }
 
-/// v1 中的 depot 条目.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogDepotV1 {
-    /// Steam DepotId.
     pub depot_id: DepotId,
-    /// 32-byte depot key 的 64 位 hex.
     #[serde(default)]
     pub key: Option<String>,
-    /// 可选 manifest override.
     #[serde(default)]
     pub manifest: Option<CatalogManifestV1>,
 }
 
-/// v1 中的 manifest override.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogManifestV1 {
-    /// Manifest GID 的十进制字符串.
+    // 十进制字符串, 避免 JSON 数字丢 u64 精度.
     pub gid: String,
-    /// 可选 manifest size 的十进制字符串; `0` 表示保留 Steam 原值.
+    // 0 表示保留 Steam 原值.
     #[serde(default)]
     pub size: Option<String>,
 }
 
 impl CatalogWireV1 {
-    /// 将未验证的 wire 文档转换成规范化 bundle.
-    ///
-    /// # Errors
-    ///
-    /// 版本不支持, ID/十进制字符串无效, metadata 冲突或契约校验失败时返回错误.
     pub fn into_bundle(self, requested_app: AppId) -> CatalogResult<CatalogBundle> {
         self.into_bundle_with_limits(requested_app, CatalogLimits::default())
     }
@@ -111,11 +93,6 @@ impl CatalogWireV1 {
     }
 }
 
-/// 解析并校验 v1 JSON body.
-///
-/// # Errors
-///
-/// body 超限, JSON/schema 无效或 bundle 未通过契约校验时返回 [`CatalogError`].
 pub fn parse_catalog_wire_v1(requested_app: AppId, body: &[u8]) -> CatalogResult<CatalogBundle> {
     parse_catalog_wire_v1_with_limits(requested_app, body, CatalogLimits::default())
 }

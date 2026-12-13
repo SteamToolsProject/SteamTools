@@ -6,7 +6,7 @@ use stt_core::{AppId, CatalogBundle, ManifestOverride};
 
 use crate::{validate_bundle, CatalogError, CatalogProvider, CatalogResult, ProviderErrorKind};
 
-/// 内存 Mock, 仅用于测试和显式开发模式.
+/// 内存 mock, 只用于测试和显式开发模式.
 #[derive(Debug, Clone, Default)]
 pub struct MockCatalogProvider {
     fixtures: HashMap<AppId, CatalogBundle>,
@@ -15,33 +15,28 @@ pub struct MockCatalogProvider {
 }
 
 impl MockCatalogProvider {
-    /// 创建一个没有 fixture 的 Mock.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 控制无 fixture 时是否生成确定性的假数据.
     #[must_use]
     pub fn with_auto_generate(mut self, enabled: bool) -> Self {
         self.auto_generate = enabled;
         self
     }
 
-    /// 添加一个 fixture.
     #[must_use]
     pub fn with_fixture(mut self, app_id: AppId, bundle: CatalogBundle) -> Self {
         self.fixtures.insert(app_id, bundle);
         self
     }
 
-    /// 让每次 fetch 都返回 unavailable 错误.
     #[must_use]
     pub fn with_failure(mut self, detail: impl Into<String>) -> Self {
         self.failure = Some(detail.into());
         self
     }
 
-    /// 添加一个带 depot key 和 manifest 的 fixture.
     #[must_use]
     pub fn with_simple_app(
         mut self,

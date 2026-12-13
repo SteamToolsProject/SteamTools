@@ -1,9 +1,4 @@
-//! CatMisteam (ManifestHub-GUI) 社区源.
-//!
-//! 与 CaiGamer 同级的私有社区源, 但无加密、无鉴权: 直接 HTTP 拉现成 lua / depotkeys.
-//! 解密/协议细节只留在本文件; community 编排只通过 CatalogProvider / CatalogEnricher 装配.
-//!
-//! 调研: `docs/plan/17-catmisteam-sources.md`.
+//! CatMisteam 社区源, 直接拉现成 lua 解析.
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,10 +13,10 @@ use crate::{
 
 const PROVIDER: &str = "community:catmisteam";
 const DEFAULT_LUA_URL: &str = "https://catmisteam.com/steam-game-list/lua/{app_id}.lua";
-/// 单份 lua 远小于 1 MiB; 上限防异常响应.
+/// lua 大小上限, 防异常响应.
 const MAX_LUA_BYTES: usize = 256 * 1024;
 
-/// CatMisteam 目录源: 完整源 (lua 直下) + Community 成功路径上的 key 补全.
+/// CatMisteam 目录源, 也可补全 key 和 ticket.
 #[derive(Debug, Clone)]
 pub struct CatmisteamCatalogProvider {
     options: WinHttpGetOptions,
@@ -36,7 +31,7 @@ impl CatmisteamCatalogProvider {
         }
     }
 
-    /// 测试用: 指向本地假服务器.
+    /// 测试用, 指向本地假服务器.
     #[cfg(test)]
     pub(crate) fn with_url(options: WinHttpGetOptions, lua_url_template: &'static str) -> Self {
         Self {
@@ -106,7 +101,7 @@ impl CatalogProvider for CatmisteamCatalogProvider {
     }
 }
 
-/// Community 成功路径上的 best-effort key/ticket 补全 (不覆盖已有).
+/// 只补缺失的 key 和 ticket, 不覆盖已有值.
 impl CatalogEnricher for CatmisteamCatalogProvider {
     fn id(&self) -> &str {
         PROVIDER
@@ -199,14 +194,7 @@ impl CatalogEnricher for CatmisteamCatalogProvider {
     }
 }
 
-/// 把 CatMisteam 现成 lua 收成 CatalogBundle.
-///
-/// 兼容面 (与调研样例一致, 不执行脚本):
-/// - `addappid(appId)` / `addappid(appId, purchaseTime)` → apps (+ purchase_times)
-/// - `addappid(depotId, _, "64hex")` → depot_keys; 全部挂到请求 app 的 app_depots
-/// - `setAppticket` / `setETicket` / `setStat` → ticket 字段 (写 lua / 注册表)
-///
-/// 不含 setManifestid / token; 完整下载仍依赖上游 metadata / archive / request-code.
+/// 把现成 lua 解析成 CatalogBundle, 不执行脚本.
 fn parse_lua_catalog(app_id: AppId, text: &str) -> CatalogResult<CatalogBundle> {
     let mut depot_keys = HashMap::new();
     collect_lua_keys(text, &mut depot_keys)?;
@@ -252,7 +240,7 @@ fn parse_lua_catalog(app_id: AppId, text: &str) -> CatalogResult<CatalogBundle> 
                     }
                 }
             }
-            // 三参 key 行由 collect_lua_keys 处理; 这里不重复.
+            // 三参 key 行交给 collect_lua_keys, 这里跳过.
             _ => {}
         }
     }
@@ -279,9 +267,7 @@ fn parse_lua_catalog(app_id: AppId, text: &str) -> CatalogResult<CatalogBundle> 
 
     let mut depots: Vec<DepotId> = depot_keys.keys().copied().collect();
     depots.sort_unstable();
-    // 没有 key 的主 app 行本身不是 depot; app_depots 只列有 key 的 depot.
-    // 若上游只给了 app 行、没有任何 depot key, 仍允许空 depots (validate 放行),
-    // 但完整源价值很低 — 视为 NotFound 以免空壳覆盖后续源.
+    // 没有 depot key 时返回 NotFound, 免得空壳结果挡住后面的源.
     if depots.is_empty() {
         return Err(provider_error(
             "lua has no depot keys",
@@ -347,7 +333,6 @@ mod tests {
 
     #[test]
     fn parse_lua_catalog_matches_survey_sample() {
-        // docs/plan/17-catmisteam-sources.md §3 (Mafia II 1030830).
         let lua = r#"
 addappid(1030830)
 addappid(1030831,0,"32530b6455aff62129bdca96b7eade4476d7d5aa76a6233563dca1ccad754475")
@@ -382,7 +367,7 @@ addappid(42)
 addappid(43,0,"short")
 addappid(44,0,"abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 "#;
-        // 64 hex only for 44; short key skipped by collect_lua_keys.
+        // 只有 44 是合法的 64 位 hex key, 短 key 会被跳过.
         let key44 = "ab".repeat(32);
         let lua = lua.replace(
             "abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -412,7 +397,7 @@ addappid(44,0,"abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         let _guard = crate::http_test_guard();
         let key_existing = "ab".repeat(32);
         let key_new = "ef".repeat(32);
-        // 上游 43 是旧值, 不应覆盖; 44 是缺失, 应补上.
+        // 43 已有值不覆盖, 44 缺失才补.
         let lua = format!(
             "addappid(42)\naddappid(43,0,\"{}\")\naddappid(44,0,\"{key_new}\")\n",
             "cd".repeat(32)
@@ -491,7 +476,7 @@ addappid(44,0,"abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         }
     }
 
-    /// 单连接假 HTTP: 响应固定 body, 路径任意 (lua 模板带 app_id).
+    /// 单连接假 HTTP 服务器, 返回固定 body.
     struct FakeLuaServer {
         template: &'static str,
         thread: Option<std::thread::JoinHandle<()>>,

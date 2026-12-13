@@ -6,14 +6,10 @@ use stt_core::{AppId, CatalogBundle, DepotId};
 
 use crate::{CatalogError, CatalogResult};
 
-/// Catalog v1 的资源上限.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogLimits {
-    /// 单次结果最多包含的 app 数.
     pub max_apps: usize,
-    /// 单次结果最多包含的 app-depot 关联数.
     pub max_depots: usize,
-    /// wire body 最大字节数.
     pub max_wire_bytes: usize,
 }
 
@@ -27,13 +23,7 @@ impl Default for CatalogLimits {
     }
 }
 
-/// 校验并规范化 provider 返回的 bundle.
-///
-/// 规范化会排序 app/depot, 并把 hex key 统一为小写.
-///
-/// # Errors
-///
-/// 请求 app 缺失, ID/metadata 无效, 重复项或数量超限时返回 [`CatalogError`].
+// 会排序 app 和 depot, 并把 hex 统一为小写.
 pub fn validate_bundle(
     requested_app: AppId,
     mut bundle: CatalogBundle,

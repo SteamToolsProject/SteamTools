@@ -6,14 +6,7 @@ use stt_platform::{winhttp_get, WinHttpGetOptions};
 
 use std::collections::BTreeSet;
 
-/// 从 steamcmd / caigames 风格的 appinfo JSON 提取 DLC 列表.
-///
-/// 来源 (并集):
-/// - `common.listofdlc` / `extended.listofdlc` (逗号或空白分隔)
-/// - `depots.dlc` 对象的 keys
-/// - 顶层 `dlc` 对象的 keys
-///
-/// 去重、去 0、去主 app 自身, 升序返回. 解析失败返回空.
+/// 从 appinfo JSON 提取 DLC AppId, 去重去 0 并排除主 app, 升序返回.
 pub fn extract_dlc_ids(app_id: AppId, root: &Value) -> Vec<AppId> {
     let app_key = app_id.to_string();
     let app_data = root
@@ -44,7 +37,7 @@ pub fn extract_dlc_ids_from_bytes(app_id: AppId, body: &[u8]) -> Vec<AppId> {
     }
 }
 
-/// store.steampowered.com/api/appdetails 兜底; 失败返回空, 不抛错.
+/// 用 store appdetails 兜底提取 DLC, 失败返回空.
 pub fn fetch_dlc_ids_store(app_id: AppId, options: WinHttpGetOptions) -> Vec<AppId> {
     let url = format!("https://store.steampowered.com/api/appdetails?appids={app_id}&l=english");
     let Ok(response) = winhttp_get(&url, options) else {

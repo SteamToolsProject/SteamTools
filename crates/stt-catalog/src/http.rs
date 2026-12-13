@@ -1,4 +1,4 @@
-//! 基于 SteamTools wire v1 的自定义 HTTP Catalog provider.
+//! 自定义 HTTP catalog provider.
 
 use stt_core::{AppId, CatalogBundle};
 use stt_platform::{winhttp_get, HttpError, WinHttpGetOptions};
@@ -10,7 +10,6 @@ use crate::{
 const APP_ID_PLACEHOLDER: &str = "{app_id}";
 const MAX_TEMPLATE_BYTES: usize = 2048;
 
-/// 从 URL 模板拉取 wire v1 的 provider.
 #[derive(Debug, Clone)]
 pub struct CustomHttpCatalogProvider {
     url_template: String,
@@ -18,11 +17,7 @@ pub struct CustomHttpCatalogProvider {
 }
 
 impl CustomHttpCatalogProvider {
-    /// 创建 provider. 模板必须包含且只包含一个 `{app_id}`.
-    ///
-    /// # Errors
-    ///
-    /// 模板为空、过长、scheme 不支持或占位符不唯一时返回配置错误.
+    // 模板必须恰好包含一个 {app_id}.
     pub fn new(url_template: impl Into<String>, options: WinHttpGetOptions) -> CatalogResult<Self> {
         let url_template = url_template.into();
         validate_url_template(&url_template)?;
@@ -60,11 +55,6 @@ impl CatalogProvider for CustomHttpCatalogProvider {
     }
 }
 
-/// 校验 CustomHttp URL 模板, 不执行网络请求.
-///
-/// # Errors
-///
-/// 模板不满足受限 HTTP(S) 规则时返回 unavailable 错误.
 pub fn validate_url_template(template: &str) -> CatalogResult<()> {
     let valid_scheme = template.starts_with("http://") || template.starts_with("https://");
     let placeholders = template.matches(APP_ID_PLACEHOLDER).count();
@@ -84,12 +74,8 @@ pub fn validate_url_template(template: &str) -> CatalogResult<()> {
     Ok(())
 }
 
-/// 页面意图来源的模板校验: 格式校验之外, 拒绝回环/链路本地/组播/IPv6/localhost 主机,
-/// 防止被伪造 intent 指向本机或内网服务. 用户手写配置不受此限 (走 `validate_url_template`).
-///
-/// # Errors
-///
-/// 模板格式非法或主机被禁止时返回 unavailable 错误.
+// 页面意图用的模板额外拒绝回环等本机或内网主机, 防止伪造 intent 指向内网.
+// 用户手写配置不受此限, 走 validate_url_template.
 pub fn validate_url_template_remote(template: &str) -> CatalogResult<()> {
     validate_url_template(template)?;
     let Some(host) = template_url_host(template) else {
@@ -107,7 +93,6 @@ pub fn validate_url_template_remote(template: &str) -> CatalogResult<()> {
     Ok(())
 }
 
-/// 提取 URL 模板的 host 段 (不含 scheme 和路径), 失败返回 None.
 fn template_url_host(template: &str) -> Option<&str> {
     let rest = template
         .strip_prefix("http://")
@@ -116,17 +101,14 @@ fn template_url_host(template: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
-/// host 是否禁止访问: 回环/链路本地/组播/IPv6/本地主机名.
-/// 与 stt-config/src/lua_http.rs 的 host_forbidden 是双胞胎, 改动需两边同步.
-/// 残余说明: 主机名被 DNS 重绑定到回环 IP 的场景本层不覆盖 (模板作者即信任边界).
+// 与 lua_http 里的 host_forbidden 需同步改. DNS 重绑定到回环的情形这里不覆盖.
 fn host_forbidden(host: &str) -> bool {
-    // 剥掉 :port 后缀 (仅当后缀全是数字); IPv6 字面量里的 ':' 不匹配数字后缀,
-    // 会整体保留并在下一行因含 ':' 被拒.
+    // 只剥纯数字的 :port 后缀, IPv6 字面量会保留下来并在下面因含 : 被拒.
     let host = match host.rsplit_once(':') {
         Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
         _ => host,
     };
-    // 任何含 ':' 的 host 都是 IPv6 字面量 (::1 / fe80:: / :: / ff00:: 等), 一律拒绝.
+    // 含 : 的 host 按 IPv6 字面量处理, 一律拒绝.
     if host.contains(':') {
         return true;
     }
@@ -137,14 +119,14 @@ fn host_forbidden(host: &str) -> bool {
     let Some(octets) = parse_ipv4(&lower) else {
         return false;
     };
-    // 127.0.0.0/8 回环, 169.254.0.0/16 链路本地, 0.0.0.0, 224.0.0.0/4 组播.
+    // 回环, 链路本地, 0.0.0.0 和组播段.
     octets[0] == 127
         || (octets[0] == 169 && octets[1] == 254)
         || (octets[0] == 0 && octets[1] == 0 && octets[2] == 0 && octets[3] == 0)
         || octets[0] >= 224
 }
 
-/// 手写 dotted-quad IPv4 解析, 避免新增依赖.
+// 手写 IPv4 解析, 省一个依赖.
 fn parse_ipv4(host: &str) -> Option<[u8; 4]> {
     let mut parts = host.split('.');
     let mut octets = [0u8; 4];
@@ -243,7 +225,7 @@ mod tests {
         }
 
         fn provider(&self, options: WinHttpGetOptions) -> CustomHttpCatalogProvider {
-            // 直连回环测试服务器需要跳过模板主机校验; 该路径只测 wire 协议, 模板校验有专门测试.
+            // 直连回环测试服务器, 跳过主机校验; 这里只测 wire 协议.
             CustomHttpCatalogProvider {
                 url_template: self.template.clone(),
                 options,
@@ -331,7 +313,7 @@ mod tests {
 
     #[test]
     fn local_host_templates_are_allowed_in_written_config() {
-        // 用户手写配置允许本地自建 catalog 服务; 页面意图路径才拒绝 (见 remote 校验).
+        // 手写配置允许本地 catalog 服务, 页面意图路径才拒绝.
         assert!(validate_url_template("http://127.0.0.1:8081/catalog/{app_id}").is_ok());
     }
 

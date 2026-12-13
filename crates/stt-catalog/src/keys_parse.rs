@@ -1,7 +1,4 @@
-//! VDF / Lua 中的 depot decryption key / ticket 提取.
-//!
-//! 从 community 抽出, 打断 caigamer → community 的反向依赖: 两边都走本模块.
-//! ticket 行不执行脚本, 只做大小写不敏感的行解析 (对齐 OST LuaConfig).
+//! 从 VDF 和 Lua 文本里提取 depot key 与 ticket, 不执行脚本.
 
 use std::collections::HashMap;
 
@@ -9,7 +6,7 @@ use stt_core::{AppId, DepotId};
 
 use crate::{CatalogError, CatalogResult, ProviderErrorKind};
 
-/// 社区 lua 旁路凭证 (hex / steamid 原文, 不解码).
+/// 社区 lua 里的 ticket 原文, 不解码.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LuaTicketSet {
     pub app_tickets: HashMap<AppId, String>,
@@ -22,7 +19,7 @@ impl LuaTicketSet {
         self.app_tickets.is_empty() && self.etickets.is_empty() && self.steam_ids.is_empty()
     }
 
-    /// 并入 CatalogBundle 对应字段 (不覆盖已有).
+    // 并入 bundle 时不覆盖已有值.
     pub fn merge_into_bundle(&self, bundle: &mut stt_core::CatalogBundle) {
         merge_hex_map(&self.app_tickets, &mut bundle.app_tickets);
         merge_hex_map(&self.etickets, &mut bundle.etickets);
@@ -42,13 +39,12 @@ fn merge_hex_map(src: &HashMap<AppId, String>, dst: &mut HashMap<AppId, String>)
     }
 }
 
-/// ticket hex 上限: 与 credential_store 64 KiB 对齐 (hex 字符数 = 2 * 字节).
+// 上限与 credential_store 的 64 KiB 对齐, hex 字符数是字节数的两倍.
 const MAX_TICKET_HEX_CHARS: usize = 64 * 1024 * 2;
 
 const MAX_VDF_DEPTH: usize = 16;
 const MAX_VDF_NODES: usize = 8192;
 
-/// 从 key.vdf / config.vdf 文本收集 `depots.<id>.DecryptionKey`.
 pub(crate) fn collect_vdf_keys(
     provider: &'static str,
     text: &str,
@@ -139,7 +135,6 @@ fn collect_depots_object(
     Ok(())
 }
 
-/// 从 archive 内 `.lua` 的 `addappid(depot, _, "key")` 行收集 key (不执行脚本).
 pub(crate) fn collect_lua_keys(
     text: &str,
     keys: &mut HashMap<DepotId, String>,
@@ -181,9 +176,7 @@ pub(crate) fn collect_lua_keys(
     Ok(())
 }
 
-/// 从社区 lua 收集 `setAppticket` / `setETicket` / `setStat` (大小写不敏感, 不执行脚本).
-///
-/// 对齐 OST `LuaConfig.cpp` 注册名; 非法/空/超长 hex 静默跳过, 不拖垮整包.
+// 非法, 空或超长的 hex 静默跳过, 不拖垮整包.
 pub(crate) fn collect_lua_tickets(text: &str, out: &mut LuaTicketSet) -> CatalogResult<()> {
     for line in text.lines() {
         let line = line.trim();
@@ -219,7 +212,6 @@ pub(crate) fn collect_lua_tickets(text: &str, out: &mut LuaTicketSet) -> Catalog
     Ok(())
 }
 
-/// 函数名小写 + 去掉空白, 便于 `setAppTicket(` 等变体.
 fn split_lua_call(line: &str) -> Option<(String, &str)> {
     let open = line.find('(')?;
     let name = line[..open].trim();
@@ -280,8 +272,7 @@ fn insert_archive_key(
     if depot_id == 0 {
         return Err(CatalogError::ZeroDepotId);
     }
-    // 非 64 hex 的 key 是上游数据格式问题 (如 CaiGames 主 depot 的超长 key),
-    // 跳过该 depot 而不是让整份 archive 解析失败.
+    // 非 64 位 hex 的 key 多半是源数据格式问题, 跳过该 depot, 不让整份 archive 失败.
     if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Ok(());
     }

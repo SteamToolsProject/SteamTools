@@ -1,7 +1,4 @@
-//! CaiGamer 兼容目录源.
-//!
-//! 该源只作为内置社区链的末级兜底, 不参与鉴权或批量同步. 响应是上游使用
-//! RC4 包裹的 Python 字符串字典, 解密后立即转换为受限的 CatalogBundle.
+//! CaiGamer 目录源, 响应经 RC4 解密后转成 CatalogBundle.
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,17 +13,16 @@ use crate::{
 };
 
 const PROVIDER: &str = "community:caigamer";
-// 上游只有 HTTP (HTTPS 端口无有效证书), 请求本身是公开混淆, 见 RC4 注释.
+// 只有 HTTP 可用, HTTPS 证书无效.
 const DEFAULT_URL_TEMPLATE: &str = "http://auth1.caigamer.cn/GetAppinfo/{app_id}";
-// RC4 密钥只是公开混淆, 只防一眼人读, 可从二进制中直接提取; 真正的传输保护是 TLS.
-// 测试要构造同密钥加密的 payload, 所以 `pub(crate)`.
+// RC4 只是公开混淆, 不是加密保护. 测试需要同密钥构造 payload, 故 pub(crate).
 pub(crate) const RC4_KEY: &[u8] = &[
     0xA1, 0xFC, 0xA1, 0xFC, 0xA1, 0xFD, 0xA1, 0xFD, 0xA1, 0xFB, 0xA1, 0xFA, 0xA1, 0xFB, 0xA1, 0xFA,
     0x42, 0x41, 0x42, 0x41,
 ];
 const MAX_DECRYPTED_BYTES: usize = 2 * 1024 * 1024;
 
-/// CaiGamer 目录源, 仅执行用户主动入库时的一次 AppId 查询.
+/// CaiGamer 目录源.
 #[derive(Debug, Clone)]
 pub struct CaigamerCatalogProvider {
     options: WinHttpGetOptions,
@@ -41,7 +37,7 @@ impl CaigamerCatalogProvider {
         }
     }
 
-    /// 测试用: 指向本地假服务器.
+    /// 测试用, 指向本地假服务器.
     #[cfg(test)]
     pub(crate) fn with_url(options: WinHttpGetOptions, url_template: &'static str) -> Self {
         Self {
@@ -73,7 +69,7 @@ impl CaigamerCatalogProvider {
             .collect();
         if let Some(config) = fields.get("config") {
             if let Some(token) = find_access_token(config)? {
-                // app_token 为 0 表示上游也没收录, 不当作有效 token.
+                // token 为 0 表示未收录, 不当作有效值.
                 if token != 0 {
                     bundle.access_tokens.insert(app_id, token);
                 }
@@ -93,7 +89,7 @@ impl CaigamerCatalogProvider {
         })
     }
 
-    /// 请求 + RC4 解密 + Python dict 解析 (fetch_outcome 与补全接口共用).
+    /// 请求并解密响应, 供完整获取和补全共用.
     fn fetch_fields(
         &self,
         app_id: AppId,
@@ -130,8 +126,7 @@ impl CaigamerCatalogProvider {
         parse_python_string_dict(text)
     }
 
-    /// 补全用: 一次请求拿全部 depot keys (不过滤 declared, 覆盖共享 depot)
-    /// 与 config 里的 app_token (0 视为未收录).
+    /// 补全用: 取全部 depot key 和 token, 不按 declared 过滤.
     pub(crate) fn fetch_for_enrich(&self, app_id: AppId) -> CatalogResult<CaigamerEnrich> {
         let fields = self.fetch_fields(app_id)?;
         let mut depot_keys = HashMap::new();
@@ -149,12 +144,12 @@ impl CaigamerCatalogProvider {
     }
 }
 
-/// 一次 caigamer 请求取回的补全数据 (key 全量 + token).
+/// 补全数据: 全部 depot key 和 token.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CaigamerEnrich {
-    /// 全部 Key 字段解析出的 depot keys, 不过滤 declared.
+    /// 未按 declared 过滤的全部 depot key.
     pub depot_keys: HashMap<DepotId, String>,
-    /// config 字段里的 app_token; 0 或缺失为 None.
+    /// app_token, 0 或缺失时为 None.
     pub access_token: Option<u64>,
 }
 
@@ -172,7 +167,7 @@ impl CatalogProvider for CaigamerCatalogProvider {
     }
 }
 
-/// Community 成功路径上的 best-effort 补全 (不覆盖已有 key).
+/// 只补缺失的 key 和 token, 不覆盖已有值.
 impl CatalogEnricher for CaigamerCatalogProvider {
     fn id(&self) -> &str {
         PROVIDER
@@ -189,8 +184,7 @@ impl CatalogEnricher for CaigamerCatalogProvider {
             .collect::<std::collections::HashSet<_>>()
             .into_iter()
             .collect();
-        // 与 missing_download_data 对齐: requires_token=false 不补;
-        // token 0 视为未收录 (上游用 0 占位).
+        // requires_token 为 false 时不补 token, 0 表示未收录.
         let need_token = ctx.bundle.requires_token != Some(false)
             && ctx
                 .bundle
@@ -294,7 +288,7 @@ fn provider_error(detail: impl Into<String>, kind: ProviderErrorKind) -> Catalog
     }
 }
 
-/// RC4 流加密 (对称), 测试用 `pub(crate)` 构造加密 payload.
+/// RC4 加解密, 测试也用它构造 payload.
 pub(crate) fn rc4(key: &[u8], input: &[u8]) -> Vec<u8> {
     let mut state = [0u8; 256];
     for (index, value) in state.iter_mut().enumerate() {
@@ -417,7 +411,7 @@ impl<'a> PythonDictParser<'a> {
                     Self::push_codepoint(&mut value, codepoint)?;
                 }
                 other => {
-                    // 未知转义不应悄悄吞掉反斜杠, 否则嵌套 JSON 会被改写.
+                    // 未知转义保留反斜杠, 否则会改写嵌套 JSON.
                     value.push(b'\\');
                     value.push(other);
                 }
@@ -493,11 +487,7 @@ impl<'a> PythonDictParser<'a> {
     }
 }
 
-/// 从扁平 appinfo 文本中提取 `"depots" {...}` 段 (按括号配对).
-///
-/// CaiGames 的 appinfo 是标准 Steam appinfo 格式: 根级并列多个键
-/// (`"appid"`, `"common"`, `"depots"`, ...), 而 keyvalues_parser 只接受
-/// 单个根 pair, 所以先切出 depots 对象再解析.
+/// 切出 depots 段. 根级是多个并列键, 解析器只接受单个根 pair, 需先切分.
 fn extract_depots_section(text: &str) -> &str {
     let Some(marker) = text.find("\"depots\"") else {
         return "";
@@ -676,7 +666,7 @@ mod tests {
 
     #[test]
     fn url_template_points_at_caigamer() {
-        // 上游只有 HTTP 可达 (HTTPS 无有效证书), 见模块注释.
+        // HTTPS 证书无效, 只能用 HTTP.
         assert!(
             DEFAULT_URL_TEMPLATE.starts_with("http://auth1.caigamer.cn/GetAppinfo/"),
             "{DEFAULT_URL_TEMPLATE}"
@@ -685,8 +675,7 @@ mod tests {
 
     #[test]
     fn parses_flat_steam_appinfo_without_root_object() {
-        // 真实 CaiGames appinfo 是标准 Steam 格式: 根级并列多键, 无外层 {}.
-        // 必须能提取 depots 段并解析出 public manifest.
+        // 根级并列多键且无外层对象, 需先切出 depots 段.
         let flat = r#""appid" "1129580"
 "common"
 {
@@ -723,7 +712,7 @@ mod tests {
             bundle.manifests[&1129581].manifest_gid,
             7565454548429046356u64
         );
-        // 无 public manifest 的 depot (228988) 不进入列表.
+        // 没有 public manifest 的 depot 不应出现.
         assert!(!bundle.app_depots[&1129580].contains(&228988));
     }
 
@@ -778,7 +767,7 @@ mod tests {
 
     #[test]
     fn diag_test_payload_round_trip() {
-        // 复现 community 测试里构造的 payload, 验证 parser 能吃.
+        // 用和 community 测试相同的 payload 验证解析.
         let appinfo_vdf = r#""appinfo" { "depots" { "43" { "manifests" { "public" { "gid" "99" "size" "100" } } } } }"#;
         let plain = format!(
             "{{'Key': '{}', 'appinfo': '{}', 'config': '{{\"appid\": 42, \"app_token\": \"777\"}}'}}",

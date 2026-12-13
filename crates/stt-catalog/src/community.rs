@@ -55,9 +55,9 @@ impl ArchiveSource {
 struct ArchiveCatalogData {
     depot_keys: HashMap<DepotId, String>,
     manifests: HashMap<DepotId, ManifestOverride>,
-    /// 原始 .manifest 文件字节, key = (depot_id, manifest_gid).
+    /// 原始 manifest 字节, 按 (depot, gid) 索引.
     manifest_blobs: HashMap<(DepotId, u64), Vec<u8>>,
-    /// ZIP 内 lua 的 setAppticket / setETicket / setStat.
+    /// ZIP 里 lua 的 ticket 数据.
     tickets: keys_parse::LuaTicketSet,
 }
 
@@ -87,31 +87,27 @@ impl HttpMetadataSource {
     }
 }
 
-/// 内置社区源. 元数据、key 和 token 分能力获取后统一校验.
-///
-/// 补全走 [`CatalogEnricher`] 有序列表 (默认 CatMisteam → CaiGamer);
-/// 完整源失败时 host 链上另有独立的 CatMisteam / CaiGamer `CatalogProvider` 兜底.
+/// 内置社区源, 分别获取元数据, key 和 token 后统一校验.
 pub struct CommunityCatalogProvider {
     cache_dir: PathBuf,
     options: WinHttpGetOptions,
     metadata_sources: Vec<HttpMetadataSource>,
     archive_sources: Vec<ArchiveSource>,
-    /// 成功拿到 metadata 后按序补全; 私有源可 push 到此列表.
+    /// 元数据成功后按序执行的补全器.
     enrichers: Vec<Box<dyn CatalogEnricher>>,
     max_snapshot_bytes: usize,
     max_archive_bytes: usize,
 }
 
 impl CommunityCatalogProvider {
-    /// 创建内置社区源. `cache_dir` 下可放 key/token JSON 快照.
+    /// 创建社区源, cache_dir 下可放 key 和 token 快照.
     pub fn new(cache_dir: impl Into<PathBuf>, options: WinHttpGetOptions) -> Self {
         Self {
             cache_dir: cache_dir.into(),
             options,
             metadata_sources: built_in_metadata_sources(),
             archive_sources: built_in_archive_sources(),
-            // 默认补全: 无加密的 CatMisteam 先试, 再 CaiGamer (RC4).
-            // URL/解析都在各自模块, 这里只装配.
+            // 默认先试 CatMisteam, 再试 CaiGamer.
             enrichers: vec![
                 Box::new(CatmisteamCatalogProvider::new(options)),
                 Box::new(CaigamerCatalogProvider::new(options)),
@@ -121,7 +117,7 @@ impl CommunityCatalogProvider {
         }
     }
 
-    /// 追加补全器 (例如私有解密 key 源). 排在默认列表之后.
+    /// 追加补全器, 排在默认列表之后.
     pub fn push_enricher(&mut self, enricher: Box<dyn CatalogEnricher>) {
         self.enrichers.push(enricher);
     }
@@ -130,7 +126,7 @@ impl CommunityCatalogProvider {
         let mut trace =
             Vec::with_capacity(self.metadata_sources.len() + self.archive_sources.len() + 4);
         let mut manifest_blobs = Vec::new();
-        // 优先 metadata (带 DLC 列表); 否则 archive (DLC 列表空, 上层可 store 兜底).
+        // 先试 metadata, 失败再试 archive.
         let (mut bundle, source, related_dlc_ids) =
             if let Some((bundle, source, dlc_ids)) = self.fetch_metadata(app_id, &mut trace) {
                 (bundle, source, dlc_ids)
@@ -146,11 +142,11 @@ impl CommunityCatalogProvider {
             Ok(_) => trace.push(hit_trace("community:key_snapshot")),
             Err(error) => trace.push(failed_trace("community:key_snapshot", &error)),
         }
-        // key 缺 或 ticket 空时都拉 archive: 社区包 lua 常带 setAppticket.
+        // 缺 key 或缺 ticket 时再拉 archive 补.
         if !missing_depot_keys(&bundle).is_empty() || tickets_empty(&bundle) {
             self.enrich_archive_keys(app_id, &mut bundle, &mut trace, &mut manifest_blobs);
         }
-        // 元数据链命中时 archive 可能还没被拉过; 尽力补 .manifest 字节 (Fluent 路径).
+        // 还没有 manifest 字节时, 再拉 archive 补.
         if manifest_blobs.is_empty() && !bundle.manifests.is_empty() {
             self.enrich_manifest_blobs(app_id, &bundle, &mut trace, &mut manifest_blobs);
         }
@@ -164,7 +160,7 @@ impl CommunityCatalogProvider {
             }
             Err(error) => trace.push(failed_trace("community:token_snapshot", &error)),
         }
-        // 可插拔补全 (默认 CatMisteam → CaiGamer; 私有源经 push_enricher 追加).
+        // 再跑一遍补全器.
         {
             let mut ctx = EnrichContext {
                 app_id,
@@ -221,7 +217,7 @@ impl CommunityCatalogProvider {
                         manifests: data.manifests,
                         ..CatalogBundle::default()
                     };
-                    // ticket app 可能不在 apps (DLC 票); 先记下来, validate 前并入 apps.
+                    // ticket 的 app 可能不在 apps 里, 校验前补进去.
                     data.tickets.merge_into_bundle(&mut bundle);
                     ensure_ticket_apps_declared(&mut bundle);
                     match validate_bundle(app_id, bundle) {
@@ -276,9 +272,9 @@ impl CommunityCatalogProvider {
                     continue;
                 }
             };
-            // 顺手收下 ZIP 里的 .manifest 字节 (与 key 共用一次下载).
+            // 同一次下载里顺手收 manifest 字节.
             merge_matching_manifest_blobs(bundle, &data.manifest_blobs, manifest_blobs);
-            // ticket 与 key 同包; 缺票时补, 不覆盖已有.
+            // ticket 缺失时才合并, 不覆盖已有.
             if !data.tickets.is_empty() {
                 data.tickets.merge_into_bundle(bundle);
                 ensure_ticket_apps_declared(bundle);
@@ -300,14 +296,14 @@ impl CommunityCatalogProvider {
                     continue;
                 }
             }
-            // key 齐了且票也齐了才停; 只齐 key 时继续扫其它 archive 找 ticket.
+            // key 和 ticket 都齐了才停.
             if missing_depot_keys(bundle).is_empty() && !tickets_empty(bundle) {
                 return;
             }
         }
     }
 
-    /// 只为补 .manifest 字节拉 archive (元数据已从 steamcmd 等拿到时).
+    /// 只为补 manifest 字节拉 archive.
     fn enrich_manifest_blobs(
         &self,
         app_id: AppId,
@@ -564,8 +560,7 @@ fn parse_steamcmd_style_response(
         apps: vec![app_id],
         ..CatalogBundle::default()
     };
-    // SteamDB 的 `_missing_token` 标记该 app 下载是否需要 access token;
-    // false = 不缺 (不需要 token), 上层不应报缺 token.
+    // _missing_token 为 false 表示不需要 token.
     bundle.requires_token = app_data.get("_missing_token").and_then(Value::as_bool);
     let mut depot_ids = Vec::new();
     for (depot_text, depot_value) in depots {
@@ -581,7 +576,7 @@ fn parse_steamcmd_style_response(
         if depot_id == 0 {
             return Err(CatalogError::ZeroDepotId);
         }
-        // 共享 depot (depotfromapp): manifest/key 属于源 app, 不该由本 app 单独要求.
+        // 共享 depot 的 manifest 和 key 属于源 app, 跳过.
         if depot_value.get("depotfromapp").is_some() {
             continue;
         }
@@ -760,7 +755,7 @@ fn parse_archive(
         } else {
             None
         };
-        // 只读我们关心的条目, 避免把整个 ZIP 解进内存.
+        // 只读关心的条目, 不把整个 ZIP 解进内存.
         if !is_manifest && key_kind.is_none() {
             continue;
         }
@@ -799,7 +794,7 @@ fn parse_archive(
                 } else {
                     result.manifests.insert(depot_id, manifest.clone());
                 }
-                // 空文件没意义, 跳过; 非空字节按 (depot, gid) 去重保留首份.
+                // 空文件跳过, 非空字节按 (depot, gid) 去重.
                 if !content.is_empty() {
                     result
                         .manifest_blobs
@@ -827,7 +822,7 @@ fn parse_archive(
     Ok(result)
 }
 
-/// ticket 目标 app 若尚未在 bundle.apps, 补进去 (仅解锁, 无 depot).
+/// 把 ticket 涉及的 app 补进 apps.
 fn ensure_ticket_apps_declared(bundle: &mut CatalogBundle) {
     for &app_id in bundle
         .app_tickets
@@ -863,7 +858,7 @@ fn append_manifest_blobs(
     }
 }
 
-/// 只保留 bundle 里声明的 (depot, gid) 对应 blob.
+/// 只收 bundle 已声明的 manifest 字节.
 fn merge_matching_manifest_blobs(
     bundle: &CatalogBundle,
     blobs: &HashMap<(DepotId, u64), Vec<u8>>,
@@ -876,7 +871,7 @@ fn merge_matching_manifest_blobs(
         let Some(over) = bundle.manifests.get(depot_id) else {
             continue;
         };
-        // archive 的 gid 常落后 steamcmd public; 只收与当前 bundle 一致的.
+        // 只收 gid 和当前 bundle 一致的字节.
         if over.manifest_gid != *manifest_gid {
             continue;
         }
@@ -1098,8 +1093,7 @@ mod tests {
             Self::spawn_with(&[("info", body)])
         }
 
-        /// 按 URL 路径段分发响应: 每个连接 accept 一次, 收齐声明路由后退出.
-        /// 用于 metadata + caigamer 补源等多请求场景.
+        /// 按路径段分发响应的假服务器.
         fn spawn_with(routes: &[(&str, Vec<u8>)]) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -1127,7 +1121,7 @@ mod tests {
                         continue;
                     };
                     let request = String::from_utf8_lossy(&request[..read]);
-                    // 取路径第一段 (如 /info/42 取 info) 匹配路由.
+                    // 取路径第一段匹配路由.
                     let path = request
                         .split_whitespace()
                         .nth(1)
@@ -1176,7 +1170,7 @@ mod tests {
         }
 
         fn caigamer_source(&self) -> CaigamerCatalogProvider {
-            // 同一服务器, 用 /GetAppinfo/ 路径段让路由分发到 caigamer 的响应.
+            // 用 /GetAppinfo/ 路径让假服务器返回 caigamer 的响应.
             let url = self
                 .template
                 .replace("/info/{app_id}", "/GetAppinfo/{app_id}");
@@ -1271,7 +1265,7 @@ mod tests {
 
     #[test]
     fn steamcmd_parser_skips_depotfromapp_shared_depot() {
-        // 1523211 是 depotfromapp (共享 depot), 不应要求它自己的 key/manifest.
+        // 共享 depot 不应要求自己的 key 和 manifest.
         let body = br#"{"status":"success","data":{"42":{"depots":{"43":{"manifests":{"public":{"gid":"99","download":"100"}}},"44":{"depotfromapp":"1523210","manifests":{"public":{"gid":"88","download":"90"}}}}}}}"#;
 
         let (bundle, _) = parse_steamcmd_style_response(42, body).unwrap();
@@ -1280,7 +1274,6 @@ mod tests {
         assert!(!bundle.manifests.contains_key(&44));
     }
 
-    /// `_missing_token: false` → requires_token = Some(false), 上层不再报缺 token.
     #[test]
     fn steamcmd_parser_records_missing_token_flag() {
         let body = br#"{"status":"success","data":{"42":{"_missing_token":false,"depots":{"43":{"manifests":{"public":{"gid":"99","download":"100"}}}}}}}"#;
@@ -1291,7 +1284,7 @@ mod tests {
         let (bundle, _) = parse_steamcmd_style_response(42, body).unwrap();
         assert_eq!(bundle.requires_token, Some(true));
 
-        // 缺字段 = 未知 (None), 按需要处理.
+        // 缺字段时为 None.
         let (bundle, _) = parse_steamcmd_style_response(42, &valid_body()).unwrap();
         assert_eq!(bundle.requires_token, None);
     }
@@ -1334,7 +1327,7 @@ mod tests {
 
         assert_eq!(data.depot_keys[&43], key);
         assert_eq!(data.manifests[&43].manifest_gid, 99);
-        // Fluent 路径需要原始字节落盘 depotcache.
+        // 原始字节要落盘到 depotcache.
         assert_eq!(
             data.manifest_blobs.get(&(43, 99)).map(Vec::as_slice),
             Some(b"manifest".as_slice())
@@ -1536,12 +1529,12 @@ mod tests {
         assert_eq!(outcome.source, "community:test_archive");
     }
 
-    /// CaiGames 补 token: 快照无 token 但 caigamer appinfo 里有 → 补上并记录 trace.
+    /// 快照缺 token 时从 caigamer 补.
     #[test]
     fn community_fills_missing_token_from_caigamer() {
         let _guard = crate::http_test_guard();
         let dir = TestDir::new();
-        // 只有 depot key, 没有 token 快照 (空文件 = 未收录).
+        // 只写 key 快照, token 快照为空.
         std::fs::write(
             dir.0.join(DEPOT_KEYS_FILE),
             format!(r#"{{"43":"{}"}}"#, "ab".repeat(32)),
@@ -1549,8 +1542,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
 
-        // 同一服务器按路径分发: /info/ 给 metadata, /GetAppinfo/ 给 caigamer.
-        // Key 是 VDF 格式 (depots/DecryptionKey), 不是裸 hex.
+        // /info/ 返回元数据, /GetAppinfo/ 返回 caigamer 数据. Key 是 VDF 不是裸 hex.
         let appinfo_vdf = r#""appinfo" { "depots" { "43" { "manifests" { "public" { "gid" "99" "size" "100" } } } } }"#;
         let key_vdf = format!(
             "\"depots\"\n{{\n\"43\"\n{{\n\"DecryptionKey\" \"{}\"\n}}\n}}",
@@ -1576,9 +1568,7 @@ mod tests {
 
         let outcome = provider.fetch_with_trace(42).unwrap();
 
-        // token 从 caigamer 补到.
         assert_eq!(outcome.bundle.access_tokens[&42], 777);
-        // trace 里有补源记录.
         assert!(
             outcome
                 .trace
@@ -1589,7 +1579,7 @@ mod tests {
         );
     }
 
-    /// CaiGames 也没 token 时: 不阻塞入库, trace 记录 NotFound.
+    /// 没有 token 时不阻塞, trace 记 NotFound.
     #[test]
     fn community_keeps_going_when_caigamer_has_no_token() {
         let _guard = crate::http_test_guard();
@@ -1601,7 +1591,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
 
-        // config 里没有 app_token 字段.
+        // config 里故意不放 app_token.
         let appinfo_vdf = r#""appinfo" { "depots" { "43" { "manifests" { "public" { "gid" "99" "size" "100" } } } } }"#;
         let key_vdf = format!(
             "\"depots\"\n{{\n\"43\"\n{{\n\"DecryptionKey\" \"{}\"\n}}\n}}",
@@ -1639,7 +1629,7 @@ mod tests {
         );
     }
 
-    /// CatMisteam 补 key: 快照缺 depot 时, lua 直下补上 (只补缺, 排在 CaiGamer 之前).
+    /// 快照缺 key 时从 CatMisteam 的 lua 补.
     #[test]
     fn community_fills_missing_depot_key_from_catmisteam() {
         let _guard = crate::http_test_guard();
@@ -1657,7 +1647,7 @@ mod tests {
             "addappid(42)\naddappid(43,0,\"{}\")\naddappid(44,0,\"{key44}\")\n",
             "cd".repeat(32)
         );
-        // 路由: /info/ → metadata; /lua/ → catmisteam.
+        // /info/ 返回元数据, /lua/ 返回 lua.
         let server =
             FakeHttpServer::spawn_with(&[("info", body.to_vec()), ("lua", lua.into_bytes())]);
         let catmisteam_url = server
@@ -1692,12 +1682,12 @@ mod tests {
         );
     }
 
-    /// CaiGames 补 key: 快照缺某 depot 的 key 时, caigamer 的 Key 字段补上 (只补缺, 不覆盖).
+    /// 快照缺 key 时从 caigamer 补, 不覆盖已有.
     #[test]
     fn community_fills_missing_depot_key_from_caigamer() {
         let _guard = crate::http_test_guard();
         let dir = TestDir::new();
-        // metadata 声明 depot 43 + 44; 快照只给 43 的 key, 44 缺失.
+        // 元数据声明了 43 和 44, 快照只有 43 的 key.
         let body = br#"{"status":"success","data":{"42":{"depots":{"43":{"manifests":{"public":{"gid":"99","download":"100"}}},"44":{"manifests":{"public":{"gid":"88","download":"90"}}}}}}}"#;
         std::fs::write(
             dir.0.join(DEPOT_KEYS_FILE),
@@ -1706,7 +1696,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
 
-        // caigamer Key 含 43 + 44; 43 与快照不同 (旧数据), 44 应被补上.
+        // caigamer 里两个 key 都有, 43 是旧值不应覆盖.
         let appinfo_vdf = r#""appinfo" { "depots" { "43" { "manifests" { "public" { "gid" "99" "size" "100" } } } "44" { "manifests" { "public" { "gid" "88" "size" "90" } } } } }"#;
         let key_vdf = format!(
             "\"depots\"\n{{\n\"43\"\n{{\n\"DecryptionKey\" \"{}\"\n}}\n\"44\"\n{{\n\"DecryptionKey\" \"{}\"\n}}\n}}",
@@ -1733,9 +1723,7 @@ mod tests {
 
         let outcome = provider.fetch_with_trace(42).unwrap();
 
-        // 44 由 caigamer 补上.
         assert_eq!(outcome.bundle.depot_keys[&44], "ef".repeat(32));
-        // 43 保持快照值, 不被 caigamer 旧数据覆盖.
         assert_eq!(outcome.bundle.depot_keys[&43], "ab".repeat(32));
         assert!(
             outcome

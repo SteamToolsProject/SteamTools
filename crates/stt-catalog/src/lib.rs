@@ -1,7 +1,4 @@
-//! Catalog provider 契约, 校验和版本化 wire schema.
-//!
-//! 该 crate 不执行 HTTP, 也不负责 Lua/TOML 落盘. provider 返回的数据必须先通过
-//! [`validate_bundle`], 才能交给配置层持久化.
+//! Catalog provider 契约和 wire schema 校验.
 
 mod caigamer;
 mod catmisteam;
@@ -43,10 +40,7 @@ pub(crate) fn http_test_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// 一份原始 depot manifest 文件 (不进 CatalogBundle / lua).
-///
-/// Fluent 系工具把这些字节写到 `depotcache/{depot}_{gid}.manifest`, 让 Steam
-/// 不依赖在线 request-code 也能读到清单. key 用 (depot, gid) 对齐文件名契约.
+/// 原始 manifest 字节, 按 (depot, gid) 写到 depotcache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestBlob {
     pub depot_id: stt_core::DepotId,
@@ -60,27 +54,21 @@ pub struct CatalogFetchOutcome {
     pub bundle: CatalogBundle,
     pub source: String,
     pub trace: Vec<CatalogTraceEntry>,
-    /// 可选的原始 .manifest 字节 (archive 源); 默认空.
+    /// 原始 manifest 字节, 没有时为空.
     pub manifest_blobs: Vec<ManifestBlob>,
-    /// 候选 DLC AppId (未验证可下载); 默认空.
+    /// 候选 DLC AppId, 未验证可下载性.
     pub related_dlc_ids: Vec<AppId>,
 }
 
-/// 按 AppId 获取完整入库元数据的运行时 provider.
-///
-/// Manifest request code 使用另一套 resolver, 不实现这个 trait.
+/// 按 AppId 获取入库元数据. request code 走另一套 resolver, 不实现此 trait.
 pub trait CatalogProvider: Send + Sync {
-    /// 稳定的 provider 标识, 用于配置, 日志和错误归因.
+    /// 稳定的 provider 标识.
     fn id(&self) -> &str;
 
-    /// 获取并校验包含 `app_id` 的目录结果.
-    ///
-    /// # Errors
-    ///
-    /// provider 不可用, 条目不存在或数据未通过契约校验时返回 [`CatalogError`].
+    /// 获取并校验包含 app_id 的目录结果.
     fn fetch(&self, app_id: AppId) -> CatalogResult<CatalogBundle>;
 
-    /// 获取 Catalog 并报告最终来源. 单 provider 默认生成一条命中记录.
+    /// 获取 Catalog 并报告来源.
     fn fetch_with_trace(&self, app_id: AppId) -> CatalogResult<CatalogFetchOutcome> {
         Ok(CatalogFetchOutcome {
             bundle: self.fetch(app_id)?,

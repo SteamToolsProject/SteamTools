@@ -7,7 +7,7 @@ use crate::{
     CatalogTraceOutcome, ProviderErrorKind,
 };
 
-/// 按配置顺序执行的 Catalog provider chain.
+/// 按配置顺序依次尝试的 provider chain.
 #[derive(Default)]
 pub struct CatalogProviderChain {
     providers: Vec<Box<dyn CatalogProvider>>,

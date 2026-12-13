@@ -15,8 +15,7 @@ const MAX_TOKEN_BYTES: usize = 4 * 1024 * 1024;
 const MAX_KEY_ENTRIES: usize = 500_000;
 const MAX_TOKEN_ENTRIES: usize = 100_000;
 
-/// key 源: 前两项双镜像对账; 之后单源回退 (github_raw → sudama → catmisteam).
-/// catmisteam 体量更小 (调研 ~17.5 万), 只作末位回退, 可能有个别独有条目.
+// 前两项是双镜像, 对账后取用; 其余单源回退.
 const KEY_SOURCES: &[(&str, &str)] = &[
     (
         "jsdmirror",
@@ -34,8 +33,7 @@ const KEY_SOURCES: &[(&str, &str)] = &[
     ("catmisteam", "https://catmisteam.com/depotkeys.json"),
 ];
 
-/// token 源: sudama 优先 (8173 条最全); ManifestHub 家族 (5090 条) 是 sudama
-/// 的子集 (实测 0 独有), 只作 sudama 不可达时的 GitHub 回退.
+// sudama 优先, 其余只作回退.
 const TOKEN_SOURCES: &[(&str, &str)] = &[
     ("sudama", "https://api.993499094.xyz/appaccesstokens.json"),
     (
@@ -52,7 +50,6 @@ const TOKEN_SOURCES: &[(&str, &str)] = &[
     ),
 ];
 
-/// 单份 Community 快照的准备状态.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommunitySnapshotState {
     Cached {
@@ -65,18 +62,13 @@ pub enum CommunitySnapshotState {
     Unavailable,
 }
 
-/// key/token 两份快照的后台准备结果.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommunitySnapshotReport {
     pub depot_keys: CommunitySnapshotState,
     pub access_tokens: CommunitySnapshotState,
 }
 
-/// 校验已有缓存, 缺失时按内置顺序下载并原子落盘.
-///
-/// # Errors
-///
-/// 失败会收敛为对应快照的 [`CommunitySnapshotState::Unavailable`], 不暴露正文.
+// 失败收敛为 Unavailable, 不把正文错误抛出去.
 pub fn ensure_community_snapshots(
     cache_dir: &Path,
     timeouts: WinHttpTimeouts,
@@ -121,7 +113,7 @@ fn ensure_snapshot(
         }
     }
 
-    // depot key 走双镜像对账; token 只有单源, 保持按序取用.
+    // depot key 走双镜像对账; token 只有单源, 按序取用.
     let candidate = if matches!(kind, SnapshotKind::DepotKey) {
         reconciled_candidate(max_bytes, max_entries, sources, timeouts)
     } else {
@@ -140,9 +132,8 @@ fn ensure_snapshot(
     }
 }
 
-/// 双镜像策略: 两个镜像都成功则逐 key 对账, 仅两源一致的 key 保留; 单镜像
-/// 成功降级用该源; 都失败时回退到镜像之后的单源链 (github_raw 信任原站, 不对账).
-/// 约定: sources 前两项是镜像, 之后的源作为单源回退链.
+// sources 前两项是镜像: 都成功时只保留两源一致的 key, 单个成功直接用,
+// 都失败回退到后面的单源链.
 fn reconciled_candidate(
     max_bytes: usize,
     max_entries: usize,
@@ -192,7 +183,7 @@ where
     } else {
         diagnostic("depot keys: both mirrors failed, trusting origin");
     }
-    // 镜像不可用时的单源回退链 (github_raw 等), 信任原站.
+    // 镜像不可用时走后面的单源链, 直接信任原站.
     for &(source, url) in sources.get(2..).unwrap_or(&[]) {
         if let Some(body) = fetch(source, url) {
             return Some((source, body));
@@ -201,7 +192,6 @@ where
     None
 }
 
-/// 单源策略: 按顺序返回第一个校验通过的源.
 fn first_valid_candidate(
     kind: SnapshotKind,
     max_bytes: usize,
@@ -217,7 +207,6 @@ fn first_valid_candidate(
     None
 }
 
-/// 取回单份快照并校验, 失败返回 None (限长与条目上限与原逻辑一致).
 fn fetch_valid_body(
     kind: SnapshotKind,
     url: &str,
@@ -240,8 +229,6 @@ fn fetch_valid_body(
     Some(response.body)
 }
 
-/// 逐 key 对账两个镜像正文: 两源键值完全一致的 key 保留, 其余丢弃.
-/// 返回 (对账后正文, 丢弃的 key 数); 对账结果为空时返回 None 由调用方回退.
 fn reconcile_key_snapshots(
     first: &[u8],
     second: &[u8],
@@ -419,7 +406,6 @@ mod tests {
         );
     }
 
-    /// sudama 最全 (8173), 必须排最前; ManifestHub 家族只作回退.
     #[test]
     fn token_snapshot_sudama_takes_priority_over_manifesthub_fallback() {
         assert_eq!(
