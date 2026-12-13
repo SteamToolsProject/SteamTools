@@ -1,54 +1,37 @@
-//! steamwebhelper 的 CEF 调试通道选择与命令行改写 (纯字符串).
-//!
-//! 商店注入靠 CDP, 而 CDP 端点由 steamwebhelper 的命令行决定. 与其在 Steam 根
-//! 目录长期留一个 `.cef-enable-remote-debugging` 开着固定 8080, 不如 hook
-//! `CreateProcessW` 自己给参数 (ADR 0010).
-//!
-//! 首选 [`DebugChannel::Pipe`]: 走继承的 fd 3/4, **没有端口可扫、没有 URL 可
-//! 连**, 只有持有管道的父进程能用. [`DebugChannel::Port`] 是它走不通时的回退 —
-//! 端口随机化只是纵深防御, 本机进程照样能读命令行拿到端口.
+//! webhelper 的 CEF 调试通道选择与命令行改写.
 
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
-/// CEF 未被我们接管时的历史端口 (`.cef-enable-remote-debugging` 时代).
+/// 未接管 CEF 时的历史端口.
 pub const LEGACY_CDP_PORT: u16 = 8080;
 
 const WEBHELPER_EXE: &str = "steamwebhelper.exe";
 
-/// 要从命令行里剥掉的调试相关参数.
-///
-/// `--remote-allow-origins`: Steam 实机上把它设成 `*`, 等于拆掉 Chromium 111+
-/// "默认拒绝一切带 Origin 头的 ws 升级" 这道防线 — 恶意网页就能连上 CDP 驱动
-/// Steam. 我们自己的 ws 客户端不发 Origin, 剥掉它只挡浏览器, 不影响注入.
+/// 要剥掉的调试参数.
+/// `--remote-allow-origins=*` 会放行任意 Origin 的 ws 连接, 剥掉只挡浏览器.
 const STRIP_PREFIXES: &[&str] = &["--remote-debugging-", "--remote-allow-origins"];
 
 static SESSION_PORT: AtomicU16 = AtomicU16::new(0);
 static SESSION_PORT_LIVE: AtomicBool = AtomicBool::new(false);
 
-/// 本会话给 webhelper 分配的调试端口; 0 表示尚未分配 (hook 没装上).
+/// 本会话分配的调试端口, 0 表示未分配.
 pub fn cef_debug_port() -> u16 {
     SESSION_PORT.load(Ordering::SeqCst)
 }
 
-/// 会话端口真的写进了某次 webhelper 的命令行.
-///
-/// 分配端口 ≠ 端口会被监听: hook 若没赶上 (或压根没挂到发起调用的模块),
-/// webhelper 用的还是它自己的参数. 在这个标记置位前, CDP 必须去连 8080,
-/// 否则就是对着一个没人监听的随机端口空转 — 实测过的失败形态.
+/// 端口已写进 webhelper 命令行才置位.
+/// 只分配端口不等于会被监听, 未置位前 CDP 应连 8080.
 pub fn mark_session_port_live() {
     SESSION_PORT_LIVE.store(true, Ordering::SeqCst);
 }
 
-/// 会话端口是否已确认可用.
 pub fn session_port_live() -> bool {
     SESSION_PORT_LIVE.load(Ordering::SeqCst)
 }
 
-/// 让系统挑一个空闲高位端口并记下来. 立刻释放, 由 CEF 去真正绑定.
-///
-/// 释放到 CEF 绑定之间有竞态窗口, 但这只影响可用性 (端口被抢就连不上),
-/// 不影响正确性; 换来的是不必自己造随机数, 也基本不会撞到在用端口.
+/// 让系统挑空闲端口后立刻释放, 由 CEF 绑定.
+/// 释放到绑定之间有竞态, 只影响可用性.
 pub fn alloc_cef_debug_port() -> u16 {
     let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
         return 0;
@@ -62,8 +45,7 @@ pub fn alloc_cef_debug_port() -> u16 {
     port
 }
 
-/// CDP 连接目标: 确认改写成功才用本会话端口, 否则退回 8080
-/// (兼容已在跑的 webhelper / 用户自留的 `.cef-enable-remote-debugging`).
+/// 确认改写成功才用会话端口, 否则退回 8080.
 pub fn cdp_host_port() -> String {
     if session_port_live() {
         host_port_for(cef_debug_port())
@@ -79,10 +61,7 @@ fn host_port_for(port: u16) -> String {
     }
 }
 
-/// 这次 `CreateProcessW` 是不是在拉起 webhelper 的**主**进程.
-///
-/// `--type=` 说明是 CEF 自己 fork 的 renderer/gpu/utility: 那些不该加调试参数
-/// (而且由 webhelper 自己拉起, 本不该经过 steam.exe 的 hook).
+/// 是否在拉起 webhelper 主进程. 带 --type= 的是 CEF 子进程, 不加调试参数.
 pub fn is_webhelper_launch(app_name: Option<&str>, cmdline: Option<&str>) -> bool {
     if cmdline.is_some_and(|c| c.contains("--type=")) {
         return false;
@@ -103,22 +82,16 @@ fn exe_is_webhelper(path: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case(WEBHELPER_EXE))
 }
 
-/// webhelper 该开哪种调试通道.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DebugChannel {
-    /// 完全不开 — `catalog_add` 关掉时如此.
     None,
-    /// 继承的 fd 3/4, **不开任何端口** (ADR 0010 B 档).
+    /// 走继承的 fd 3/4, 不开端口.
     Pipe,
-    /// 本会话随机高位端口; pipe 走不通时的回退.
+    /// pipe 走不通时的回退端口.
     Port(u16),
 }
 
-/// 剥掉调试相关参数再按指定通道重挂.
-///
-/// 先剥后加所以幂等: 重复调用 (或 Steam 自己已经加过) 都不会叠参数.
-/// `STRIP_PREFIXES` 里的 `--remote-debugging-` 同时覆盖 `-port`/`-pipe`,
-/// 所以切换通道时不会两种参数并存.
+/// 先剥掉旧调试参数再重挂, 保证幂等且不并存两种通道.
 pub fn rewrite_webhelper_cmdline(cmdline: &str, channel: DebugChannel) -> String {
     let mut parts: Vec<&str> = split_args(cmdline)
         .into_iter()
@@ -142,7 +115,7 @@ fn is_stripped_flag(token: &str) -> bool {
     STRIP_PREFIXES.iter().any(|p| bare.starts_with(p))
 }
 
-/// 按空白切 token, 引号内的空白不算分隔; 返回原文切片 (保留引号).
+/// 按空白切分, 引号内空白不算分隔.
 fn split_args(cmd: &str) -> Vec<&str> {
     let bytes = cmd.as_bytes();
     let mut out = Vec::new();
@@ -343,8 +316,7 @@ mod tests {
         assert!(is_webhelper_launch(None, Some(cmd)));
     }
 
-    /// 实机采样 (2026-07-26, Steam buildid 1784778118) 的 webhelper 主进程命令行,
-    /// 截去无关尾巴. 注意 Steam 自己带了 --remote-allow-origins=*.
+    /// 实机采样的主进程命令行, 截去无关尾巴.
     const REAL_CMDLINE: &str = r#""E:\Program Files\Steam\bin\cef\cef.win64\steamwebhelper.exe" -nocrashdialog "-lang=zh_CN" "-cachedir=C:\Users\x\AppData\Local\Steam\htmlcache" "-steampid=31300" "-clientui=E:\Program Files\Steam\clientui" --valve-enable-site-isolation "--remote-allow-origins=*" "--remote-debugging-address=127.0.0.1" "--remote-debugging-port=8080" --enable-smooth-scrolling --disable-quick-menu"#;
 
     #[test]

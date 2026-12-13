@@ -1,13 +1,4 @@
-//! CDP over DevTools pipe: 不开端口的调试通道 (ADR 0010 B 档).
-//!
-//! 与 `cdp_bridge` 的区别只在传输与寻址:
-//!
-//! - 传输: 匿名管道上的 `\0` 分隔裸 JSON, 没有 HTTP 也没有 WebSocket 帧.
-//! - 寻址: pipe 模式没有 `/json` 列表, 页面要靠 `Target.getTargets` 找,
-//!   再用 `Target.attachToTarget{flatten:true}` 拿 `sessionId`; 之后每条消息带
-//!   上它就等价于原来"连到某个 page 的 ws".
-//!
-//! 注入脚本与 pending 解析仍复用 `cdp_bridge`, 这里只负责把话送到.
+//! 走 DevTools 管道的 CDP 通道, 不开端口.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,10 +18,7 @@ use crate::config_panel::{
     PanelState, ViewRole, LIBRARY_MENU_DRAIN_JS,
 };
 
-/// 单次 CDP 调用的等待上限.
-///
-/// 比 ws 版的 1.5s 宽松一点: 管道没有连接建立开销, 但 CEF 忙时回得慢,
-/// 卡死风险由读线程隔离, 不会拖住轮询线程之外的东西.
+/// 单次调用上限, 比 ws 版宽松些.
 const CALL_TIMEOUT: Duration = Duration::from_millis(2500);
 const REPLY_QUEUE_CAPACITY: usize = 64;
 const MAX_PARKED_REPLIES: usize = 256;
@@ -62,18 +50,14 @@ pub struct CdpPipeSession {
 }
 
 impl CdpPipeSession {
-    /// 接管管道并起读线程.
-    ///
-    /// 匿名管道的 `ReadFile` 是阻塞的且没有超时, 所以读必须独占一个线程 —
-    /// 否则 CEF 一不吭声就会把整条轮询线程钉死.
+    /// 接管管道并起读线程, 读是阻塞的不能占轮询线程.
     pub fn new(pipe: DevToolsPipe) -> Self {
         let pipe = Arc::new(pipe);
         let (tx, rx) = mpsc::sync_channel(REPLY_QUEUE_CAPACITY);
         let reader = Arc::clone(&pipe);
         let counters = Arc::new(PipeFrameCounters::default());
         let reader_counters = Arc::clone(&counters);
-        // 起不来线程就没人收回复, 后续调用会全部超时 → 验活失败 → 回退端口模式.
-        // 这条降级路径本来就有, 所以这里不必额外处理.
+        // 起线程失败就走超时回退, 不用在这里处理.
         let _ = std::thread::Builder::new()
             .name("cdp-pipe".into())
             .spawn(move || read_loop(&reader, &tx, &reader_counters));
@@ -165,10 +149,7 @@ impl CdpPipeSession {
             .collect())
     }
 
-    /// 附着到目标, 拿到后续消息要带的 `sessionId`.
-    ///
-    /// `flatten: true` 是关键: 否则回复得靠 `Target.receivedMessageFromTarget`
-    /// 事件套一层, 那套 API 已废弃.
+    /// 附着到目标拿 `sessionId`, 必须带 `flatten: true`.
     pub fn attach(&mut self, target_id: &str) -> Result<String, String> {
         let r = self.call(
             "Target.attachToTarget",
@@ -189,13 +170,7 @@ impl CdpPipeSession {
         );
     }
 
-    /// 在某个会话里求值并按值取回.
-    ///
-    /// `awaitPromise` 必须 false — 与 ws 版同因: 注入脚本不是 Promise,
-    /// true 会在 CEF 上一直挂起.
-    ///
-    /// `userGesture` 同样与 ws 版一致: 没有它 `window.open` 会被当成非用户触发的
-    /// 弹窗拦掉, 配置页就开不成真窗口.
+    /// 求值取回. `awaitPromise` 要 false, `userGesture` 要 true.
     pub fn eval_value(&mut self, session: &str, expression: &str) -> Result<Value, String> {
         let result = self.call(
             "Runtime.evaluate",
@@ -215,10 +190,10 @@ impl CdpPipeSession {
     }
 }
 
-/// 页面自检: 是不是商店的 app 页. 与 ws 版同一段脚本, 行为保持一致.
+/// 是不是商店 app 页.
 const PROBE_JS: &str = r#"(function(){var h=String(location.href||"");var p=String(location.pathname||"");return /store\.steampowered\.com/.test(h)&&/^\/app\/\d+(?:\/|$)/.test(p);})()"#;
 
-/// 一次轮询: 找商店页 → 注入 → 取回 pending.
+/// 一次轮询: 找商店页并取回 pending.
 pub fn poll_store_pipe(session: &mut CdpPipeSession, inject_js: &str) -> StoreCdpPoll {
     let mut out = StoreCdpPoll::default();
     let targets = match session.targets() {
@@ -249,12 +224,12 @@ pub fn poll_store_pipe(session: &mut CdpPipeSession, inject_js: &str) -> StoreCd
                 t.url.chars().take(80).collect::<String>()
             ));
         }
-        // pipe 模式能直接拿到 url, 不必像 ws 版那样对所有 page 盲试.
+        // 有 url 就不用对每个 page 盲试.
         if !is_store_app_url(&t.url) {
             continue;
         }
         match inject_one(session, &t.target_id, inject_js) {
-            // 商店首页 / 促销页不是 app 页, 是常态而非错误 — 记 note 会刷屏.
+            // 不是 app 页是常态, 不记 note.
             Ok(Injected::NotAnAppPage) => {}
             Ok(Injected::Done {
                 mounted,
@@ -292,9 +267,8 @@ pub fn poll_store_pipe(session: &mut CdpPipeSession, inject_js: &str) -> StoreCd
     out
 }
 
-/// 一次注入的结果. 区分"不是 app 页"与"出错" — 前者是常态.
+/// 区分不是 app 页和出错, 前者是常态.
 enum Injected {
-    /// 页面在商店域下但不是 `/app/<id>`, 无事可做.
     NotAnAppPage,
     Done {
         mounted: bool,
@@ -303,9 +277,7 @@ enum Injected {
     },
 }
 
-/// 附着 → 自检 → 注入 → 取队列 → 脱离.
-///
-/// 无论中途哪步失败都要 detach, 否则 CEF 侧会攒下一堆僵尸会话.
+/// 附着注入后必 detach, 不然会攒僵尸会话.
 fn inject_one(
     session: &mut CdpPipeSession,
     target_id: &str,
@@ -597,13 +569,7 @@ fn wait_for_pipe(timeout: Duration) -> Option<DevToolsPipe> {
     }
 }
 
-/// pipe 版商店桥.
-///
-/// 返回 `false` = 这条路没跑通, 调用方应回退到端口模式并记下来.
-/// 返回只发生在"确定不可用"时; 一旦跑通就长驻不返回.
-///
-/// 回调用 `&mut dyn` 而非泛型: 调用方要在本函数返回 `false` 后把同一组闭包原样
-/// 交给端口版循环, 借用比按值传更顺手; 600ms 一轮也谈不上分发开销.
+/// 管道版商店桥, 跑通后长驻, 不可用才返回 false.
 pub fn run_store_pipe_loop(
     poll_every: Duration,
     make_js: &mut dyn FnMut() -> String,
@@ -619,7 +585,7 @@ pub fn run_store_pipe_loop(
     };
     let mut session = CdpPipeSession::new(pipe);
 
-    // 拿到管道 ≠ CEF 那头已经就绪. 多试几次再判死刑, 否则冷启动会误判.
+    // 管道到手不等于 CEF 就绪, 多试几次.
     let mut ready = false;
     let mut last_err = String::new();
     for _ in 0..20 {
@@ -641,8 +607,7 @@ pub fn run_store_pipe_loop(
     let mut last_pages: usize = 0;
     let mut announced = false;
     let mut dead_rounds = 0u32;
-    // "一个商店页都没摸到" 每轮都会复现: 只在刚进入这个状态时记一次.
-    // 按时间节流不行 — 没开商店页是常态, 定时重记就是每小时几百行长日志.
+    // 没商店页是常态, 只在刚进入时记一次.
     let mut zero_logged = false;
     loop {
         let js = make_js();
@@ -698,7 +663,7 @@ pub fn run_store_pipe_loop(
                         dead_rounds = 0;
                         announced = false;
                     }
-                    None => return true, // 通道本身是好的, 只是 Steam 没了
+                    None => return true, // 只是 Steam 没了
                 }
             }
         }
@@ -720,7 +685,7 @@ fn str_field(v: &Value, key: &str) -> String {
         .to_owned()
 }
 
-/// 读线程: 按 `\0` 切帧, 解析后先区分 event 与 reply.
+/// 读线程按 `\0` 切帧.
 fn read_loop(
     pipe: &DevToolsPipe,
     reply_tx: &mpsc::SyncSender<Value>,
@@ -744,7 +709,7 @@ fn read_loop(
                 return;
             }
         }
-        // 防御: 对端一直不发 \0 就别无限涨.
+        // 对端不发 \0 就别无限涨.
         if acc.len() > 64 * 1024 * 1024 {
             return;
         }

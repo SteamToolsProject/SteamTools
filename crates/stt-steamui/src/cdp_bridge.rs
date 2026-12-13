@@ -1,8 +1,4 @@
-//! 进程内 CEF 远程调试桥: 向商店页注入脚本并取回入库点击.
-//!
-//! 端点由 `store_debug::cdp_host_port()` 给 (本会话端口, 见 ADR 0010);
-//! hook 没赶上时回退 8080, 兼容已经在跑的 webhelper.
-//! 不猜 CEF vtable; 跑在 host 工作线程.
+//! 端口通道的 CDP 桥, 向商店页注入并取回点击.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -42,15 +38,7 @@ impl StorePendingJob {
     }
 }
 
-/// CDP 专用短脚本: 大脚本在 CEF evaluate 上偶发挂起; 短脚本狗粮已验证 near-cart 可挂.
-///
-/// 点击只入 `window.__SteamToolsPending`, 由 [`DRAIN_JS`] 取走 — 商店页的 CSP
-/// `connect-src` 只放行 `127.0.0.1:27060` (Steam 自己占着), 页面发不出到别的
-/// 本机端口的请求, 所以不存在"直接回传"这条路.
-///
-/// 状态:
-/// - STT managed / Steam already_owned → 灰「已入库」, 不可点
-/// - 未管理 → split「入库 | ▾」: 主击全入库; 菜单 全入库/仅游戏/选择 DLC
+/// 商店注入短脚本, 点击只入队列不回传.
 pub const CDP_STORE_INJECT_JS: &str = r##"
 (function(){
   window.__SteamToolsPending = window.__SteamToolsPending || [];
@@ -235,15 +223,11 @@ pub const CDP_STORE_INJECT_JS: &str = r##"
 })()
 "##;
 
-/// CDP 短脚本 (已无占位符待填).
 pub fn cdp_store_inject_js() -> String {
     CDP_STORE_INJECT_JS.to_owned()
 }
 
-/// 工具关掉时用它替换注入脚本: 把已经挂上的按钮摘掉.
-///
-/// 返回 `removed` 只会有一轮, 之后一直是 `off` — 与 `already` 一样不算注入,
-/// 免得每轮刷一行日志.
+/// 关工具时摘按钮的脚本.
 pub const STORE_TEARDOWN_JS: &str = r##"
 (function(){
   var b=document.querySelectorAll("[data-stt-store-btn]");
@@ -263,15 +247,9 @@ pub fn store_teardown_js() -> String {
     STORE_TEARDOWN_JS.to_owned()
 }
 
-/// 一次入库结果: 缺下载数据 (depot key / access token) 时提示用户.
-///
-/// 自绘 DOM 遮罩, 不用 alert — Steam 商店页 CSP / CEF 下 alert 可能被吞, 遮罩稳定可见.
-/// `missing_text` 由调用方按 `MissingDownloadData::describe()` 生成, 如
-/// "下载密钥 (Depot 43)" 或 "访问令牌"; 空串调用方不该调这个函数.
-///
-/// 幂等: 已存在弹窗就更新文案, 不重复叠加. 可每轮 evaluate.
+/// 缺下载数据时弹遮罩提示.
 pub fn store_missing_key_warn_js(app_id: u32, missing_text: &str) -> String {
-    // 只允许中文/字母/数字/空格/逗号/括号, 防止引号/分号/换行进脚本.
+    // 只留安全字符, 防引号进脚本.
     let safe: String = missing_text
         .chars()
         .filter(|c| {
@@ -311,15 +289,12 @@ pub fn store_missing_key_warn_js(app_id: u32, missing_text: &str) -> String {
     )
 }
 
-/// 把一次入库结果写回商店按钮 (短脚本, 可每轮 evaluate).
-///
-/// 只改带 `data-stt-store-btn` 且 `data-stt-app` 对得上的按钮; 对不上就不动.
-/// 成功/失败都用灰态: 成功是「已入库」; 失败保留文案, 下一轮 inject 可恢复 split.
+/// 把结果写回按钮, 只改对得上 app 的那个.
 pub fn store_button_result_js(app_id: u32, ok: bool, label: &str) -> String {
     let safe: String = label
         .chars()
         .map(|c| match c {
-            // 单引号是字面量边界, 分号能终止语句, 都抹成空格 (对显示文本无害).
+            // 引号和分号抹成空格.
             '\\' | '"' | '\'' | ';' | '\n' | '\r' | '\u{2028}' | '\u{2029}' => ' ',
             _ => c,
         })
@@ -345,7 +320,7 @@ pub fn store_button_result_js(app_id: u32, ok: bool, label: &str) -> String {
     )
 }
 
-/// 打开 DLC 多选浮层. `items_json` 为 `[{"id":n,"name":"..."},…]` (serde 生成).
+/// 打开 DLC 多选浮层.
 pub fn store_dlc_picker_js(app_id: u32, items_json: &str, truncated: bool) -> String {
     let foot = if truncated {
         "列表已截断, 仅显示部分候选"
@@ -475,9 +450,7 @@ pub struct StoreCdpPoll {
     /// 结构化入库意图 (含 mode / dlc).
     pub pending_jobs: Vec<StorePendingJob>,
     pub notes: Vec<String>,
-    /// 本轮摸到的商店 app 页 (端口模式 = ws URL; 管道模式 = target id).
-    ///
-    /// 入库结果要回写按钮时, 宿主拿这份名单再 eval 一次短脚本.
+    /// 摸到的商店页, 回写按钮用.
     pub store_targets: Vec<String>,
 }
 
@@ -513,8 +486,7 @@ pub fn poll_store_cdp(host_port: &str, inject_js: &str) -> StoreCdpPoll {
         return out;
     };
 
-    // 策略: 不只信 /json 的 url 字段 (有时商店页短暂不在列表 / 字段滞后).
-    // 对所有带 ws 的 page 目标尝试短注入; 脚本内自检 /app/id, 非商店页秒退.
+    // 不只信 url 字段, 对带 ws 的 page 都试.
     let mut candidates: Vec<(String, String)> = Vec::new();
     let mut sample_urls: Vec<String> = Vec::new();
     for t in arr {
@@ -567,7 +539,7 @@ pub fn poll_store_cdp(host_port: &str, inject_js: &str) -> StoreCdpPoll {
     // 去重 ws
     let mut seen = std::collections::HashSet::new();
     candidates.retain(|(_, ws)| seen.insert(ws.clone()));
-    // 最多试 6 个目标, 避免扫菜单拖死
+    // 最多试 6 个目标.
     candidates.truncate(6);
 
     out.store_pages = candidates
@@ -614,7 +586,7 @@ pub fn poll_store_cdp(host_port: &str, inject_js: &str) -> StoreCdpPoll {
                 }
             }
             Err(e) => {
-                // no-appid 类失败不刷屏; 连接错误记一条
+                // no-appid 不刷屏, 连接错误记一条.
                 let es = e.to_string();
                 if !es.contains("no-appid") {
                     out.notes.push(format!(
@@ -641,10 +613,7 @@ pub fn poll_store_cdp_default() -> StoreCdpPoll {
     poll_store_cdp(&cdp_host_port(), STORE_INJECT_JS)
 }
 
-/// 从 `/json/version` 的 `Browser` 字段解析 Chrome 主版本号.
-///
-/// 输入可以是整个 `/json/version` 响应, 也可以直接是 Browser 字段值;
-/// `"Chrome/126.0.0.0"` → 126. 字段缺失 / 不是 Chrome / 垃圾输入一律 None.
+/// 解析 Chrome 主版本号.
 pub fn parse_browser_major(version_json: &str) -> Option<u32> {
     let browser = serde_json::from_str::<Value>(version_json)
         .ok()
@@ -659,23 +628,14 @@ pub fn parse_browser_major(version_json: &str) -> Option<u32> {
     }
 }
 
-/// 回退端口上的端点是不是 steamui 的页面.
-///
-/// 审计实测的 steamui 文档特征: 裸启动页带 `createflags`, 内存页
-/// `data:text/html`, 或 `steamloopback.host` 域 (clientui 页面).
+/// 是不是 steamui 页面.
 pub fn looks_like_steamui_target(url: &str) -> bool {
     url.starts_with("about:blank?createflags=")
         || url.starts_with("data:text/html")
         || url.contains("steamloopback.host")
 }
 
-/// 回退端口 (8080) 上的 CDP 端点校验: attach 前先确认它真是 steamui 的 webhelper.
-///
-/// 1. `/json/version` 的 Browser 必须是 Chrome 且主版本 >= 111 — 111 起
-///    Chromium 默认拒绝带 Origin 头的 ws 升级, 低于它没有 Origin 防线;
-/// 2. `/json` 里至少有一个 `type == "page"` 且带 steamui 页面特征的目标.
-///
-/// 任一失败返回 Err(reason), 调用方必须跳过本轮: 商店按钮降级, 不连陌生端点.
+/// 回退端口校验, 不过就跳过本轮.
 fn verify_cef_endpoint(host_port: &str) -> Result<(), String> {
     let version_body = http_get(
         &format!("http://{host_port}/json/version"),
@@ -719,9 +679,7 @@ pub fn run_store_cdp_loop(
     );
 }
 
-/// 同上, 但每次轮询用 `make_js()` 现生成脚本, 并可捎带配置页.
-///
-/// `on_app` 返回值: 可选的短 JS, 在本轮商店页上 evaluate, 用来改按钮文案.
+/// 后台循环, 可捎带配置页.
 pub fn run_store_cdp_loop_with_js(
     poll_every: Duration,
     make_js: &mut dyn FnMut() -> String,
@@ -739,13 +697,11 @@ pub fn run_store_cdp_loop_with_js(
         .unwrap_or_else(Instant::now);
     let mut last_up = false;
     let mut last_pages: usize = 0;
-    // "一个商店页都没摸到" 每轮都会复现: 只在刚进入这个状态时记一次.
-    // 按时间节流不行 — 没开商店页是常态, 定时重记就是每小时几百行长日志.
+    // 没商店页是常态, 只记一次.
     let mut zero_logged = false;
     loop {
         let js = make_js();
-        // 回退端口 (8080) 是未知服务: hook 没赶上时 Steam 自己的调试参数可能
-        // 原样活着. attach 前先验证它真是 steamui 的 webhelper, 不过就跳过本轮.
+        // 回退端口先验明身份再连.
         if !session_port_live() {
             if let Err(reason) = verify_cef_endpoint(&cdp_host_port()) {
                 if last_fallback_log.elapsed() >= Duration::from_secs(15) {
@@ -756,8 +712,7 @@ pub fn run_store_cdp_loop_with_js(
                 continue;
             }
         }
-        // 单次轮询 panic 不能弄死整条桥: 之前 ws 握手 panic 让线程静默退出,
-        // 表现就是日志停在 store_pages=0 且按钮永远挂不上.
+        // 单次 panic 不能弄死整条桥.
         let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             poll_store_cdp(&cdp_host_port(), &js)
         })) {
@@ -828,7 +783,7 @@ pub fn run_store_cdp_loop_with_js(
     }
 }
 
-/// 配置页一轮 (端口通道): 找客户端窗口, 补挂入口, 需要时开面板并推快照.
+/// 配置页一轮, 走端口通道.
 pub(crate) fn poll_panel_cdp(
     host_port: &str,
     bridge: &mut dyn PanelBridge,
@@ -1034,7 +989,7 @@ fn poll_library_menu_cdp(
     }
 }
 
-/// 只有状态变了才写日志: 600ms 一轮, 常态一律闭嘴.
+/// 状态变了才写日志.
 pub(crate) fn log_panel_step(
     out: &crate::config_panel::PanelStepOutcome,
     title: &str,
@@ -1140,7 +1095,7 @@ pub(crate) fn clip(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-/// 日志用的 why 值: 页面可塞任意长度与控制字符, 先剥 \0/\r/\n 再截 64 字符.
+/// 剥控制字符再截 64 字符.
 fn clip_why(s: &str) -> String {
     s.chars()
         .filter(|c| *c != '\0' && *c != '\r' && *c != '\n')
@@ -1159,7 +1114,7 @@ pub(crate) enum TargetKind {
     Skip,
 }
 
-/// 只看 url 与标题分流; 具体页面对不对由注入脚本自己再判一次.
+/// 按 url 和标题分流.
 pub(crate) fn classify_target(url: &str, title: &str) -> TargetKind {
     if url.contains("store.steampowered.com") || url.contains("steamcommunity.com") {
         return if is_store_app_url(url) {
@@ -1172,8 +1127,7 @@ pub(crate) fn classify_target(url: &str, title: &str) -> TargetKind {
     if title == "SharedJSContext" || title.contains("Menu") || title.contains("Supernav") {
         return TargetKind::Skip;
     }
-    // 客户端窗口的文档是 about:blank?createflags=... 或 data:text/html 的空壳,
-    // 界面由共享上下文渲染进去.
+    // 客户端窗口是空壳文档.
     if url.starts_with("about:blank")
         || url.starts_with("data:text/html")
         || url.contains("steamloopback.host")
@@ -1190,11 +1144,7 @@ pub(crate) fn is_popup_menu_target(url: &str, title: &str) -> bool {
         && (url.starts_with("about:blank") || url.starts_with("data:text/html"))
 }
 
-/// 配置页这一轮要问哪些文档.
-///
-/// 客户端外壳之外还要带上商店/社区那些网页视图: 它们是独立的 CEF 视图, 被合成在
-/// 客户端文档之上, 面板画在下面那层会被整块盖住. 具体画在哪一个由
-/// `PanelState::owner` 按"可见且够大"挑.
+/// 这轮要问哪些文档.
 pub(crate) fn wants_panel_tick(url: &str, title: &str) -> bool {
     if title == "SharedJSContext" || title.contains("Menu") || title.contains("Supernav") {
         return false;
@@ -1204,7 +1154,7 @@ pub(crate) fn wants_panel_tick(url: &str, title: &str) -> bool {
         || url.contains("steamcommunity.com")
 }
 
-/// 这个文档里要不要找导航行挂入口 —— 只有客户端外壳里有那一行.
+/// 是否找导航行挂入口.
 pub(crate) fn hosts_nav_entry(url: &str, title: &str) -> bool {
     classify_target(url, title) == TargetKind::ClientUi
 }
@@ -1269,9 +1219,7 @@ fn session_eval_js(ws_url: &str, js: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 把反馈脚本推到本轮摸到的商店页; 失败只记 note, 不拖垮轮询.
-///
-/// `targets` 在端口模式下是完整 `ws://` URL (见 `poll_store_cdp`).
+/// 推反馈脚本到商店页.
 pub fn push_store_feedback_cdp(targets: &[String], js: &str, on_log: &mut dyn FnMut(String)) {
     if js.is_empty() || targets.is_empty() {
         return;
@@ -1286,10 +1234,7 @@ pub fn push_store_feedback_cdp(targets: &[String], js: &str, on_log: &mut dyn Fn
     }
 }
 
-/// 注入脚本的返回值里, 哪些算"这轮真动了页面".
-///
-/// 挂上/搬动/摘掉算; `already` / `off` / `no-appid` 是常态, 记进日志就是刷屏.
-/// 大脚本没有返回值 (Null), 按动了算.
+/// 哪些返回值算真动了页面.
 pub(crate) fn is_mount_news(res: &Value) -> bool {
     res.as_str().is_none_or(|s| {
         !(s.starts_with("already") || s.starts_with("off") || s.starts_with("no-appid"))
@@ -1350,7 +1295,7 @@ pub fn parse_pending_jobs(v: &Value) -> Vec<StorePendingJob> {
 
 fn http_get(url: &str, timeout: Duration) -> Result<String, String> {
     // 仅支持 http://host:port/path
-    // CEF 常不关连接; 有 Content-Length 按长度收; 否则读到可解析的 JSON 数组为止.
+    // 有长度按长度收, 没有就读到 JSON 收全.
     let url = url
         .strip_prefix("http://")
         .ok_or_else(|| "only http".to_string())?;
@@ -1588,9 +1533,7 @@ impl WsClient {
             msg["params"] = p;
         }
         self.send_text(&msg.to_string())?;
-        // 总时限兜底: 把单次读超时收紧到 deadline 内, 这样阻塞的 read
-        // 也会在总时限附近返回, 再经下方 deadline 检查转成明确超时分类 —
-        // 任何丢回复场景都只让这一轮失败, 不把轮询线程永久挂住.
+        // 总时限兜底, 别把轮询线程挂死.
         let deadline = std::time::Instant::now() + WS_CALL_TIMEOUT;
         self.stream
             .set_read_timeout(Some(WS_CALL_TIMEOUT))
@@ -1605,8 +1548,7 @@ impl WsClient {
             let raw = match self.recv_text() {
                 Ok(raw) => raw,
                 Err(e) => {
-                    // 读超时先到 (read timeout == deadline): 归为总时限超时,
-                    // 让上层能按 reply 超时分类, 而不是一堆底层 io 文案.
+                    // 归为总时限超时.
                     if std::time::Instant::now() >= deadline {
                         return Err(format!(
                             "reply timeout after {}ms for {method}",
@@ -1627,11 +1569,7 @@ impl WsClient {
     }
 
     fn eval_value(&mut self, expression: &str) -> Result<Value, String> {
-        // awaitPromise 必须 false: 注入脚本不是 Promise, true 会在 CEF 上一直挂起,
-        // 导致轮询卡死, host.log 永远停在 store_pages=0.
-        //
-        // userGesture: 没有它 `window.open` 会被当成非用户触发的弹窗直接拦掉
-        // (实测 host.log 报 overlay:blocked). 配置页要开成真窗口就得靠这个.
+        // awaitPromise 要 false, userGesture 要 true.
         let result = self.call(
             "Runtime.evaluate",
             Some(json!({
@@ -1650,11 +1588,11 @@ impl WsClient {
 
     fn send_text(&mut self, text: &str) -> Result<(), String> {
         let payload = text.as_bytes();
-        // 非密码学随机即可; 每帧换一个即可满足 RFC 6455.
+        // 每帧换一个即可.
         let t = WS_KEY_SEQ.fetch_add(1, Ordering::Relaxed) as u32 ^ 0x5a5a_1234;
         let mask = t.to_le_bytes();
         let mut frame = Vec::with_capacity(2 + 8 + 4 + payload.len());
-        frame.push(0x81); // fin + text
+        frame.push(0x81); // 末帧文本
         let n = payload.len();
         if n < 126 {
             frame.push(0x80 | (n as u8));
@@ -1723,7 +1661,7 @@ impl WsClient {
                 0x1 => return String::from_utf8(payload).map_err(|e| e.to_string()),
                 0x8 => return Err("ws closed".into()),
                 0x9 => {
-                    // pong
+                    // 回 pong.
                     let mut frame = vec![0x8a];
                     if payload.len() < 126 {
                         frame.push(0x80 | payload.len() as u8);
@@ -1851,8 +1789,7 @@ mod tests {
         ));
     }
 
-    /// 没有 userGesture, CEF 会把 `window.open` 当成广告弹窗拦掉 —— 配置页就退回
-    /// 页内浮层, 又会被商店那层 CEF 视图盖住 (实测 overlay:blocked).
+    /// 没有 userGesture 会被当弹窗拦掉.
     #[test]
     fn evaluate_carries_a_user_gesture() {
         let js = include_str!("cdp_bridge.rs");
@@ -1916,14 +1853,14 @@ mod tests {
         assert!(s.contains("data-stt-fallback"));
         assert!(s.contains("\"moved \""));
         assert!(s.contains("game_purchase_action_bg"));
-        // 与「添加至购物车」同一套 Steam 按钮类.
+        // 和购物车同一套按钮类.
         assert!(s.contains("btn_blue_steamui btn_medium"));
         assert!(s.contains("btn_grey_steamui btn_medium"));
-        // 试玩版/捆绑包区块不能抢锚点; 间距与原生同为 2px.
+        // 锚点不能被试玩版抢.
         assert!(s.contains("demo_above_purchase"));
         assert!(s.contains("data-ds-bundleid"));
         assert!(s.contains("margin-left:2px"));
-        // managed / split / agecheck / DLC menu
+        // 已入库, 分体按钮, 年龄确认和 DLC 菜单都要有.
         assert!(s.contains("__SteamToolsManaged"));
         assert!(s.contains("data-stt-chev"));
         assert!(s.contains("select_dlc"));
@@ -1938,12 +1875,12 @@ mod tests {
         assert!(js.contains("data-stt-app"));
         assert!(js.contains("570"));
         assert!(js.contains("已入库 570"));
-        // 引号/换行/单引号/分号不能原样进脚本, 否则 evaluate 直接炸.
+        // 危险字符不能原样进脚本.
         let bad = store_button_result_js(1, false, "失败: \"x\ny';pwn");
         assert!(bad.contains("失败:  x y  pwn"));
         assert!(!bad.contains("\"x"));
         assert!(!bad.contains("x\ny"));
-        // 模板不能把标签里的引号漏进字面量; 成功/失败都用 grey.
+        // 标签引号不能漏进字面量.
         assert!(bad.contains("btn_grey_steamui"));
         assert_eq!(
             bad.matches('\'').count(),
@@ -1960,7 +1897,7 @@ mod tests {
         assert!(js.contains("Depot 43, 7"));
         assert!(js.contains("stt-missing-key"));
         assert!(js.contains("刷新清单"));
-        // 幂等: 已存在时只更新文案, 不重复建遮罩.
+        // 已存在只更新文案.
         assert!(js.contains("if(wrap)"));
         assert!(js.contains("return \"update\""));
     }
@@ -1970,14 +1907,13 @@ mod tests {
         let js = store_missing_key_warn_js(570, "访问令牌");
         assert!(js.contains("缺少访问令牌"));
         assert!(js.contains("stt-missing-key"));
-        // 标题是通用的"缺少下载数据".
+        // 标题是通用文案.
         assert!(js.contains("缺少下载数据"));
     }
 
     #[test]
     fn missing_key_warn_js_escapes_hostile_text() {
-        // missing_text 若混入脚本字符必须被剥掉, 不能原样进脚本.
-        // (textContent 赋值无 XSS, 但要保证引号/分号/换行进不了字符串字面量.)
+        // 混入的脚本字符要剥掉.
         let js = store_missing_key_warn_js(1, "下载密钥\"; alert(1); //");
         assert!(!js.contains("; //"));
         assert!(!js.contains("alert(1);"));
@@ -1987,7 +1923,7 @@ mod tests {
 
     #[test]
     fn why_clips_control_chars_and_length() {
-        // 页面可控的 why 值: 控制字符剥掉, 超过 64 字符截断, 不能带换行进日志.
+        // 控制字符剥掉并截断.
         let long = format!("a\u{0}\r\n{}", "x".repeat(200));
         let clipped = clip_why(&long);
         assert_eq!(clipped.len(), 64);
@@ -1998,7 +1934,7 @@ mod tests {
         assert_eq!(clip_why("正常原因"), "正常原因");
     }
 
-    /// 页面 CSP 只放行 27060, 发不出去; 留着只会每次点击都报一条控制台错误.
+    /// 页面发不出到本机端口, 不留回传调用.
     #[test]
     fn cdp_js_does_not_call_out_to_a_local_port() {
         let s = cdp_store_inject_js();
@@ -2007,7 +1943,7 @@ mod tests {
 
     #[test]
     fn ws_key_is_16_bytes_and_varies() {
-        // 曾经这里 copy_from_slice 长度不匹配直接 panic, 把整条 CDP 线程带走.
+        // 两次 key 不能相同.
         let a = base64_16_rand();
         let b = base64_16_rand();
         assert_eq!(a.len(), 24, "16 字节 base64 应为 24 字符");
@@ -2074,8 +2010,7 @@ mod tests {
         ));
     }
 
-    /// 服务端握手后不回任何消息时, call 必须在总时限内失败,
-    /// 不能把轮询线程永久挂住 (实机: 外部客户端抢隐式会话后 reply 永不到).
+    /// 不回复时必须在总时限内失败.
     #[test]
     fn ws_call_bounds_reply_wait_with_deadline() {
         use std::io::{Read, Write};
@@ -2105,7 +2040,7 @@ mod tests {
         });
 
         let ws_url = format!("ws://{addr}/devtools/page/probe");
-        // 读超时给得比总时限长: 只有 deadline 分支能拦住这次等待.
+        // 读超时比总时限长, 靠 deadline 拦.
         let mut client = WsClient::connect(&ws_url, Duration::from_secs(10)).unwrap();
         let start = std::time::Instant::now();
         let err = client.call("Runtime.evaluate", None).unwrap_err();

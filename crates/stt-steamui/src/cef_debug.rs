@@ -1,16 +1,4 @@
-//! hook steam.exe / steamclient64.dll 的进程创建 API, 只改 steamwebhelper 的调试参数.
-//!
-//! 走 IAT 而非 prologue: steam.exe 从导入表调 `CreateProcessW` (已实证), 改指针
-//! 不用猜指令边界. 详见 ADR 0010.
-//!
-//! 2026-08-01 起同时接管 `CreateProcessAsUserW`: steamclient64.dll 经它拉起
-//! webhelper, 只挂 W 时整个会话一次都截不到 (host.log `missed_webhelper
-//! calls=1 webhelper=0`), 8080 无人监听, 入口/面板全部消失.
-//!
-//! # 风险
-//!
-//! 这个 detour 挂在**所有子进程创建**的必经之路上 (包括启动游戏). 因此:
-//! 非目标一律原样透传; 不 panic (跨 FFI 展开是 UB); 不等锁; 改写失败就放行原参数.
+//! 拦进程创建, 只改 webhelper 的调试参数.
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -63,11 +51,7 @@ type CreateProcessAsUserWFn = unsafe extern "system" fn(
 struct HookState {
     /// 已挂上的 (模块名, hook).
     hooks: Vec<(String, IatHook)>,
-    /// 已查过导入表的模块 (基址, 名字) — 不导入 CreateProcessW 的也记着,
-    /// 否则每轮补挂都要把上百个模块的导入表重扫一遍.
-    ///
-    /// 代价: 模块卸载后又在同一基址重新加载会被当成已查过而漏挂. Steam 的
-    /// 这几个 DLL 进程内不卸载, 用这点风险换掉每 2s 一次的全量重扫.
+    /// 查过的模块, 免得每轮重扫导入表.
     examined: BTreeSet<(usize, String)>,
 }
 
@@ -80,7 +64,7 @@ static ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIGINAL_AS_USER_W: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// 关掉时只剥参数不注入, webhelper 就完全不开调试端点.
 static INJECT_ENABLED: AtomicBool = AtomicBool::new(false);
-/// detour 被调用的总次数 (任何子进程) — 用来分辨"没挂上"与"挂上了但没等到 webhelper".
+/// detour 总调用次数, 用来分辨没挂上还是没等到 webhelper.
 static CALLS: AtomicU64 = AtomicU64::new(0);
 /// 认出是 webhelper 主进程的次数.
 static WEBHELPER_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -90,7 +74,7 @@ static REWRITES: AtomicU64 = AtomicU64::new(0);
 static USE_PIPE: AtomicBool = AtomicBool::new(false);
 /// 已成功把管道交给某次 webhelper.
 static PIPE_ARMED: AtomicBool = AtomicBool::new(false);
-/// detour 里建好、等 CDP 桥来取的管道.
+/// detour 建好等桥来取的管道.
 static PENDING_PIPE: Mutex<Option<DevToolsPipe>> = Mutex::new(None);
 
 /// 取走 detour 建好的 CDP 管道 (只有第一个调用者拿得到).
@@ -133,22 +117,13 @@ impl CefDebugReport {
         )
     }
 
-    /// 唯一可信的成功判据: 真的截到过一次 webhelper 启动.
-    ///
-    /// 曾经用"挂上了 steamclient64"当判据, 结果是假阳性 — 拼参数的确实是
-    /// steamclient, 但发起 `CreateProcessW` 的调用落在 `tier0_s64.dll`,
-    /// 于是 hook 报 Attached、端口却没人监听.
+    /// 真截到过 webhelper 才算成功, 挂上模块不算.
     pub fn caught_webhelper(&self) -> bool {
         WEBHELPER_SEEN.load(Ordering::SeqCst) > 0
     }
 }
 
-/// 装上 hook 并分配本会话端口.
-///
-/// `enable`: 通常是 `catalog_add` 开关. 关掉时**仍装 hook**, 但只剥不注入 —
-/// 这样能顺手把 Steam 自己的 8080 与 `--remote-allow-origins=*` 一起摘掉.
-///
-/// 可重复调用: steamclient64 可能比 host 晚加载, 后续再调会补挂新出现的模块.
+/// 装 hook 并分配端口. 关掉时仍装, 只剥参数不注入.
 pub fn install_cef_debug_hook(enable: bool, use_pipe: bool) -> CefDebugReport {
     let mut guard = STATE
         .lock()
@@ -207,7 +182,7 @@ pub fn install_cef_debug_hook(enable: bool, use_pipe: bool) -> CefDebugReport {
                 guard.hooks.push((name.clone(), hook));
             }
         }
-        // steamclient64 走 AsUserW 拉起 webhelper, 两者都要接管 (见模块注释).
+        // steamclient64 走 AsUserW, 两路都要挂.
         if let Ok(mut hook) = unsafe {
             IatHook::new(
                 base,
@@ -249,11 +224,7 @@ pub fn install_cef_debug_hook(enable: bool, use_pipe: bool) -> CefDebugReport {
     }
 }
 
-/// 忙等模块加载并补挂, 直到真的截到 webhelper 启动 (或超时).
-///
-/// webhelper 通常在 steam 启动后几百毫秒内被拉起; 把补挂丢到 watch 循环会错过
-/// 首个主进程. 判据必须是"截到了", 不能是"挂上了某个模块" — 后者会因为发起调用
-/// 的模块没被挂到而假阳性.
+/// 忙等补挂, 直到截到 webhelper 或超时.
 pub fn wait_cef_debug_hook(enable: bool, use_pipe: bool, timeout: Duration) -> CefDebugReport {
     let start = Instant::now();
     let mut last = install_cef_debug_hook(enable, use_pipe);
@@ -266,10 +237,7 @@ pub fn wait_cef_debug_hook(enable: bool, use_pipe: bool, timeout: Duration) -> C
     last
 }
 
-/// 当前已加载的全部模块.
-///
-/// 不写死名单: 拼调试参数的是 steamclient64.dll, 但实测发起 `CreateProcessW`
-/// 的调用可以落在 `tier0_s64.dll` 这样的中间层里. 逐个试, 不导入的自然挂不上.
+/// 全部已加载模块, 不写死名单.
 fn hookable_modules() -> Vec<(String, *const c_void)> {
     let mut out: Vec<(String, *const c_void)> = stt_platform::enumerate_modules()
         .into_iter()
@@ -284,11 +252,7 @@ fn hookable_modules() -> Vec<(String, *const c_void)> {
     out
 }
 
-/// 首次截到 webhelper 时的进程创建参数快照.
-///
-/// 为 `--remote-debugging-pipe` 探路: Chromium 在 Windows 上从继承的 **fd 3/4**
-/// 收发 CDP (已用 Edge 150 实测), 而 fd≥3 靠 MSVCRT 的 `lpReserved2` 块传递.
-/// 能不能干净地塞进去, 取决于 Steam 这边给的 `bInheritHandles` / `STARTUPINFO`.
+/// 首次截到 webhelper 时的创建参数快照.
 static LAUNCH_SNAPSHOT: Mutex<Option<String>> = Mutex::new(None);
 
 /// 取走快照 (只有第一次拿得到内容).
@@ -296,8 +260,7 @@ pub fn take_launch_snapshot() -> Option<String> {
     LAUNCH_SNAPSHOT.try_lock().ok().and_then(|mut g| g.take())
 }
 
-// x64 `STARTUPINFOW` 字段偏移. 这是公开且冻结的 Win32 ABI, 不是猜出来的偏移;
-// 与 iat.rs 里按偏移读 PE 头同理.
+// x64 STARTUPINFOW 字段偏移, 是冻结的 Win32 ABI.
 const SI_CB: usize = 0;
 const SI_DW_FLAGS: usize = 60;
 const SI_CB_RESERVED2: usize = 66;
@@ -348,11 +311,7 @@ unsafe fn snapshot_launch(si: *const c_void, inherit: i32, flags: u32) {
     ));
 }
 
-/// 诊断计数: (detour 总调用, 认出的 webhelper 启动, 实际改写).
-///
-/// `calls=0` 说明 hook 没挂到发起调用的模块; `calls>0 && webhelper=0` 说明
-/// webhelper 走的是别的 API (steamclient64 经 `CreateProcessAsUserW` 拉起,
-/// 2026-08-01 起两路都挂, 若再现则优先怀疑模块 IAT 重定位).
+/// 诊断计数: 总调用, 认出的 webhelper, 实际改写.
 pub fn cef_debug_stats() -> (u64, u64, u64) {
     (
         CALLS.load(Ordering::SeqCst),
@@ -421,10 +380,7 @@ unsafe fn call_original_as_user_w(
     f(h_token, app, cmd, pa, ta, inherit, flags, env, dir, si, pi)
 }
 
-/// 两个 detour 共用的准备阶段: 识别 webhelper、改写命令行、备管道.
-///
-/// 改写缓冲由 `_buffer` 持有, 必须活到原函数调用返回; 调用方负责调原函数
-/// 并走 `finish_launch` 收尾.
+/// 共用准备阶段. 缓冲必须活到原函数返回.
 struct PreparedLaunch {
     _buffer: Option<Vec<u16>>,
     cmd: *mut u16,
@@ -445,7 +401,7 @@ unsafe fn prepare_launch(
     let seen_before = WEBHELPER_SEEN.load(Ordering::SeqCst);
     let mut patched = rewritten_cmdline(app, cmd);
     let is_webhelper = WEBHELPER_SEEN.load(Ordering::SeqCst) > seen_before;
-    // 认出 webhelper 才留快照 — 免得为每个游戏进程都解析一遍 STARTUPINFO.
+    // 只给 webhelper 留快照, 免得每个进程都解析.
     if is_webhelper {
         snapshot_launch(si, inherit, flags);
     }
@@ -526,7 +482,7 @@ unsafe extern "system" fn hk_create_process_w(
     rc
 }
 
-// steamclient64 经 CreateProcessAsUserW 拉起 webhelper (2026-08-01 实机证据).
+// steamclient64 经这条路拉起 webhelper.
 unsafe extern "system" fn hk_create_process_as_user_w(
     h_token: *const c_void,
     app: *const u16,
@@ -563,15 +519,12 @@ fn use_pipe() -> bool {
     USE_PIPE.load(Ordering::SeqCst)
 }
 
-/// 建好 CDP 管道并存下给桥取, 返回要用的 `lpStartupInfo`.
-///
-/// 先占锁再建管道: 反过来的话, 管道建好却存不进去时我们这侧的两端会被 drop
-/// 关掉, 子进程只会拿到一个立刻 EOF 的 fd — 那比不注入更糟.
+/// 建管道并存下给桥取.
 ///
 /// # Safety
 /// `si` 须为 `CreateProcessW` 传入的 `lpStartupInfo`.
 unsafe fn arm_devtools_pipe(si: *const c_void) -> Option<(*const c_void, ChildPipeLaunch)> {
-    // 不等锁 — 这是所有子进程创建的必经之路.
+    // 不等锁, 这是子进程创建的必经之路.
     let mut slot = PENDING_PIPE.try_lock().ok()?;
     let (pipe, launch) = prepare_devtools_pipe(si)?;
     let ptr = launch.startup_info();
@@ -579,9 +532,7 @@ unsafe fn arm_devtools_pipe(si: *const c_void) -> Option<(*const c_void, ChildPi
     Some((ptr, launch))
 }
 
-/// 判断并生成改写后的命令行 (以 NUL 结尾的 UTF-16 缓冲).
-///
-/// 任何一步不确定都返回 `None` = 原样放行. 这个函数不 panic.
+/// 生成改写后的命令行, 不确定就返回 None 放行.
 unsafe fn rewritten_cmdline(app: *const u16, cmd: *mut u16) -> Option<Vec<u16>> {
     let app_str = wide_to_string(app);
     let cmd_str = wide_to_string(cmd);

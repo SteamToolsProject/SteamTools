@@ -1,9 +1,4 @@
-//! steamui 库 UX 业务 detour (U1: FillIn / RunFrame / BuildComplete).
-//!
-//! 偏移由本机 SteamUI.dll (sha 55a42fc0…) IDA 实测钉定:
-//!   CSteamApp::OwnershipFlags = +28, PurchasedTime = +44, AppStateFlags = +60
-//!   CAppOverview_Change::removed_appid = +48 (RepeatedField<u32>: size/cap/elements)
-//! 符号 RVA 来自 pattern 缓存 (exact SHA 门禁); 入口签名未校验前不 attach.
+//! 库页 detour, 偏移按本机 SteamUI.dll 实测.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
@@ -20,17 +15,16 @@ use crate::install::{
 };
 use crate::library_ux::{LibraryUx, RemovalDrainAction};
 
-/// CSteamApp::OwnershipFlags (IDA 实测: GetOwnershipFlags 返回 a1+28).
+/// 偏移 28, GetOwnershipFlags 返回 a1+28.
 pub const C_STEAM_APP_OWNERSHIP_FLAGS: usize = 28;
-/// CSteamApp::PurchasedTime (IDA 实测: GetPurchaseTime 返回 a1+44).
+/// 偏移 44, GetPurchaseTime 返回 a1+44.
 pub const C_STEAM_APP_PURCHASED_TIME: usize = 44;
-/// CSteamApp::AppStateFlags (IDA 实测: GetAppState 返回 a1+60).
+/// 偏移 60, GetAppState 返回 a1+60.
 pub const C_STEAM_APP_APP_STATE_FLAGS: usize = 60;
-/// CAppOverview_Change::removed_appid (RepeatedField<u32>, 布局 size/cap/elements).
+/// 偏移 48, RepeatedField<u32> 的 size/cap/elements 布局.
 pub const C_APP_OVERVIEW_CHANGE_REMOVED_APPID: usize = 48;
-/// k_EAppStateUninstalled.
 pub const E_APP_STATE_UNINSTALLED: u32 = 1;
-/// EAppChangeFlags::AppInfoOrConfig (RunFrame 原调用点实测传 2).
+/// RunFrame 原调用点实测传 2.
 const E_APP_CHANGE_FLAGS_APP_INFO_OR_CONFIG: u64 = 2;
 
 static FN_RUN_FRAME: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -40,7 +34,7 @@ static FN_GET_APP_BY_ID: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut()
 static FN_MARK_APP_CHANGE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static FN_REPEATED_ADD: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
-/// MarkAppChange 的 this (CUpdateManager*), 首次调用时捕获.
+/// 首次 MarkAppChange 调用时捕获的 this.
 static APP_CHANGE_SOURCE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 struct LibraryHooks {
@@ -63,7 +57,7 @@ static MARK_CHANGE_HITS: AtomicU64 = AtomicU64::new(0);
 
 static UX: std::sync::OnceLock<&'static LibraryUx> = std::sync::OnceLock::new();
 
-/// host 注入全局库 UX 状态机 (init 时一次).
+/// host 注入的全局库 UX 状态机, 只设一次.
 pub fn register_ux(ux: &'static LibraryUx) {
     let _ = UX.set(ux);
 }
@@ -72,7 +66,7 @@ fn ux() -> Option<&'static LibraryUx> {
     UX.get().copied()
 }
 
-/// 供 host.log / 工具中心统计: (run_frame, drained, fill_in, build_complete, mark_change).
+/// 统计顺序: run_frame, drained, fill_in, build_complete, mark_change.
 pub fn library_detour_stats() -> (u64, u64, u64, u64, u64) {
     (
         RUN_FRAME_HITS.load(Ordering::Relaxed),
@@ -105,7 +99,7 @@ type GetAppByIDFn = unsafe extern "C" fn(*mut c_void, u32, u8) -> *mut c_void;
 type MarkAppChangeFn = unsafe extern "C" fn(*mut c_void, u32, u64) -> *mut c_void;
 type RepeatedFieldAddFn = unsafe extern "C" fn(*mut c_void, *const u32) -> *mut c_void;
 
-/// 规划并在可能时 attach; 返回最终报告 (含 HooksAttached).
+/// 规划并尝试 attach.
 pub fn try_install_library_detours(
     tools: &ToolRegistry,
     patterns: &PatternStore,
@@ -253,19 +247,17 @@ pub fn try_install_library_detours(
     )
 }
 
-/// 卸补丁 → 调原入口 → 再挂上. 持 HOOKS 锁, 避免并发补丁竞态.
-///
-/// 卸钩失败时 fail-closed: 不调用原函数, 返回 None; 恢复补丁再失败则把
-/// ATTACHED 置 false, 后续调用按未挂补丁直通原入口.
+/// 持 HOOKS 锁卸补丁后调用原入口, 再挂回.
+/// 卸钩失败时不调用原函数, 返回 None.
 ///
 /// # Safety
-/// `f` 必须是已 resolve 的原函数入口; 调用期间补丁已卸.
+/// `f` 必须是已 resolve 的原函数入口, 调用期间补丁已卸.
 unsafe fn call_while_unhooked<R>(f: impl FnOnce() -> R) -> Option<R> {
     let mut slot = HOOKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(hooks) = slot.as_mut() {
-        // 逐个卸补丁 (只卸仍挂着的); 任一失败立即 fail-closed, 不再调原函数.
+        // 任一卸钩失败就不再调原函数.
         let mut detached: Vec<&mut InlineHook> = Vec::with_capacity(4);
         let mut detach_failed = false;
         for h in [
@@ -284,7 +276,7 @@ unsafe fn call_while_unhooked<R>(f: impl FnOnce() -> R) -> Option<R> {
             detached.push(h);
         }
         if detach_failed {
-            // 卸钩失败: 原入口可能仍带半补丁, 跳过本次调用; 尽量恢复已卸下的.
+            // 原入口可能仍带半补丁, 跳过本次调用并恢复已卸下的.
             reattach_detached(&mut detached);
             return None;
         }
@@ -296,7 +288,7 @@ unsafe fn call_while_unhooked<R>(f: impl FnOnce() -> R) -> Option<R> {
     }
 }
 
-/// 把已卸下的补丁逐一挂回; 任一失败置 ATTACHED=false (后续调用直通原入口).
+/// 逐一挂回已卸下的补丁, 任一失败就置 ATTACHED=false.
 fn reattach_detached(detached: &mut [&mut InlineHook]) {
     for h in detached {
         // # Safety
@@ -308,10 +300,7 @@ fn reattach_detached(detached: &mut [&mut InlineHook]) {
 }
 
 /// # Safety
-/// MarkAppChange detour: 首次调用捕获 this (CUpdateManager*), 供移除 drain 通知 UI.
-///
-/// # Safety
-/// 签名与 steamui MarkAppChange 一致 (fastcall: rcx=this, rdx=app_id, r8=flags).
+/// 首次调用捕获 this 供 drain 通知 UI, 签名与 steamui 一致: rcx=this, rdx=app_id, r8=flags.
 unsafe extern "C" fn hk_mark_app_change(
     source: *mut c_void,
     app_id: u32,
@@ -336,7 +325,8 @@ unsafe extern "C" fn hk_mark_app_change(
     }
 }
 
-/// 作为 CSteamUIAppController::RunFrame detour; this 是 controller.
+/// # Safety
+/// this 是 controller.
 unsafe extern "C" fn hk_run_frame(controller: *mut c_void) -> *mut c_void {
     RUN_FRAME_HITS.fetch_add(1, Ordering::Relaxed);
     if let Some(ux) = ux() {
@@ -361,7 +351,7 @@ unsafe extern "C" fn hk_run_frame(controller: *mut c_void) -> *mut c_void {
     }
 }
 
-/// RunFrame 内 drain: 清 OwnershipFlags + 记 removed + MarkAppChange.
+/// 清 OwnershipFlags 并通知 UI.
 fn drain_removals(ux: &LibraryUx, controller: *mut c_void, pending: &[AppId]) {
     let get_app = FN_GET_APP_BY_ID.load(Ordering::SeqCst);
     let mark = FN_MARK_APP_CHANGE.load(Ordering::SeqCst);
@@ -369,7 +359,7 @@ fn drain_removals(ux: &LibraryUx, controller: *mut c_void, pending: &[AppId]) {
         return;
     }
     for &app_id in pending {
-        // 配置里又受管: 跳过 (对标 IsOwned).
+        // 配置里受管则跳过.
         if ux.is_owned(app_id) {
             continue;
         }
@@ -400,7 +390,7 @@ fn drain_removals(ux: &LibraryUx, controller: *mut c_void, pending: &[AppId]) {
             }
         }
         // # Safety
-        // source 由 MarkAppChange detour 捕获 (对标 CAPTURE_THIS); 调用前卸补丁.
+        // source 由 MarkAppChange detour 捕获, 调用前卸补丁.
         let source = APP_CHANGE_SOURCE.load(Ordering::Relaxed);
         if !source.is_null() {
             unsafe {
@@ -414,7 +404,7 @@ fn drain_removals(ux: &LibraryUx, controller: *mut c_void, pending: &[AppId]) {
 }
 
 /// # Safety
-/// 作为 CSteamUIAppController::FillInAppOverview detour; a3 是 CSteamApp*.
+/// a3 是 CSteamApp*.
 unsafe extern "C" fn hk_fill_in(
     controller: *mut c_void,
     overview: *mut c_void,
@@ -457,7 +447,7 @@ unsafe extern "C" fn hk_fill_in(
 }
 
 /// # Safety
-/// 作为 BuildCompleteAppOverviewChange detour; a2 是 CAppOverview_Change*.
+/// a2 是 CAppOverview_Change*.
 unsafe extern "C" fn hk_build_complete(
     controller: *mut c_void,
     change: *mut c_void,

@@ -1,8 +1,5 @@
-//! 诊断: 用宿主同一份 CDP 代码跑一次轮询, 打印结果.
-//!
-//! cargo run -p stt-steamui --example cdp_probe -- [--force]
-//!
-//! `--force` 先删掉页面上已有的按钮再挂 (改了脚本要重挂时用).
+//! 诊断: 跑一次 CDP 轮询并打印结果.
+//! --force 先删已有按钮再挂.
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

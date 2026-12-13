@@ -1,22 +1,17 @@
-//! 库 UX 状态机 (对标 Hooks_SteamUI 的队列 / removed / 购买时间查询).
-//!
-//! 不碰 steamui 内存布局; 业务 detour 装上后调用这些纯逻辑.
+//! 库 UX 的纯逻辑状态机.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use stt_core::{AppId, AppRules};
 
-/// RunFrame 对单个待移除 app 的处理结果.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemovalDrainAction {
-    /// 真拥有 (或策略跳过), 不改 UI.
     SkipSteamOwned,
-    /// 应清 OwnershipFlags 并 MarkAppChange; 若已卸载则进 removed 集合.
+    /// 清 OwnershipFlags, 已卸载时记 removed.
     ClearOwnership { mark_removed_if_uninstalled: bool },
 }
 
-/// 线程安全的库 UX 控制器.
 #[derive(Debug, Default)]
 pub struct LibraryUx {
     inner: Mutex<LibraryUxInner>,
@@ -26,9 +21,9 @@ pub struct LibraryUx {
 struct LibraryUxInner {
     pending_removals: Vec<AppId>,
     removed_app_ids: HashSet<AppId>,
-    /// 配置里受管 (owned) 的 app; RunFrame 跳过它们 (对标 IsOwned).
+    /// 配置里受管的 app, RunFrame 跳过.
     owned: HashSet<AppId>,
-    /// app → 购买时间 (unix 秒), FillIn 写入 CSteamApp::PurchasedTime.
+    /// 购买时间, FillIn 时写入.
     purchase_times: HashMap<AppId, u32>,
 }
 
@@ -37,7 +32,7 @@ impl LibraryUx {
         Self::default()
     }
 
-    /// 全量同步受管集合与购买时间 (host 从 AppRules 推送).
+    /// 从 AppRules 全量同步受管集合与购买时间.
     pub fn sync_from_rules(&self, rules: &AppRules) {
         let mut g = self.lock();
         g.owned.clear();
@@ -50,12 +45,11 @@ impl LibraryUx {
         }
     }
 
-    /// 配置里受管 (owned) 判断; RunFrame 跳过, 避免把刚入库的又摘掉.
+    /// 受管则跳过移除, 避免刚入库又被摘掉.
     pub fn is_owned(&self, app_id: AppId) -> bool {
         self.lock().owned.contains(&app_id)
     }
 
-    /// 当前受管集合快照 (host 在 reload 时做差集).
     pub fn owned_snapshot(&self) -> Vec<AppId> {
         let g = self.lock();
         let mut v: Vec<_> = g.owned.iter().copied().collect();
@@ -63,17 +57,16 @@ impl LibraryUx {
         v
     }
 
-    /// 配置里的购买时间 (unix 秒); 无配置返回 None.
     pub fn purchase_time(&self, app_id: AppId) -> Option<u32> {
         self.lock().purchase_times.get(&app_id).copied()
     }
 
-    /// 已卸载时由 RunFrame 标记 removed (供 BuildComplete 重注入).
+    /// 供 BuildComplete 重注入 removed_appid.
     pub fn mark_removed(&self, app_id: AppId) {
         self.lock().removed_app_ids.insert(app_id);
     }
 
-    /// 跨线程入队; UI RunFrame 再 drain (对标 QueueRemoval).
+    /// 入队后由 RunFrame drain.
     pub fn queue_removal(&self, app_id: AppId) {
         let mut g = self.lock();
         if !g.pending_removals.contains(&app_id) {
@@ -81,7 +74,6 @@ impl LibraryUx {
         }
     }
 
-    /// 取消待移除, 并从 removed 集合拿掉 (对标 CancelRemoval).
     pub fn cancel_removal(&self, app_id: AppId) {
         let mut g = self.lock();
         g.pending_removals.retain(|&id| id != app_id);
@@ -100,13 +92,11 @@ impl LibraryUx {
         self.lock().removed_app_ids.contains(&app_id)
     }
 
-    /// 取出当前 pending 快照并清空队列 (RunFrame 开头 swap).
     pub fn take_pending_removals(&self) -> Vec<AppId> {
         let mut g = self.lock();
         std::mem::take(&mut g.pending_removals)
     }
 
-    /// 全量 overview 变更时注入的 removed_appid 列表.
     pub fn removed_app_ids_snapshot(&self) -> Vec<AppId> {
         let g = self.lock();
         let mut v: Vec<_> = g.removed_app_ids.iter().copied().collect();
@@ -114,10 +104,7 @@ impl LibraryUx {
         v
     }
 
-    /// 单条 pending 在 RunFrame 中的策略 (对标 hkCSteamUIAppControllerRunFrame 循环体).
-    ///
-    /// `steam_owned`: 客户端权威拥有 (上游 IsOwned / MarkOwned); 真拥有则不从库摘.
-    /// `uninstalled`: AppState 已卸载时才写入 removed 集合.
+    /// 真拥有不摘, 已卸载才记 removed.
     pub fn decide_removal(steam_owned: bool, uninstalled: bool) -> RemovalDrainAction {
         if steam_owned {
             RemovalDrainAction::SkipSteamOwned
@@ -128,7 +115,6 @@ impl LibraryUx {
         }
     }
 
-    /// 应用 RunFrame 决策: 若需 mark removed 则写入集合.
     pub fn apply_removal_outcome(&self, app_id: AppId, action: RemovalDrainAction) {
         if let RemovalDrainAction::ClearOwnership {
             mark_removed_if_uninstalled: true,
@@ -138,9 +124,8 @@ impl LibraryUx {
         }
     }
 
-    /// FillInAppOverview: 配置里有该 app 则返回购买时间 (unix 秒).
     pub fn purchase_time_for(rules: &AppRules, app_id: AppId) -> Option<u32> {
-        // 当前模型: addappid 会进 owned; 有 depot key 也算配置项.
+        // 有 depot key 也算配置项.
         if rules.is_owned(app_id) || rules.app_has_depot_key(app_id) {
             rules.purchase_time(app_id)
         } else {
@@ -148,7 +133,7 @@ impl LibraryUx {
         }
     }
 
-    /// 配置重新出现该 app 时取消移除 (对标 NotifyLicenseChanged additions).
+    /// 配置里重新出现时取消移除.
     pub fn on_rules_app_present(&self, app_id: AppId) {
         self.cancel_removal(app_id);
     }

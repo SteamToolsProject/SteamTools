@@ -1,9 +1,4 @@
-//! steamui 侧库 UX: 状态机 + 可降级安装规划.
-//!
-//! 不在此 crate 写死 CSteamApp 偏移; 业务 detour 待布局确认后再挂.
-//!
-//! 失败一律建模成状态报告 (`LibraryUxInstallStatus` / `CefDebugStatus`) 而不是
-//! `Result`: 缺 pattern / 缺符号都属于"该层降级", 宿主照常起.
+//! steamui 侧状态报告, 缺 pattern 时只降级本层.
 
 mod cdp_bridge;
 mod cdp_pipe;

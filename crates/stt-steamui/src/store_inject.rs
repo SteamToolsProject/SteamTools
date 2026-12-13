@@ -1,12 +1,7 @@
-//! 商店页 DOM 注入脚本 (基于本机 CEF 采集的选择器).
-//!
-//! 不依赖 CSteamApp 布局; 点击只入队 app_id, 真正入库走 host/inbox.
+//! 商店页 DOM 注入脚本, 点击只入队 app_id.
 
-/// 写入 `steamtools/store_inject.js` 的脚本正文.
-/// 用 r## 避免 JS 里 `"#id"` 提前结束 raw string.
-///
-/// 注意: 同一 CHTMLWindow 会先空白再导航到商店. 脚本必须可重复执行,
-/// 不能 "跑过一次就永久 return", 否则配额用尽后商店页再也挂不上按钮.
+/// 写入 store_inject.js 的脚本正文, 用 r## 避免提前结束.
+/// 同一窗口会先空白再导航, 脚本必须可重复执行, 不能跑过一次就永久 return.
 pub const STORE_INJECT_JS: &str = r##"
 (function () {
   window.__SteamToolsPending = window.__SteamToolsPending || [];
@@ -157,9 +152,7 @@ pub const STORE_INJECT_JS: &str = r##"
 })();
 "##;
 
-/// 从商店 URL / 路径解析 app_id.
 pub fn app_id_from_store_path(path_or_url: &str) -> Option<u32> {
-    // 支持完整 URL 或 pathname.
     let s = path_or_url.trim();
     let path = if let Some(rest) = s.strip_prefix("https://") {
         rest.find('/').map(|i| &rest[i..]).unwrap_or("/")

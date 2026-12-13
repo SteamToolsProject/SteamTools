@@ -1,12 +1,4 @@
-//! 端到端验证 CDP over pipe 的**会话层**: `Target.getTargets` →
-//! `Target.attachToTarget{flatten}` → `Runtime.evaluate`.
-//!
-//! 用普通 Chromium 跑, 不碰 Steam — 会话层与浏览器无关, 能在这里验穿就说明
-//! 逻辑对, 剩下的只是 webhelper 能不能起来.
-//!
-//! ```text
-//! cargo run -p stt-steamui --example cdp_pipe_probe -- <chromium.exe> <profile-dir>
-//! ```
+//! 用普通 Chromium 验证 CDP over pipe 的会话层.
 
 #![cfg(windows)]
 
@@ -54,7 +46,7 @@ fn main() {
 
     let mut session = stt_steamui::CdpPipeSession::new(pipe);
 
-    // 冷启动要点时间, 与 run_store_pipe_loop 的验活逻辑一致.
+    // 冷启动要等一会.
     let mut targets = Vec::new();
     for _ in 0..20 {
         match session.targets() {

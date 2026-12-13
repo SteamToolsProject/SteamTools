@@ -1,11 +1,4 @@
-//! 客户端界面里的配置入口与面板 (走 CDP 注入, 不碰原生符号).
-//!
-//! 入口: 克隆导航栏上现成的一个 tab, 只改文字 — 字体/间距/hover 全是 Steam 自己的,
-//! 我们既不用认它那串 hash 类名, 也不用手写像素.
-//! 面板: TSX 构建出的单文件 IIFE, 只在这里划出 Rust 生命周期的边界.
-//!
-//! 回传只走页内队列 + 宿主轮询取走: 页面发不出网络请求到本机端口 (CSP),
-//! 这条路已经证伪过一次, 别再往那边走.
+//! 配置入口与面板, 走 CDP 注入.
 
 use serde_json::Value;
 use stt_config::{ConfigIntent, ConfigSnapshot};
@@ -13,22 +6,15 @@ use stt_config::{ConfigIntent, ConfigSnapshot};
 /// 一次 tick 最多认这么多条意图; 页面刷再多也没用.
 const MAX_INTENTS: usize = 16;
 
-/// 小于这个尺寸的视图不算"摆在用户面前".
-///
-/// SharedJSContext 报的是 visible 但只有 1x1, 各种弹出菜单也都很小 —— 面板画到
-/// 那里面等于没画.
+/// 小于这个尺寸不算摆在面前, 1x1 的视图画了也没用.
 const MIN_SURFACE: f64 = 400.0;
 
-/// 从 tick 结果里读一条边长; 读不到当 0 (也就是"不算摆在面前").
+/// 读一条边长, 读不到当 0.
 fn surface_side(v: &Value, key: &str) -> f64 {
     v.get(key).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
-/// 每轮都跑的短脚本: 补挂入口 + 取走意图 + 报告面板状态.
-///
-/// 挂进导航行以后就是一次 `querySelector` 直接返回; 只有还在兜底状态时才隔几轮
-/// 重扫一次 —— Steam 刚启动时窗口文档是个空壳, 那时候扫不到导航行是常态,
-/// 挂完兜底就不再看等于永远错过.
+/// 每轮短脚本: 补挂入口, 取意图, 报状态.
 pub const NAV_TICK_JS: &str = r##"
 (function(){
   var d=document,b=d.body;
@@ -186,9 +172,7 @@ pub const NAV_TICK_JS: &str = r##"
 })()
 "##;
 
-/// 记录库里受管 App 的右键上下文, 但始终放行 Steam 原菜单.
-///
-/// 判 app_id 靠胶囊图 URL. 库行的类名是混淆的, 不能拿来当契约.
+/// 记录受管 app 右键, 放行原菜单. 认 app 靠胶囊图 URL.
 pub const LIBRARY_MENU_JS: &str = r##"
 (function(){
   if(window.__SteamToolsMenuHandler) return "already";
@@ -316,7 +300,7 @@ pub const LIBRARY_MENU_DRAIN_JS: &str = r##"
 })()
 "##;
 
-/// 把"哪些 app 是我们加的"推给页面 —— 右键时要即刻判断, 来不及问宿主.
+/// 推受管 app 列表给页面, 右键时即刻判断.
 pub fn managed_apps_js(ids: &[u32]) -> String {
     let list: Vec<String> = ids.iter().map(u32::to_string).collect();
     format!("window.__SteamToolsManaged=[{}];", list.join(","))
@@ -334,20 +318,15 @@ pub const LIBRARY_MENU_TEARDOWN_JS: &str = r##"
 })()
 "##;
 
-/// 每轮的 tick 脚本.
-///
-/// `mount_entry` 只在客户端外壳里为真: 网页视图里没有导航行, 在那儿挂兜底入口
-/// 会让商店页角上多出一个按钮.
+/// tick 脚本, `mount_entry` 只在客户端外壳为真.
 pub fn nav_tick_js(mount_entry: bool) -> String {
     format!("window.__SteamToolsMountEntry={mount_entry};{NAV_TICK_JS}")
 }
 
-/// 打开配置面板 (只在宿主判定该开时跑一次, 不进每轮的热路径).
-///
-/// 产物由 `ui/` 的 Preact + TSX 工具链显式构建, Rust 只嵌入已经检查过的静态包.
+/// 打开配置面板.
 pub const PANEL_JS: &str = include_str!("../ui/embed/panel.iife.js");
 
-/// 只摘面板, 留着入口 — 用户在别的视图里关掉时, 宿主用它同步其余视图.
+/// 只摘面板留入口, 供同步其他视图.
 pub const PANEL_CLOSE_JS: &str = r##"
 (function(){
   window.__SteamToolsWant=false;
@@ -364,7 +343,7 @@ pub const PANEL_CLOSE_JS: &str = r##"
 })()
 "##;
 
-/// 工具关掉时摘掉入口与面板 — 留着一个点了没反应的入口比没有还糟.
+/// 关工具时摘入口与面板.
 pub const NAV_TEARDOWN_JS: &str = r##"
 (function(){
   var d=document,n=0,i;
@@ -392,7 +371,7 @@ pub fn snapshot_json(snapshot: &ConfigSnapshot) -> Option<String> {
     serde_json::to_string(snapshot).ok()
 }
 
-/// 能在某个页面里求值的东西 (ws 会话或管道会话); 面板逻辑因此只写一份.
+/// 页面求值接口, ws 和管道共用.
 pub(crate) trait EvalTarget {
     fn eval(&mut self, phase: &str, js: &str) -> Result<Value, String>;
 }
@@ -403,7 +382,7 @@ pub trait PanelBridge {
     fn enabled(&mut self) -> bool;
     /// 当前要显示的快照 (面板开着时才要).
     fn snapshot(&mut self) -> Option<ConfigSnapshot>;
-    /// 我们自己入库的 app —— 库右键每轮都要, 所以宿主该缓存, 别每轮扫盘.
+    /// 受管 app, 宿主应缓存别每轮扫盘.
     fn managed_apps(&mut self) -> Vec<u32>;
     /// 页面发回来的改动.
     fn on_intents(&mut self, intents: &[ConfigIntent]);
@@ -417,14 +396,13 @@ pub struct PanelState {
     last_json: std::collections::HashMap<String, String>,
     /// 上一轮工具是开着的.
     armed: bool,
-    /// 面板该不该显示 —— 整个会话一份, 不是每个文档一份.
+    /// 面板是否显示, 全会话一份.
     open: bool,
-    /// 上一轮各视图的样子, 用来挑面板画在哪个. 上一轮的数据就够 ——
-    /// 从 Steam 起来就一直在收, 等用户点入口时早就齐了.
+    /// 上一轮视图, 用来挑面板位置.
     views: Vec<ViewInfo>,
-    /// 本轮正在收的; 一轮结束时顶替 `views`.
+    /// 本轮正在收的, 一轮结束顶替 views.
     pending: Vec<ViewInfo>,
-    /// 上次推给各文档的"我们管着哪些 app", 没变就不重推.
+    /// 上次推的受管列表, 没变不重推.
     last_managed: std::collections::HashMap<String, String>,
     /// 最近一次受管 App 右键. 只在少数轮次内匹配新出现的菜单 target.
     pending_menu: Option<PendingLibraryMenu>,
@@ -442,14 +420,12 @@ struct PendingLibraryMenu {
 
 type PendingMenuContext<'a> = (&'a str, u32, Option<(i32, i32)>);
 
-/// 这一轮怎么对待某个视图.
-///
-/// 单独成型而不是两个相邻的 `bool` 参数: 那种调用点写反了也照样编译.
+/// 本轮对视图的处理方式.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewRole {
     /// 配置页这一层开着; 关掉时只做收尾.
     pub enabled: bool,
-    /// 这个文档里要找导航行挂入口 —— 只有客户端外壳有那一行.
+    /// 是否找导航行挂入口, 只有外壳有.
     pub hosts_entry: bool,
 }
 
@@ -457,7 +433,7 @@ pub struct ViewRole {
 #[derive(Debug, Clone)]
 struct ViewInfo {
     key: String,
-    /// 客户端外壳 (导航行在这儿), 而不是商店/社区那种网页视图.
+    /// 是否客户端外壳.
     shell: bool,
     showing: bool,
 }
@@ -485,13 +461,9 @@ impl PanelState {
         });
     }
 
-    /// 面板画在哪个视图.
-    ///
-    /// 商店/社区是独立的 CEF 视图, 被合成在客户端文档之上 —— 它摆在面前时,
-    /// 画在客户端文档里的会被整块盖住 (只从边上露一条). 所以显示中的网页视图优先,
-    /// 没有才回落到客户端外壳.
+    /// 面板画在哪个视图, 网页视图优先.
     fn owner(&self) -> Option<&str> {
-        // 头一轮还没有上一轮的数据, 那就用本轮已经收到的 —— 不然冷启动要白等一轮.
+        // 首轮用本轮数据, 不然要白等一轮.
         let seen = if self.views.is_empty() {
             &self.pending
         } else {
@@ -561,18 +533,13 @@ pub(crate) struct PanelStepOutcome {
     pub tick: PanelTick,
     /// 这轮刚把面板打开.
     pub opened: bool,
-    /// 这轮是这个文档报的"用户要看面板" —— 用来确认没人点时不该自己开.
+    /// 本文档是否刚报要开面板.
     pub asked: bool,
-    /// 那一下是怎么来的 (`click:user` / `click:synthetic`), 供诊断.
+    /// 要开面板的来源, 供诊断.
     pub asked_why: String,
 }
 
-/// 一个页面一轮: 补挂入口 → 收意图 → 按会话状态开关面板 → 推快照.
-///
-/// `enabled` 为假时只做一件事: 把上一次挂的东西摘掉.
-///
-/// 只在客户端外壳里跑 —— 面板本体会开成一个**真窗口**, 不再是页内浮层,
-/// 所以不必往商店/社区那些 CEF 视图里各放一份.
+/// 一页一轮: 挂入口, 收意图, 开关面板, 推快照.
 pub(crate) fn panel_step(
     key: &str,
     target: &mut dyn EvalTarget,
@@ -607,7 +574,7 @@ pub(crate) fn panel_step(
         bridge.on_recon(sample);
     }
     state.note_view(key, role.hosts_entry, tick.showing);
-    // 库在客户端外壳里, 右键菜单只装那儿; 装一次, 之后每轮只推一次"哪些是我们的".
+    // 右键菜单只装外壳, 受管列表没变不重推.
     if role.hosts_entry && tick.mounted() {
         if !tick.menu_armed {
             target.eval("library_menu_install", LIBRARY_MENU_JS)?;
@@ -641,7 +608,7 @@ pub(crate) fn panel_step(
     }
 
     if !state.open {
-        // 关掉了 —— 收干净.
+        // 关掉了就收干净.
         if tick.has {
             target.eval("panel_close", PANEL_CLOSE_JS)?;
         }
@@ -657,8 +624,7 @@ pub(crate) fn panel_step(
 
     let owner = state.owner();
     if owner.is_none() {
-        // Steam 失焦或最小化时, CEF 会暂时报所有视图 hidden. 这不是用户关闭面板,
-        // 也没有新的宿主可迁移; 保留当前 DOM, 等可见视图回来再继续.
+        // 全 hidden 多半是失焦, 别当成关闭.
         return Ok(PanelStepOutcome {
             asked_why: tick.why.clone(),
             tick,
@@ -667,7 +633,7 @@ pub(crate) fn panel_step(
         });
     }
     if owner != Some(key) {
-        // 找到了另一个可见视图, 面板需要迁过去 —— 当前文档只负责收干净.
+        // 面板要迁到别的视图, 这里收干净.
         if tick.has {
             target.eval("panel_close", PANEL_CLOSE_JS)?;
         }
@@ -708,15 +674,15 @@ pub struct PanelTick {
     pub want: bool,
     /// 用户在这个视图里关掉了面板.
     pub closed: bool,
-    /// 那一下"要看面板"是怎么来的 (`click:user` / `click:synthetic`), 供诊断.
+    /// 来源 click:user 或 click:synthetic.
     pub why: String,
-    /// 这个视图此刻真的摆在用户面前 (可见且有实际尺寸).
+    /// 可见且够大才算摆在面前.
     pub showing: bool,
     /// 库右键菜单已经装过监听了.
     pub menu_armed: bool,
     /// 这一轮新捕获的受管 App 右键上下文.
     pub menu_app_id: Option<u32>,
-    /// 右键在来源文档中的位置. 同文档菜单回退用它避免误改其它菜单.
+    /// 右键位置, 同文档回退用.
     pub menu_point: Option<(i32, i32)>,
     /// 面板已经在页面上.
     pub has: bool,
@@ -733,7 +699,7 @@ impl PanelTick {
         matches!(self.state.as_str(), "nav" | "float" | "moved" | "already")
     }
 
-    /// 这轮是不是刚挂上/搬过位置 (already 不算, 否则 600ms 一轮把日志刷爆).
+    /// 刚挂上或搬过, already 不算.
     pub fn just_mounted(&self) -> bool {
         matches!(self.state.as_str(), "nav" | "float" | "moved")
     }
@@ -754,8 +720,7 @@ pub fn parse_panel_tick(v: &Value) -> PanelTick {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
-        // 只有可见且够大才算摆在面前: SharedJSContext 是 visible 的, 但只有 1x1.
-        // 尺寸按 f64 读 —— 缩放下 innerWidth 会是小数, 按整数读会解析失败当成 0.
+        // 可见且够大才算, 尺寸按 f64 读.
         menu_armed: v.get("menu").and_then(Value::as_bool).unwrap_or(false),
         menu_app_id: v
             .get("menu_app")
@@ -783,7 +748,7 @@ pub fn parse_panel_tick(v: &Value) -> PanelTick {
     }
 }
 
-/// 页面回来的意图数组 → 已校验的意图; 认不出来的直接丢.
+/// 校验意图数组, 认不出的丢掉.
 fn parse_intents(v: Option<&Value>) -> (Vec<ConfigIntent>, usize) {
     let Some(arr) = v.and_then(Value::as_array) else {
         return (Vec::new(), 0);
@@ -909,7 +874,7 @@ mod tests {
     use serde_json::json;
     use stt_config::ToolId;
 
-    /// 只看面板相关的动作 —— 库右键那两下 (装监听 / 推 managed) 与面板无关.
+    /// 只看面板动作, 库右键那两下无关.
     fn panel_acts(page: &FakePage) -> Vec<&'static str> {
         page.seen
             .iter()
@@ -982,7 +947,7 @@ mod tests {
         assert_eq!(tick.dropped, 0);
     }
 
-    /// 页面上的东西不全是我们的 — 认不出的一律丢掉, 不猜.
+    /// 认不出的意图一律丢掉.
     #[test]
     fn unknown_intents_are_dropped() {
         let tick = parse_panel_tick(&json!({"q":[
@@ -1042,7 +1007,7 @@ mod tests {
         assert!(NAV_TICK_JS.contains("__SteamToolsRescan"));
     }
 
-    /// 菜单栏与标签行长得一样, 取文档顺序第一个会挂进菜单栏 (实测挂到了「帮助」后面).
+    /// 菜单栏和标签行一样, 要打分不能取第一个.
     #[test]
     fn the_tab_row_is_scored_not_just_the_first_match() {
         assert!(NAV_TICK_JS.contains("bestScore"));
@@ -1108,7 +1073,7 @@ mod tests {
         assert!(PANEL_JS.contains("stt-close"));
     }
 
-    /// 挑视图要看"可见 + 够大"两样: SharedJSContext 是 visible 的, 但只有 1x1.
+    /// 挑视图要可见且够大, 1x1 不算.
     #[test]
     fn the_tick_reports_what_it_takes_to_pick_a_view() {
         assert!(NAV_TICK_JS.contains("visibilityState"));
@@ -1221,7 +1186,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeHost {
-        /// 算过几次整份快照 —— 它要扫目录, 不该在面板关着时发生.
+        /// 算过几次快照, 关着时不该算.
         snapshots: usize,
         note: String,
         got: Vec<ConfigIntent>,
@@ -1262,7 +1227,7 @@ mod tests {
         assert_eq!(panel_acts(&page), vec!["tick", "open", "update"]);
     }
 
-    /// 面板开着但内容没变就别推 — 600ms 一轮, 白推就是白烧.
+    /// 内容没变就别推.
     #[test]
     fn an_unchanged_snapshot_is_not_pushed_twice() {
         let mut page = FakePage::new(json!({"s":"already","want":true,"has":true}));
@@ -1298,7 +1263,7 @@ mod tests {
         assert_eq!(panel_acts(&page), vec!["tick"]);
     }
 
-    /// 商店视图摆在面前时, 面板必须画进它 —— 画在客户端文档里会被它整块盖住.
+    /// 商店视图在面前时面板要画进它.
     #[test]
     fn the_panel_goes_into_the_view_on_top() {
         let mut state = PanelState::default();
@@ -1505,7 +1470,7 @@ mod tests {
         assert!(!parse_panel_tick(&json!({})).menu_armed);
     }
 
-    /// 面板关着时不该去算整份快照 —— 那里面的受管列表要扫目录, 每轮来太贵.
+    /// 面板关着时不该算快照, 扫目录太贵.
     #[test]
     fn a_closed_panel_costs_no_snapshot() {
         let mut state = PanelState::default();
