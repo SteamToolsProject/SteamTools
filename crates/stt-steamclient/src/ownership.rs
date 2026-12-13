@@ -1,25 +1,20 @@
-//! CheckAppOwnership 出参改写策略 (纯逻辑, 不碰内存).
+//! CheckAppOwnership 出参改写策略, 纯逻辑不碰内存.
 
 use stt_core::AppId;
 
 use crate::layout::{APP_RELEASE_STATE_RELEASED, INJECTED_PACKAGE_ID};
 
-/// 原函数返回后, 对配置内 app 的处理.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnershipRewrite {
-    /// 不在我们的配置里, 保持原结果.
+    /// 不在配置里, 保持原结果.
     LeaveOriginal,
-    /// 真拥有 (ExistInPackageNums > 1 且原结果 true): 记 MarkOwned, 只保证 Released.
+    /// 真拥有且包数大于 1, 只保证 Released 状态.
     MarkSteamOwned,
-    /// 伪造拥有: package0 + Released + owns + 非 free.
+    /// 伪造拥有, 用注入的 package 0.
     ForgeInjected,
 }
 
-/// 上游 `Hooks_Package` 对配置 depot/app 的分支.
-///
-/// `configured`: 是否在 AppRules / lua 清单中.
-/// `original_owned`: 原 `CheckAppOwnership` 返回值.
-/// `exist_in_package_nums`: 出参里累加后的包数量 (读 `+0x14`).
+/// 真拥有且包数大于 1 时只标记, 其余配置内 app 走伪造.
 pub fn decide_ownership_rewrite(
     configured: bool,
     original_owned: bool,
@@ -35,7 +30,7 @@ pub fn decide_ownership_rewrite(
     }
 }
 
-/// 伪造路径要写入的字段快照 (attach 后按 layout 常量落盘).
+/// 伪造拥有时要写入的字段.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForgedOwnershipFields {
     pub package_id: u32,
@@ -50,18 +45,16 @@ impl ForgedOwnershipFields {
             package_id: INJECTED_PACKAGE_ID,
             release_state: APP_RELEASE_STATE_RELEASED,
             owns_license: true,
-            // 上游: 置 false, 避免家庭共享 DLC 场景把库条目藏掉.
+            // 置 false, 避免家庭共享时藏掉库条目.
             free_license: false,
         }
     }
 }
 
-/// 配置里是否应拦截该 app (owned 或带 depot key 都算).
 pub fn app_is_configured(is_owned: bool, has_depot_key: bool) -> bool {
     is_owned || has_depot_key
 }
 
-/// 便于单测: 从 rules 视角判断.
 pub fn configured_in_rules(rules: &stt_core::AppRules, app_id: AppId) -> bool {
     app_is_configured(rules.is_owned(app_id), rules.app_has_depot_key(app_id))
 }

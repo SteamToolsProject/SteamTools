@@ -28,9 +28,8 @@ pub(crate) fn resolve_verified_symbol(
     symbol: &'static str,
 ) -> Result<*mut c_void, VerifiedSymbolError> {
     let info = module_info("steamclient64.dll").ok_or(VerifiedSymbolError::ModuleNotLoaded)?;
-    // pattern 已按当前 DLL SHA 加载 (pattern/steamclient/{sha}.toml); 入口签名
-    // 比对是最终防线. 不再硬编码单一 SHA: Steam 更新后 pattern 文件会换,
-    // 硬编码会让 download_kit 永久 LogicOnly.
+    // 按当前 DLL 的 pattern 找符号, 最后再比对入口签名.
+    // 签名对不上就不用这个地址.
 
     let entry = patterns
         .map("steamclient")
@@ -53,8 +52,7 @@ pub(crate) fn resolve_verified_symbol(
         return Err(VerifiedSymbolError::RvaOutOfBounds(symbol));
     }
 
-    // # Safety
-    // module_info 已确认映像范围, rva/end 也已在该范围内.
+    // # Safety: module_info 已确认映像范围, rva 和 end 都在范围内.
     let prologue = unsafe {
         std::slice::from_raw_parts((info.base as *const u8).add(rva), signature.bytes.len())
     };
@@ -62,7 +60,6 @@ pub(crate) fn resolve_verified_symbol(
         return Err(VerifiedSymbolError::SignatureMismatch(symbol));
     }
 
-    // # Safety
-    // module 已加载, RVA 在映像内, 入口签名已比对通过.
+    // # Safety: 模块已加载, RVA 在映像内, 入口签名已比对通过.
     Ok(unsafe { (info.base as *mut u8).add(rva).cast::<c_void>() })
 }

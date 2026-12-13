@@ -1,4 +1,4 @@
-//! Manifest override 的受限 hook 与只读运行时快照.
+//! manifest override hook 和运行时快照.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -71,7 +71,6 @@ fn overrides() -> &'static RwLock<HashMap<DepotId, ManifestOverride>> {
     OVERRIDES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// 用 host 生成的新快照替换 hook 侧数据.
 pub fn replace_manifest_overrides(values: HashMap<DepotId, ManifestOverride>) {
     let mut guard = overrides()
         .write()
@@ -90,7 +89,6 @@ pub fn manifest_hook_stats() -> (u64, u64) {
     )
 }
 
-/// planner 的 manifest 项通过全部门禁后, 再验证当前 DLL 并尝试 attach.
 pub fn try_install_manifest_hook(report: &mut DownloadKitReport, patterns: &PatternStore) {
     let Some(capability) = report
         .capabilities
@@ -152,7 +150,7 @@ pub fn try_install_manifest_hook(report: &mut DownloadKitReport, patterns: &Patt
 }
 
 /// # Safety
-/// 由已验证 ABI 的 `BuildDepotDependency` 入口调用; 所有指针均沿用原函数契约.
+/// 由已验证 ABI 的入口调用, 指针沿用原函数契约.
 unsafe extern "C" fn hk_build_depot_dependency(
     user_app_mgr: *mut c_void,
     app_id: u32,
@@ -194,7 +192,7 @@ unsafe extern "C" fn hk_build_depot_dependency(
 }
 
 /// # Safety
-/// `call` 只能调用 TARGET 指向的原入口; 调用期间入口补丁已卸下.
+/// call 只能调用原入口, 调用期间补丁已卸下.
 unsafe fn call_original_while_unhooked(call: impl FnOnce() -> u8) -> Option<u8> {
     let mut slot = HOOK
         .lock()
@@ -211,7 +209,7 @@ unsafe fn call_original_while_unhooked(call: impl FnOnce() -> u8) -> Option<u8> 
 }
 
 /// # Safety
-/// `vector` 来自成功返回的原函数, 指向当前 SHA 对应的 CUtlVector 布局.
+/// vector 来自原函数返回值, 布局已按当前 SHA 验证.
 unsafe fn patch_primary_vector(vector: *mut CUtlVector<DepotEntry>) -> usize {
     let Some(vector) = vector.as_mut() else {
         return 0;

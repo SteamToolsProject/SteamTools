@@ -1,4 +1,4 @@
-//! NetPacket protobuf wire 的受限解析工具.
+//! protobuf wire 的受限解析.
 
 const MAX_FIELD_NUMBER: u64 = (1 << 29) - 1;
 

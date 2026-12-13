@@ -1,4 +1,4 @@
-//! NotifyLicenseChanged 协议: pending add/remove + UI 联动意图 (纯逻辑).
+//! 许可变更队列和 notify 计划.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
@@ -7,30 +7,28 @@ use stt_core::AppId;
 
 use crate::layout::PACKAGE_STATUS_AVAILABLE;
 
-/// 对 steamui 库 UX 的联动 (由 host 转给 `LibraryUx`, 本层不依赖 steamui).
+/// 交给 host 转发的 UI 动作.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiLicenseAction {
     CancelRemoval(AppId),
     QueueRemoval(AppId),
 }
 
-/// 一次 notify 的计划结果 (attach 后才真正改 PackageInfo / 调 MarkLicense).
+/// 一次 notify 的计划结果, 真正改内存要等 attach 后.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LicenseNotifyPlan {
     pub additions: Vec<AppId>,
     pub removals: Vec<AppId>,
-    /// 会写入 AppIdVec 的 id (additions 去重后).
+    /// additions 去重后要写入 AppIdVec 的 id.
     pub insert_ids: Vec<AppId>,
-    /// 应从 AppIdVec 删掉且最终要 QueueRemoval 的 id.
+    /// 要从 AppIdVec 删掉的 id.
     pub remove_ids: Vec<AppId>,
     pub ui_actions: Vec<UiLicenseAction>,
     pub should_mark_license_changed: bool,
-    /// 本次变更是否已经写入 Steam client 并完成通知.
     pub client_applied: bool,
     pub skip_reason: Option<&'static str>,
 }
 
-/// 线程安全的许可变更队列 (对标 LuaConfig pending + NotifyLicenseChanged).
 #[derive(Debug, Default)]
 pub struct LicenseQueue {
     inner: Mutex<LicenseQueueInner>,
@@ -40,7 +38,7 @@ pub struct LicenseQueue {
 struct LicenseQueueInner {
     pending_add: VecDeque<AppId>,
     pending_remove: VecDeque<AppId>,
-    /// 已注入 AppIdVec 的快照 (无真实内存时用逻辑集模拟).
+    /// 已注入的逻辑集, 无真实内存时用它模拟.
     injected: HashSet<AppId>,
     fake_license_ready: bool,
 }
@@ -53,7 +51,7 @@ impl LicenseQueue {
     pub fn queue_addition(&self, app_id: AppId) {
         let mut g = self.lock();
         g.pending_remove.retain(|&id| id != app_id);
-        // 已注入的 app 再入队会重复追加 AppIdVec, 导致 Steam license 处理异常 (库清空).
+        // 已注入再入队会重复追加 AppIdVec, 可能导致库被清空.
         if g.injected.contains(&app_id) {
             return;
         }
@@ -86,7 +84,6 @@ impl LicenseQueue {
         self.lock().injected.len()
     }
 
-    /// 单测复用进程内 OnceLock 队列时, 先清空再跑下一条.
     pub fn clear_for_test(&self) {
         let mut g = self.lock();
         g.pending_add.clear();
@@ -99,7 +96,7 @@ impl LicenseQueue {
         self.lock().fake_license_ready
     }
 
-    /// 配置里已有的 app 在 init 时灌入逻辑注入集 (不表示已写 client 内存).
+    /// 把配置里已有的 app 灌入逻辑集, 不代表已写 client 内存.
     pub fn seed_injected_from_owned(&self, owned: impl IntoIterator<Item = AppId>) {
         let mut g = self.lock();
         for id in owned {
@@ -107,18 +104,15 @@ impl LicenseQueue {
         }
     }
 
-    /// 用 package0 AppIdVec 的真实内容重置逻辑 injected 集.
-    ///
-    /// Steam 原生「卸载」会重建/清空 package0, 但我们的逻辑集仍以为 id 在里面;
-    /// 之后 reconcile 以为无差 → 库里其它入库游戏一起消失, 直到刷新清单重注入.
-    /// notify 前先 resync, 再 reconcile, 才能把被 wipe 的 id 重新入 pending_add.
+    /// 用 package0 的真实内容重置逻辑集.
+    /// Steam 卸载可能清空 package0, 不先同步会漏掉重新入队.
     pub fn resync_injected(&self, present: impl IntoIterator<Item = AppId>) {
         let mut g = self.lock();
         g.injected.clear();
         g.injected.extend(present);
     }
 
-    /// package0 可用时标记假 license 已就绪 (实机 GetPackageInfo 成功后调用).
+    /// package0 可用时标记假 license 就绪.
     pub fn mark_fake_license_ready(&self, package_status: u32) -> bool {
         if package_status != PACKAGE_STATUS_AVAILABLE {
             return false;
@@ -127,11 +121,8 @@ impl LicenseQueue {
         true
     }
 
-    /// 只把 missing id 入 pending_add, **不** queue_removal.
-    ///
-    /// 热重载 / 导入 lua 用这个: seed 的逻辑 injected 或 package0 里多出来的
-    /// Steam 条目, 不能按 keep 差集硬删, 否则会误清仍受管游戏 (库显示「购买」).
-    /// 真移除只走 [`Self::queue_removal`] / [`Self::reconcile_owned`] (用户点移除).
+    /// 只补缺失的 id, 不删多余的.
+    /// 热重载用这个, 多出来的 Steam 条目不能硬删.
     pub fn ensure_configured(&self, desired: impl IntoIterator<Item = AppId>) {
         let desired: HashSet<AppId> = desired.into_iter().collect();
         let mut g = self.lock();
@@ -147,10 +138,7 @@ impl LicenseQueue {
         }
     }
 
-    /// 按当前 owned 快照与逻辑 injected 做差, 入 pending (不立刻 notify).
-    ///
-    /// **仅**显式移除路径用 (例如用户删 lua): 多出来的 queue_addition,
-    /// 少了的 queue_removal. 热重载请用 [`Self::ensure_configured`].
+    /// 按差集入队, 只用于显式移除路径.
     pub fn reconcile_owned(&self, owned: impl IntoIterator<Item = AppId>) {
         let owned: HashSet<AppId> = owned.into_iter().collect();
         let mut g = self.lock();
@@ -170,17 +158,12 @@ impl LicenseQueue {
         }
     }
 
-    /// 未 attach 时的 notify: 只更新逻辑 injected + UI 计划, 不要求 package0 Status.
-    ///
-    /// 真改 PackageInfo / MarkLicense 仍要等 detour; 本路径保证 core→队列→UI 协议先通.
+    /// 未 attach 时只更新逻辑集和 UI 计划.
     pub fn plan_notify_logic_only(&self) -> LicenseNotifyPlan {
         self.apply_pending(true)
     }
 
-    /// 取出 pending 并生成 notify 计划; 成功则更新逻辑 injected 集.
-    ///
-    /// `package_status`: 当前 package0 的 Status; 非 Available 则 **不 drain** pending.
-    /// `fake_license_initialized`: 是否已做过 InitFakeLicense (或逻辑等价).
+    /// package0 不可用或假 license 未就绪时不 drain pending.
     pub fn plan_notify(
         &self,
         package_status: u32,
@@ -298,7 +281,7 @@ impl LicenseNotifyPlan {
     }
 }
 
-/// 一次性把当前 owned 全部当作 additions (InitFakeLicense 逻辑集).
+/// 把 owned 去重后当作 additions.
 pub fn plan_init_fake_license(
     package_status: u32,
     owned_app_ids: &[AppId],
@@ -352,11 +335,10 @@ mod tests {
         q.seed_injected_from_owned([3]);
         q.queue_removal(3);
         q.queue_addition(3);
-        // queue_addition 会清 pending_remove
         assert_eq!(q.pending_remove_len(), 0);
         let plan = q.plan_notify(PACKAGE_STATUS_AVAILABLE, true);
         assert!(plan.remove_ids.is_empty());
-        // 3 已在 injected: 加回不重复注入, 防 AppIdVec 重复追加 (刷新清单后库清空 bug).
+        // 已注入的 id 不重复追加, 否则库会被清空.
         assert!(plan.insert_ids.is_empty());
     }
 
@@ -402,7 +384,7 @@ mod tests {
     fn ensure_configured_only_adds_missing() {
         let q = LicenseQueue::new();
         q.seed_injected_from_owned([1, 2, 3]);
-        // keep 比 seed 小: 热重载绝不能因此 queue_removal.
+        // 热重载不能因为 keep 变小就删 seed 里多出的 id.
         q.ensure_configured([2, 3, 4]);
         assert_eq!(q.pending_add_len(), 1);
         assert_eq!(q.pending_remove_len(), 0);
@@ -424,8 +406,7 @@ mod tests {
 
     #[test]
     fn resync_then_queue_addition_reheals_wiped_apps() {
-        // 模拟: 逻辑以为 1/2/3 都在; Steam 卸载把 AppIdVec 清空.
-        // notify 路径: resync(present=[]) 后对 configured 逐个 queue_addition.
+        // 模拟 Steam 卸载清空 AppIdVec 后重新入队.
         let q = LicenseQueue::new();
         q.seed_injected_from_owned([1, 2, 3]);
         q.resync_injected([]);
@@ -446,7 +427,7 @@ mod tests {
     fn resync_keeps_present_ids_from_being_readded() {
         let q = LicenseQueue::new();
         q.seed_injected_from_owned([1, 2, 3]);
-        // 卸载只清了 2、3; 1 仍在向量里.
+        // 只有 2 和 3 被清掉, 1 还在.
         q.resync_injected([1]);
         for id in [1u32, 2, 3] {
             q.queue_addition(id);

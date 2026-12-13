@@ -1,7 +1,4 @@
-//! Depot key 的路径解析, 只读快照与 hook.
-//!
-//! 对齐 OST `Hooks_Decryption.cpp`: ConfigStoreGetBinary 上拦截
-//! `...\ <DepotId>\DecryptionKey` (不按 EConfigStore 过滤).
+//! 在 ConfigStoreGetBinary 上按路径拦截 DecryptionKey.
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
@@ -18,7 +15,7 @@ use crate::{DownloadCapability, DownloadCapabilityStatus, DownloadKitReport};
 const SYMBOL: &str = "ConfigStoreGetBinary";
 const KEY_SIZE: usize = 32;
 const MAX_KEY_NAME: usize = 1024;
-/// OST 用 substring find(`\\DecryptionKey`); 我们也按此定位, 并额外接受 `/`.
+/// 按子串找 DecryptionKey, 顺带接受正斜杠.
 const DECRYPTION_KEY_MARK_BACK: &[u8] = b"\\DecryptionKey";
 const DECRYPTION_KEY_MARK_FWD: &[u8] = b"/DecryptionKey";
 
@@ -29,9 +26,8 @@ static TARGET: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ATTACHED: AtomicBool = AtomicBool::new(false);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static SERVED: AtomicU64 = AtomicU64::new(0);
-/// 路径命中 DecryptionKey 但快照无此 depot (或 buffer 太小).
+/// 命中路径但没找到 key 或 buffer 太小.
 static PATH_HIT_MISS: AtomicU64 = AtomicU64::new(0);
-/// 当前 hook 侧快照条目数 (replace 时更新).
 static SNAPSHOT_LEN: AtomicU64 = AtomicU64::new(0);
 static HOOK: Mutex<Option<InlineHook>> = Mutex::new(None);
 static KEYS: OnceLock<RwLock<HashMap<DepotId, [u8; KEY_SIZE]>>> = OnceLock::new();
@@ -46,7 +42,7 @@ fn keys() -> &'static RwLock<HashMap<DepotId, [u8; KEY_SIZE]>> {
     KEYS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// 替换 hook 侧快照, 并在离开 host 线程前完成 hex 解码.
+/// 先在当前线程解码完再替换快照.
 pub fn replace_depot_keys(values: HashMap<DepotId, String>) -> DepotKeySnapshotReport {
     let mut decoded = HashMap::with_capacity(values.len());
     let mut report = DepotKeySnapshotReport::default();
@@ -81,7 +77,7 @@ pub fn depot_key_hook_stats() -> (u64, u64, u64, u64) {
     )
 }
 
-/// planner 的 key 项通过全部门禁后, 再验证当前 DLL 并尝试 attach.
+/// 门禁过了才验证 DLL 并尝试挂 hook.
 pub fn try_install_depot_key_hook(report: &mut DownloadKitReport, patterns: &PatternStore) {
     let Some(capability) = report
         .capabilities
@@ -124,7 +120,7 @@ pub fn try_install_depot_key_hook(report: &mut DownloadKitReport, patterns: &Pat
     }
 
     // # Safety
-    // 当前 DLL SHA, RVA 和入口签名已由 resolve_verified_symbol 验证.
+    // DLL, RVA 和入口签名已由 resolve_verified_symbol 验证.
     let mut hook =
         match unsafe { InlineHook::new(target, hk_config_store_get_binary as *const c_void) } {
             Ok(hook) => hook,
@@ -146,10 +142,8 @@ pub fn try_install_depot_key_hook(report: &mut DownloadKitReport, patterns: &Pat
 }
 
 /// # Safety
-/// 由已验证 ABI 的 ConfigStoreGetBinary 入口调用; 指针沿用原函数契约.
-///
-/// 对齐 OST: **不按 EConfigStore 过滤**. 路径命中 `\\DecryptionKey` (或 `/`)
-/// 且快照有该 depot、buffer ≥ 32 时直接回 32 字节 key.
+/// 由已验证的原函数入口调用, 指针沿用原函数约定.
+/// 不看 store 类型, 路径命中且快照里有就直接回 key.
 unsafe extern "C" fn hk_config_store_get_binary(
     object: *mut c_void,
     store: i32,
@@ -171,7 +165,7 @@ unsafe extern "C" fn hk_config_store_get_binary(
                 return KEY_SIZE as i32;
             }
         }
-        // 路径是 DecryptionKey, 但没吐出 (无快照 / buffer 小 / null out).
+        // 命中了路径但没回 key.
         PATH_HIT_MISS.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -187,7 +181,7 @@ unsafe extern "C" fn hk_config_store_get_binary(
 }
 
 /// # Safety
-/// `call` 只能调用 TARGET 指向的原入口; 调用期间入口补丁已卸下.
+/// 调用期间补丁已卸下, 只能调原入口.
 unsafe fn call_original_while_unhooked(call: impl FnOnce() -> i32) -> Option<i32> {
     let mut slot = HOOK
         .lock()
@@ -204,7 +198,7 @@ unsafe fn call_original_while_unhooked(call: impl FnOnce() -> i32) -> Option<i32
 }
 
 /// # Safety
-/// `key_name` 须满足原 ConfigStoreGetBinary 的可读 C 字符串契约.
+/// key_name 须是可读的 C 字符串.
 unsafe fn parse_depot_id_from_ptr(key_name: *const c_char) -> Option<DepotId> {
     if key_name.is_null() {
         return None;
@@ -218,8 +212,7 @@ unsafe fn parse_depot_id_from_ptr(key_name: *const c_char) -> Option<DepotId> {
     None
 }
 
-/// OST 语义: `find("\\DecryptionKey")`, 再向前找分隔符取 depot id.
-/// 额外接受 `/DecryptionKey`.
+/// 找 DecryptionKey 前的数字段当 depot id, 也接受正斜杠.
 fn parse_depot_key_path(path: &[u8]) -> Option<DepotId> {
     let (mark, sep) = find_bytes(path, DECRYPTION_KEY_MARK_BACK)
         .map(|pos| (pos, b'\\'))

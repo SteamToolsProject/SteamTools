@@ -1,8 +1,7 @@
-//! Manifest request code 的纯逻辑 provider chain.
+//! manifest request code 的 provider 链.
 
 use stt_core::{AppId, DepotId};
 
-/// 一次 manifest request code 查询.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManifestCodeRequest {
     pub app_id: Option<AppId>,
@@ -10,7 +9,6 @@ pub struct ManifestCodeRequest {
     pub manifest_gid: u64,
 }
 
-/// provider 在固定回退顺序中的职责.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestCodeStage {
     LuaExtended,
@@ -18,7 +16,7 @@ pub enum ManifestCodeStage {
     Http,
 }
 
-/// 可安全进入诊断记录的失败分类.
+/// 只记分类, 不记响应正文.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestCodeFailureKind {
     Unavailable,
@@ -28,19 +26,16 @@ pub enum ManifestCodeFailureKind {
     Internal,
 }
 
-/// 单个 provider 的结果. `None` 表示正常未命中, 应继续回退.
+/// None 表示未命中, 继续回退.
 pub type ManifestCodeProviderResult = Result<Option<u64>, ManifestCodeFailureKind>;
 
-/// Manifest request code provider.
 pub trait ManifestCodeProvider: Send + Sync {
-    /// 稳定标识, 仅用于诊断和最终来源.
+    /// 稳定标识, 用于诊断和来源记录.
     fn id(&self) -> &str;
 
-    /// 尝试解析 request code.
     fn resolve(&self, request: ManifestCodeRequest) -> ManifestCodeProviderResult;
 }
 
-/// 一次 provider 尝试的脱敏结果.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestCodeTraceEntry {
     pub provider: String,
@@ -48,7 +43,7 @@ pub struct ManifestCodeTraceEntry {
     pub outcome: ManifestCodeTraceOutcome,
 }
 
-/// trace 不携带 provider 错误正文或响应正文.
+/// trace 只记分类, 不记错误或响应正文.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestCodeTraceOutcome {
     Hit,
@@ -56,7 +51,6 @@ pub enum ManifestCodeTraceOutcome {
     Failed(ManifestCodeFailureKind),
 }
 
-/// 成功解析的 request code 及其来源.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestCodeResolution {
     pub request_code: u64,
@@ -64,14 +58,12 @@ pub struct ManifestCodeResolution {
     pub trace: Vec<ManifestCodeTraceEntry>,
 }
 
-/// 所有可用 provider 都未命中时的诊断结果.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("manifest request code was not resolved")]
 pub struct ManifestCodeUnresolved {
     pub trace: Vec<ManifestCodeTraceEntry>,
 }
 
-/// 固定执行 Lua extended, Lua basic, HTTP 的解析链.
 pub struct ManifestCodeResolverChain<'a> {
     lua_extended: Option<&'a dyn ManifestCodeProvider>,
     lua_basic: Option<&'a dyn ManifestCodeProvider>,
@@ -91,7 +83,7 @@ impl<'a> ManifestCodeResolverChain<'a> {
         }
     }
 
-    /// 按上游兼容顺序执行 provider. 缺少 app/depot 时跳过 extended.
+    /// 缺少 app 或 depot 时跳过 extended.
     pub fn resolve(
         &self,
         request: ManifestCodeRequest,

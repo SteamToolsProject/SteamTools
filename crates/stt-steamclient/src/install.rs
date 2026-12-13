@@ -1,9 +1,9 @@
-//! package 层可降级安装报告 (默认不 attach).
+//! package 层的安装规划, 默认不挂 hook.
 
 use stt_config::{ToolId, ToolRegistry};
 use stt_metadata::PatternStore;
 
-/// pattern 中需要存在的 P0 符号 (resolve + 唯一 detour).
+/// 必需符号, 只有 CheckAppOwnership 会挂 detour.
 pub const PACKAGE_P0_SYMBOLS: &[&str] = &[
     "CheckAppOwnership",
     "GetPackageInfo",
@@ -12,23 +12,18 @@ pub const PACKAGE_P0_SYMBOLS: &[&str] = &[
     "ProcessPendingLicenseUpdates",
 ];
 
-/// 唯一计划 detour 的符号 (其余为 resolve/capture).
 pub const PACKAGE_HOOK_SYMBOLS: &[&str] = &["CheckAppOwnership"];
 
-/// 可选, 不挡 LogicOnly.
+/// 可选, 缺了不挡 LogicOnly.
 pub const PACKAGE_OPTIONAL_SYMBOLS: &[&str] = &["LoadPackage"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackageInstallStatus {
-    /// catalog_add 关闭 → 不装 package 层.
     Disabled,
-    /// steamclient pattern 未加载.
     PatternMissing,
-    /// 缺 P0 符号.
     SymbolsMissing,
-    /// 符号齐, 布局常量已有, 但未 attach (package0 Status 等运行时确认).
+    /// 符号齐了但还没挂 hook.
     LogicOnly,
-    /// 将来: detour 已挂.
     HooksAttached,
 }
 
@@ -38,7 +33,7 @@ pub struct PackageInstallReport {
     pub resolved: Vec<String>,
     pub missing: Vec<String>,
     pub optional_resolved: Vec<String>,
-    /// attach / 降级原因 (给人看的短句, 不塞进 optional 列表).
+    /// 给人看的失败或降级原因.
     pub detail: Option<String>,
 }
 
@@ -96,9 +91,7 @@ impl PackageInstallReport {
     }
 }
 
-/// `component` 一般为 `"steamclient"`.
-///
-/// 开关跟 `catalog_add`: 入库工具关则不规划 client 拥有权路径.
+/// 跟着 catalog_add 开关走, 关了就不规划.
 pub fn plan_package_install(
     tools: &ToolRegistry,
     patterns: &PatternStore,
@@ -155,7 +148,6 @@ pub fn plan_package_install(
     let status = if !hooks_ok || !p0_ok {
         PackageInstallStatus::SymbolsMissing
     } else {
-        // 符号齐: host 可再调 try_install_package_hooks 尝试 attach.
         PackageInstallStatus::LogicOnly
     };
 
@@ -179,7 +171,7 @@ mod tests {
         let p = dir.path().join("p.toml");
         std::fs::write(&p, text).unwrap();
         s.load_file("steamclient", &p).unwrap();
-        // PatternMap 已在内存, 临时目录可随 dir drop.
+        // 数据已读进内存, 临时目录可以直接删.
         s
     }
 

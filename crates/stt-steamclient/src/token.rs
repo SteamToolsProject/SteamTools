@@ -1,4 +1,4 @@
-//! PICS access token 的受限 frame 与 protobuf wire 改写.
+//! PICS access token 改写, 只处理受限的 frame.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,7 +41,7 @@ fn tokens() -> &'static RwLock<HashMap<AppId, u64>> {
     TOKENS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// 替换 hook 侧 token 快照; 零 ID 与零 token 不进入热路径.
+/// 替换 token 快照, 零 ID 和零 token 直接丢弃.
 pub fn replace_access_tokens(values: HashMap<AppId, u64>) -> AccessTokenSnapshotReport {
     let mut accepted = HashMap::with_capacity(values.len());
     let mut report = AccessTokenSnapshotReport::default();
@@ -72,7 +72,7 @@ pub fn access_token_hook_stats() -> (u64, u64, u64) {
     )
 }
 
-/// planner 的 token 项通过全部门禁后, 再验证当前 DLL 并尝试 attach.
+/// 门禁通过后才尝试挂 hook.
 pub fn try_install_access_token_hook(report: &mut DownloadKitReport, patterns: &PatternStore) {
     crate::net_send::try_install_consumer(
         report,
@@ -101,7 +101,7 @@ pub(crate) fn rewrite_access_token_snapshot_frame(
     rewrite_access_token_frame(opcode, packet, &guard)
 }
 
-/// 只改写二进制 EMsg 8903 frame 中已配置 app 的 access token.
+/// 只改写 EMsg 8903 里已配置 app 的 token.
 pub fn rewrite_access_token_frame(
     opcode: u32,
     packet: &[u8],

@@ -1,4 +1,4 @@
-//! Manifest request code 共用的接收入口.
+//! manifest request code 的接收 hook.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -12,7 +12,7 @@ use crate::verified::resolve_verified_symbol;
 
 const SYMBOL: &str = "RecvPkt";
 
-/// 单帧上限: 8 字节头 + 1024 命令前缀 + 64 KiB 载荷 (与 net_send 共用同一常量).
+/// 单帧上限: 8 字节头加 1024 命令前缀加 64 KiB 载荷, 与 net_send 共用.
 pub(crate) const MAX_PACKET_SIZE: usize = 8 + 1024 + 65_536;
 
 #[repr(C)]
@@ -59,7 +59,7 @@ pub(crate) fn try_install(patterns: &PatternStore) -> Result<(), String> {
     if let Some(hook) = slot.as_mut() {
         if !hook.is_installed() {
             // # Safety
-            // hook 只保存由 exact-SHA 与入口签名共同验证的 RecvPkt 地址.
+            // 地址已按 SHA 和入口签名验证.
             unsafe { hook.attach() }
                 .map_err(|error| format!("RecvPkt hook reattach 失败: {error}"))?;
         }
@@ -68,12 +68,12 @@ pub(crate) fn try_install(patterns: &PatternStore) -> Result<(), String> {
     }
 
     // # Safety
-    // 当前 DLL SHA, RVA 和入口签名已由 resolve_verified_symbol 验证.
+    // SHA, RVA 和入口签名已验证.
     let mut hook = unsafe { InlineHook::new(target, hk_recv_packet as *const c_void) }
         .map_err(|error| format!("RecvPkt hook 初始化失败: {error}"))?;
     TARGET.store(target, Ordering::SeqCst);
     // # Safety
-    // target 与 detour ABI 均已按 exact-SHA 样本验证.
+    // target 和 detour ABI 已验证.
     if let Err(error) = unsafe { hook.attach() } {
         TARGET.store(std::ptr::null_mut(), Ordering::SeqCst);
         return Err(format!("RecvPkt hook attach 失败: {error}"));
@@ -84,7 +84,7 @@ pub(crate) fn try_install(patterns: &PatternStore) -> Result<(), String> {
 }
 
 /// # Safety
-/// 由已验证 ABI 的 RecvPkt 入口调用; packet 布局来自 exact-SHA 规范化函数.
+/// 由已验证 ABI 的入口调用, packet 布局已验证.
 unsafe extern "C" fn hk_recv_packet(object: *mut c_void, packet: *mut NetPacket) -> *mut c_void {
     let target = TARGET.load(Ordering::SeqCst);
     if target.is_null() {
@@ -142,7 +142,7 @@ unsafe fn call_original(
 }
 
 /// # Safety
-/// `call` 只能调用 TARGET 指向的原入口; 调用期间入口补丁已卸下.
+/// call 只能调用原入口, 调用期间补丁已卸下.
 unsafe fn call_original_while_unhooked(call: impl FnOnce() -> *mut c_void) -> Option<*mut c_void> {
     let mut slot = HOOK
         .lock()

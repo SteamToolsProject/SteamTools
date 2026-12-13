@@ -1,4 +1,4 @@
-//! Manifest request code 的 service-method frame 与有界 job 状态.
+//! Manifest request code 的 frame 处理和 job 状态.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +24,7 @@ const TARGET_JOB_NAME: &[u8] = b"ContentServerDirectory.GetManifestRequestCode#1
 const ERESULT_OK: u64 = 1;
 const MAX_JOBS: usize = 64;
 const JOB_TTL: Duration = Duration::from_secs(15);
-/// 对齐 OST Hooks_NetPacket_Manifest: recv 上最多等 HTTP 12s 再透传.
+/// recv 最多等 12 秒, 超时就透传原响应.
 const RECV_WAIT: Duration = Duration::from_secs(12);
 const RECV_POLL: Duration = Duration::from_millis(50);
 
@@ -37,21 +37,20 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
 static PATCHED: AtomicU64 = AtomicU64::new(0);
 
-/// 从发送帧提取的解析任务.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManifestCodeJob {
     pub job_id: u64,
     pub request: ManifestCodeRequest,
 }
 
-/// 防止同一 job ID 的旧 worker 结果写入新任务.
+/// 用 generation 区分同一 job ID 的新旧任务, 旧结果不能写入.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManifestCodeJobTicket {
     job_id: u64,
     generation: u64,
 }
 
-/// 发送 hook 只构造工作项; resolver 必须在后台消费.
+/// 发送侧只入队, 实际解析在后台做.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManifestCodeResolveWork {
     pub request: ManifestCodeRequest,
@@ -91,7 +90,6 @@ struct JobEntry {
     request_code: Option<u64>,
 }
 
-/// 请求与后台结果之间的有界关联表.
 pub struct ManifestCodeJobTable {
     entries: HashMap<u64, JobEntry>,
     max_entries: usize,
@@ -120,7 +118,7 @@ impl ManifestCodeJobTable {
         self.entries.is_empty()
     }
 
-    /// 登记新任务. 同一 job ID 会换代, 旧 ticket 随即失效.
+    /// 同一 job ID 再次登记会换代, 旧 ticket 失效.
     pub fn register(&mut self, job_id: u64, now: Instant) -> ManifestCodeRegister {
         if valid_job_id(job_id).is_none() {
             return ManifestCodeRegister::InvalidJobId;
@@ -149,7 +147,6 @@ impl ManifestCodeJobTable {
         ManifestCodeRegister::Registered(ticket)
     }
 
-    /// 后台 resolver 只可完成仍存活且 generation 相同的任务.
     pub fn complete(
         &mut self,
         ticket: ManifestCodeJobTicket,
@@ -177,7 +174,6 @@ impl ManifestCodeJobTable {
         ManifestCodeCompletion::Completed
     }
 
-    /// resolver 失败后主动释放任务容量.
     pub fn cancel(&mut self, ticket: ManifestCodeJobTicket) -> bool {
         if self
             .entries
@@ -199,8 +195,7 @@ impl ManifestCodeJobTable {
         before - self.entries.len()
     }
 
-    /// 仅在已完成时取走 code; pending 保留条目 (等 HTTP, 对齐 OST wait).
-    /// 过期则删除并返回 None.
+    /// 未完成时保留条目继续等, 过期则删除.
     fn take_ready(&mut self, job_id: u64, now: Instant) -> Option<u64> {
         let entry = *self.entries.get(&job_id)?;
         if self.is_expired(entry, now) {
@@ -212,7 +207,7 @@ impl ManifestCodeJobTable {
         Some(code)
     }
 
-    /// true = 无此 job / 已完成 / 已过期 — recv 可停止等待.
+    /// 没有这个 job, 或已完成, 或已过期时返回 true.
     fn settled(&self, job_id: u64, now: Instant) -> bool {
         match self.entries.get(&job_id) {
             None => true,
@@ -239,12 +234,10 @@ fn configured_depots() -> &'static RwLock<HashSet<DepotId>> {
     DEPOTS.get_or_init(|| RwLock::new(HashSet::new()))
 }
 
-/// 注册唯一的有界后台队列发送端.
 pub fn register_manifest_code_worker(sender: SyncSender<ManifestCodeResolveWork>) -> bool {
     WORKER.set(sender).is_ok()
 }
 
-/// 替换 request-code 能力允许处理的 depot 快照.
 pub fn replace_manifest_code_depots(
     depots: impl IntoIterator<Item = DepotId>,
 ) -> ManifestCodeDepotSnapshotReport {
@@ -279,7 +272,7 @@ pub fn is_manifest_code_hook_attached() -> bool {
         && crate::net_send::is_consumer_attached(DownloadCapability::RequestCode)
 }
 
-/// 先挂接收入口, 再激活共用发送入口; 不产生 send-only 状态.
+/// 先挂 recv 再开 send, 避免只挂一半.
 pub fn try_install_manifest_code_hooks(report: &mut DownloadKitReport, patterns: &PatternStore) {
     let Some(status) = report
         .capabilities
@@ -335,7 +328,7 @@ pub fn try_install_manifest_code_hooks(report: &mut DownloadKitReport, patterns:
     }
 }
 
-/// 后台 worker 成功时写入完成态. code 正文不会进入诊断状态.
+/// 成功后写入完成态, code 不进诊断状态.
 pub fn complete_manifest_code_work(
     work: ManifestCodeResolveWork,
     request_code: u64,
@@ -350,7 +343,6 @@ pub fn complete_manifest_code_work(
     outcome
 }
 
-/// 后台 worker 失败时立即释放容量.
 pub fn cancel_manifest_code_work(work: ManifestCodeResolveWork) -> bool {
     let mut jobs = runtime_jobs()
         .lock()
@@ -404,7 +396,7 @@ pub fn rewrite_manifest_code_runtime_response(
     opcode: u32,
     packet: &[u8],
 ) -> ManifestCodeResponseRewrite {
-    // OST: recv 上 wait_for HTTP future 最多 12s. 我们用轮询等 worker complete.
+    // 在 recv 里轮询等后台结果, 最多等 12 秒.
     if let Some(job_id) = peek_manifest_code_response_job(opcode, packet) {
         wait_for_manifest_code_job(job_id, RECV_WAIT);
     }
@@ -418,7 +410,7 @@ pub fn rewrite_manifest_code_runtime_response(
     rewrite
 }
 
-/// 从响应帧抽出 jobid_target (不改包); 非目标 EMsg 返回 None.
+/// 只读响应帧里的 job ID, 不改包.
 fn peek_manifest_code_response_job(opcode: u32, packet: &[u8]) -> Option<u64> {
     let frame = unpack_frame(opcode, packet, SERVICE_METHOD_RESPONSE)?;
     let header = parse_service_header(frame.header)?;
@@ -446,7 +438,6 @@ fn wait_for_manifest_code_job(job_id: u64, budget: Duration) {
     }
 }
 
-/// 只识别目标 EMsg 151, 不修改发送帧.
 pub fn inspect_manifest_code_request_frame(opcode: u32, packet: &[u8]) -> Option<ManifestCodeJob> {
     let frame = unpack_frame(opcode, packet, SERVICE_METHOD_REQUEST)?;
     let header = parse_service_header(frame.header)?;
@@ -458,7 +449,7 @@ pub fn inspect_manifest_code_request_frame(opcode: u32, packet: &[u8]) -> Option
     Some(ManifestCodeJob { job_id, request })
 }
 
-/// 只消费已完成结果; pending、失败、过期和畸形响应完整透传.
+/// 只消费已完成的结果, 其余情况完整透传.
 pub fn rewrite_manifest_code_response_frame(
     opcode: u32,
     packet: &[u8],
@@ -830,7 +821,7 @@ mod tests {
             &field_varint(1, 5),
         );
 
-        // pending: 透传 Steam 响应, 但 **保留** job 等 HTTP (对齐 OST wait).
+        // 还没完成时透传原响应, 并保留 job 继续等.
         assert_eq!(
             rewrite_manifest_code_response_frame(2, &packet, &mut jobs, now),
             ManifestCodeResponseRewrite::Passthrough

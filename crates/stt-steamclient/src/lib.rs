@@ -1,6 +1,4 @@
-//! steamclient package / ownership: 纯逻辑 + 可降级 hooks.
-//!
-//! 偏移常量见 `layout`; hook 见 `hooks` (可 `STEAMTOOLS_PACKAGE=off` 关掉).
+//! steamclient 的 package 与 ownership 逻辑.
 
 mod download;
 mod hooks;

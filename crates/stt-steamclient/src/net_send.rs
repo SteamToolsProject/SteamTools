@@ -1,4 +1,4 @@
-//! 多个 NetPacket consumer 共用的发送入口.
+//! 多个 consumer 共用的发送 hook.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -31,18 +31,13 @@ pub(crate) fn deactivate_consumer(capability: DownloadCapability) {
     consumer_active(capability).store(false, Ordering::SeqCst);
 }
 
-/// 共享 send hook 的安装决策 (纯逻辑, 可测).
-///
-/// token 与 request-code 共用 `BBuildAndAsyncSendFrame`. 先挂的 consumer 会 patch
-/// 入口 prologue; 后挂的若再 `resolve_verified_symbol` 必然 SignatureMismatch.
-/// 所以: **已有 hook 时只激活 consumer 标志, 不再验入口签名**.
+/// 已有 hook 时只激活 consumer, 不再验入口签名.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SharedSendInstallAction {
     AlreadyActive,
     SkipNotLogicOnly,
-    /// HOOK 已存在 (可能已 patch 入口): 只打开本 consumer.
+    /// hook 已存在, 只打开本 consumer.
     ActivateExisting,
-    /// 首次安装: 需要 resolve + InlineHook.
     InstallFresh,
 }
 
@@ -79,8 +74,7 @@ pub(crate) fn try_install_consumer(
     };
 
     let already_active = is_consumer_attached(capability_kind);
-    // 在 resolve 之前先看 HOOK 是否已被另一 consumer 装上.
-    // token 先 attach 后入口 prologue 已是 detour, 再验签名必然失败.
+    // 先看 hook 是否已被另一 consumer 装上, 已 patch 的入口不能再验签名.
     let hook_occupied = {
         let slot = HOOK
             .lock()
@@ -106,7 +100,7 @@ pub(crate) fn try_install_consumer(
                     }
                 }
             } else {
-                // 竞态: 决策时 occupied, 锁后空了 — 本轮不硬装, 等下一轮 rearm.
+                // 锁后发现 hook 没了, 本轮跳过等下一轮.
                 capability.detail = Some(format!("{label} shared hook vanished; wait rearm"));
                 return;
             }
@@ -129,7 +123,7 @@ pub(crate) fn try_install_consumer(
     let mut slot = HOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // 锁内再确认: 另一线程可能刚装完.
+    // 锁内再确认一次, 另一线程可能刚装完.
     if let Some(hook) = slot.as_mut() {
         if !hook.is_installed() {
             if let Err(error) = unsafe { hook.attach() } {
@@ -145,7 +139,7 @@ pub(crate) fn try_install_consumer(
     }
 
     // # Safety
-    // 当前 DLL SHA, RVA 和入口签名已由 resolve_verified_symbol 验证.
+    // SHA, RVA 和入口签名已验证.
     let mut hook = match unsafe { InlineHook::new(target, hk_send_frame as *const c_void) } {
         Ok(hook) => hook,
         Err(error) => {
@@ -177,7 +171,7 @@ fn consumer_active(capability: DownloadCapability) -> &'static AtomicBool {
 }
 
 /// # Safety
-/// 由已验证 ABI 的 BBuildAndAsyncSendFrame 入口调用; 指针沿用原函数契约.
+/// 由已验证 ABI 的入口调用, 指针沿用原函数契约.
 unsafe extern "C" fn hk_send_frame(
     object: *mut c_void,
     opcode: u8,
@@ -270,7 +264,7 @@ unsafe fn call_original(
 }
 
 /// # Safety
-/// `call` 只能调用 TARGET 指向的原入口; 调用期间入口补丁已卸下.
+/// call 只能调用原入口, 调用期间补丁已卸下.
 unsafe fn call_original_while_unhooked(call: impl FnOnce() -> u8) -> Option<u8> {
     let mut slot = HOOK
         .lock()
@@ -292,8 +286,7 @@ mod tests {
 
     #[test]
     fn second_consumer_activates_existing_shared_hook_without_resignature() {
-        // token 先挂后 HOOK occupied; request-code 再装只应 ActivateExisting,
-        // 绝不能再走 InstallFresh (否则会 resolve 已 patch 的 prologue 失败).
+        // hook 已存在时只激活, 不能再验已 patch 的入口.
         assert_eq!(
             decide_shared_send_action(false, DownloadCapabilityStatus::LogicOnly, true),
             SharedSendInstallAction::ActivateExisting

@@ -1,4 +1,4 @@
-//! download_kit 的纯逻辑能力门禁与报告.
+//! download_kit 的能力门禁与报告.
 
 use stt_config::{ToolId, ToolRegistry};
 use stt_metadata::PatternStore;
@@ -8,7 +8,6 @@ const KEY_SYMBOLS: &[&str] = &["ConfigStoreGetBinary"];
 const TOKEN_SYMBOLS: &[&str] = &["BBuildAndAsyncSendFrame"];
 const REQUEST_CODE_SYMBOLS: &[&str] = &["BBuildAndAsyncSendFrame", "RecvPkt"];
 
-/// download_kit 内彼此独立的能力.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadCapability {
     ManifestOverride,
@@ -44,7 +43,6 @@ impl DownloadCapability {
     }
 }
 
-/// 当前构建包含哪些能力.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DownloadFeatureSet {
     pub manifest: bool,
@@ -73,7 +71,7 @@ impl DownloadFeatureSet {
     }
 }
 
-/// 每项能力的运行时开关. `false` 表示环境变量显式关闭.
+/// false 表示被环境变量关掉.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DownloadRuntimeSwitches {
     pub manifest: bool,
@@ -104,7 +102,6 @@ impl DownloadRuntimeSwitches {
     }
 }
 
-/// core/config 当前是否有可消费的数据.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DownloadDataAvailability {
     pub manifest: bool,
@@ -124,7 +121,6 @@ impl DownloadDataAvailability {
     }
 }
 
-/// 单项能力当前停在哪一道门禁.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadCapabilityStatus {
     ToolDisabled,
@@ -182,7 +178,7 @@ impl DownloadKitReport {
     }
 }
 
-/// 只计算安装前提与降级原因, 不解析地址也不安装 hook.
+/// 只算门禁和降级原因, 不解析地址也不装 hook.
 pub fn plan_download_kit(
     tools: &ToolRegistry,
     patterns: &PatternStore,

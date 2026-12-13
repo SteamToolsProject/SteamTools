@@ -1,7 +1,4 @@
-//! steamclient package hooks (可降级 attach).
-//!
-//! 默认在 P0 符号齐时尝试挂 `CheckAppOwnership` + capture `GetPackageInfo`.
-//! `STEAMTOOLS_PACKAGE=off` 可强制只跑纯逻辑.
+//! package 层 hook, 符号不齐就只跑纯逻辑.
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -24,9 +21,8 @@ use crate::layout::{
 use crate::license::{LicenseNotifyPlan, LicenseQueue, UiLicenseAction};
 use crate::ownership::{decide_ownership_rewrite, ForgedOwnershipFields, OwnershipRewrite};
 
-// 不用 TrampolineHook 调原函数: detour 里 CALL trampoline 会多压 8 字节,
-// 序言 mov rax,rsp / mov [rsp+disp] 会写坏调用方栈 (实机 steam 必崩).
-// 改为 InlineHook + 短暂卸补丁后直接 CALL 原入口 (与可靠 detours 的 "call through" 等价且栈正确).
+// 不走 trampoline 调原函数, 会多压栈把调用方栈写坏.
+// 改为卸补丁后直接调原入口, 栈布局才对.
 
 static FN_CHECK: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static FN_GET_PACKAGE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -43,7 +39,7 @@ struct PackageHooks {
     get_package: InlineHook,
 }
 
-// InlineHook 仅含本进程地址; attach/detach 由 HOOKS 锁串行.
+// 只存本进程地址, attach 和 detach 都靠 HOOKS 锁串行.
 unsafe impl Send for PackageHooks {}
 
 static HOOKS: Mutex<Option<PackageHooks>> = Mutex::new(None);
@@ -52,24 +48,21 @@ static CHECK_HITS: AtomicU64 = AtomicU64::new(0);
 static FORGE_HITS: AtomicU64 = AtomicU64::new(0);
 static PACKAGE0_HITS: AtomicU64 = AtomicU64::new(0);
 static PACKAGE0_STATUS: AtomicU32 = AtomicU32::new(u32::MAX);
-/// grow 校验失败计数 (与 PACKAGE0_HITS 同模式的统计上报, 供诊断).
+/// grow 校验失败次数, 供诊断看.
 pub(crate) static APPEND_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 static RUNTIME: OnceLock<PackageRuntime> = OnceLock::new();
 
-/// UI 联动回调 (host 注入).
 type UiActionHandler = Box<dyn Fn(UiLicenseAction) + Send>;
 
 struct PackageRuntime {
     queue: Arc<LicenseQueue>,
-    /// 配置内 app (owned / 应拦截 CheckAppOwnership).
+    /// 配置里的 app, 命中才拦截.
     configured: Arc<RwLock<HashSet<AppId>>>,
     on_ui: Mutex<Option<UiActionHandler>>,
 }
 
-// x64 MSVC thiscall 等价于 fastcall: rcx=this, rdx/r8/… 其余参数.
-// Steam client 成员函数用此约定; 与 `extern "C"` 在 x64 Windows 上寄存器布局相同,
-// 这里显式写 C 以匹配 stt-steamui 既有 hook 风格.
+// x64 上 thiscall 和 C 调用寄存器布局一样, 这里统一用 extern "C".
 type CheckAppOwnershipFn = unsafe extern "C" fn(*mut c_void, u32, *mut u8) -> u8;
 type GetPackageInfoFn = unsafe extern "C" fn(*mut c_void, u32, u64) -> *mut c_void;
 type CUtlMemoryGrowFn = unsafe extern "C" fn(*mut c_void, i32) -> *mut c_void;
@@ -86,10 +79,7 @@ fn package_hooks_enabled_by_env() -> bool {
     }
 }
 
-/// 进程内共享运行时 (host init 时注册一次).
-///
-/// host 可能先把 id seed 进 `configured` Arc 再 register;
-/// 这里必须 refresh 非空闸门, 否则 CheckAppOwnership 永远 forged=0.
+/// 注册一次运行时. host 可能已直写 configured, 必须先刷非空闸门.
 pub fn register_runtime(queue: Arc<LicenseQueue>, configured: Arc<RwLock<HashSet<AppId>>>) {
     let _ = RUNTIME.set(PackageRuntime {
         queue,
@@ -99,7 +89,6 @@ pub fn register_runtime(queue: Arc<LicenseQueue>, configured: Arc<RwLock<HashSet
     refresh_configured_nonempty();
 }
 
-/// 注册 UI 联动回调 (CancelRemoval / QueueRemoval).
 pub fn set_ui_action_handler(handler: impl Fn(UiLicenseAction) + Send + 'static) {
     if let Some(rt) = RUNTIME.get() {
         let mut g = rt
@@ -114,7 +103,7 @@ pub fn runtime_queue() -> Option<Arc<LicenseQueue>> {
     RUNTIME.get().map(|r| Arc::clone(&r.queue))
 }
 
-/// 配置集合非空标志: 热路径先看它, 为空时完全跳过查询与重写.
+/// 热路径先看这个, 空了就直接跳过.
 static CONFIGURED_NONEMPTY: AtomicBool = AtomicBool::new(false);
 
 fn refresh_configured_nonempty() {
@@ -163,7 +152,7 @@ pub fn remove_configured_app(app_id: AppId) {
     }
 }
 
-/// host 直写共享 `configured` HashSet 后调用 (不走 set/add API 时).
+/// 直写 configured 后要调这个刷闸门.
 pub fn refresh_configured_gate() {
     refresh_configured_nonempty();
 }
@@ -188,7 +177,7 @@ pub fn package_info_stats() -> (u64, Option<u32>) {
 }
 
 fn is_configured(app_id: AppId) -> bool {
-    // 热路径快速返回: 无受管 app 时不取读锁.
+    // 空集合时不取读锁, 热路径快一点.
     if !CONFIGURED_NONEMPTY.load(Ordering::Relaxed) {
         return false;
     }
@@ -221,7 +210,7 @@ pub fn apply_ui_actions(plan: &LicenseNotifyPlan) {
     }
 }
 
-/// 规划并在可能时 attach; 返回最终报告 (含 HooksAttached).
+/// 能挂就挂, 挂不上就返回降级报告.
 pub fn try_install_package_hooks(
     tools: &ToolRegistry,
     patterns: &PatternStore,
@@ -238,12 +227,11 @@ pub fn try_install_package_hooks(
     }
 
     let Some(info) = module_info("steamclient64.dll") else {
-        // pattern 齐但模块尚未映射: 保持 LogicOnly, 供 host 稍后重试.
+        // 模块还没加载, 先保持 LogicOnly 等 host 重试.
         return report.with_detail("steamclient64.dll not loaded yet");
     };
 
-    // 优先只用 pattern RVA (本机 sha 已钉), 避免把 ~25MB 映像拷进堆再扫.
-    // RVA 缺失时再 fallback 到整模块扫描.
+    // 先用 RVA 定位, 缺了才扫整模块, 省得拷大映像.
     let base = info.base as usize;
     let mut addrs = Vec::with_capacity(PACKAGE_P0_SYMBOLS.len());
     let mut need_scan: Vec<&str> = Vec::new();
@@ -255,7 +243,7 @@ pub fn try_install_package_hooks(
     }
     if !need_scan.is_empty() {
         // # Safety
-        // `info` 来自已映射模块; 仅当缺 RVA 时才拷贝.
+        // info 来自已映射模块, 缺 RVA 时才拷贝.
         let image = unsafe { stt_platform::read_module_bytes(info) };
         for name in need_scan {
             match patterns.find_in_image("steamclient", name, &image, base) {
@@ -312,7 +300,7 @@ pub fn try_install_package_hooks(
     }
 
     // # Safety
-    // 地址来自 pattern RVA; InlineHook 只改入口 12 字节绝对 jmp.
+    // 地址来自已验证的 RVA, 只改入口 12 字节.
     let mut get_package =
         match unsafe { InlineHook::new(gpi_addr, hk_get_package_info as *const c_void) } {
             Ok(h) => h,
@@ -343,10 +331,10 @@ pub fn try_install_package_hooks(
     )
 }
 
-/// 卸补丁 → 调原入口 → 再挂上. 持 HOOKS 锁, 避免并发补丁竞态.
+/// 持锁卸补丁调原函数再挂回去.
 ///
 /// # Safety
-/// `f` 必须是已 resolve 的原函数入口; 调用期间补丁已卸.
+/// f 只能调已确认的原入口.
 unsafe fn call_while_unhooked<R>(f: impl FnOnce() -> R) -> R {
     let mut slot = HOOKS
         .lock()
@@ -364,14 +352,14 @@ unsafe fn call_while_unhooked<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// # Safety
-/// 作为 GetPackageInfo detour: 捕获 this 后卸补丁调原函数.
+/// 捕获 this 后卸补丁调原函数.
 unsafe extern "C" fn hk_get_package_info(
     this: *mut c_void,
     package_id: u32,
     access_token: u64,
 ) -> *mut c_void {
     if !this.is_null() {
-        // 捕获指针无顺序要求, Relaxed 即可 (热路径).
+        // 只是捕获指针, Relaxed 就够.
         C_PACKAGE_INFO.store(this, Ordering::Relaxed);
     }
     let target = FN_GET_PACKAGE.load(Ordering::SeqCst);
@@ -379,7 +367,7 @@ unsafe extern "C" fn hk_get_package_info(
         return std::ptr::null_mut();
     }
     // # Safety
-    // 卸补丁后 target 即原入口.
+    // 卸补丁后 target 就是原入口.
     let p = unsafe {
         call_while_unhooked(|| {
             let f: GetPackageInfoFn = std::mem::transmute(target);
@@ -390,7 +378,7 @@ unsafe extern "C" fn hk_get_package_info(
         INJECTED_PKG.store(p, Ordering::SeqCst);
         PACKAGE0_HITS.fetch_add(1, Ordering::Relaxed);
         // # Safety
-        // p 是原 GetPackageInfo 返回的 package0, 布局由 exact-SHA 门禁钉死.
+        // p 是原函数返回的 package0, 布局已确认.
         PACKAGE0_STATUS.store(
             unsafe { read_u32(p as *mut u8, package_info::STATUS) },
             Ordering::Relaxed,
@@ -400,11 +388,11 @@ unsafe extern "C" fn hk_get_package_info(
 }
 
 /// # Safety
-/// 作为 CheckAppOwnership detour; `p_own` 指向至少 APP_OWNERSHIP_SIZE 的可写缓冲.
+/// p_own 须指向至少 APP_OWNERSHIP_SIZE 的可写缓冲.
 unsafe extern "C" fn hk_check_app_ownership(this: *mut c_void, app_id: u32, p_own: *mut u8) -> u8 {
     CHECK_HITS.fetch_add(1, Ordering::Relaxed);
     if !this.is_null() {
-        // 捕获指针无顺序要求, Relaxed 即可 (热路径).
+        // 只是捕获指针, Relaxed 就够.
         C_USER.store(this, Ordering::Relaxed);
     }
 
@@ -413,7 +401,7 @@ unsafe extern "C" fn hk_check_app_ownership(this: *mut c_void, app_id: u32, p_ow
         0
     } else {
         // # Safety
-        // 卸补丁后直接 CALL 原入口, 栈布局与未 hook 时一致.
+        // 卸补丁后调原入口, 栈布局不变.
         unsafe {
             call_while_unhooked(|| {
                 let f: CheckAppOwnershipFn = std::mem::transmute(target);
@@ -422,14 +410,14 @@ unsafe extern "C" fn hk_check_app_ownership(this: *mut c_void, app_id: u32, p_ow
         }
     };
 
-    // 假 license 不在热路径初始化 (Grow/Mark 可能重入).
+    // 热路径里不初始化假 license, 怕重入.
 
     if p_own.is_null() || !is_configured(app_id) {
         return result;
     }
 
     // # Safety
-    // p_own 非空; 偏移来自本机 IDA 钉死的 AppOwnership.
+    // p_own 非空, 偏移已确认.
     let exist = unsafe { read_u32(p_own, app_ownership::EXIST_IN_PACKAGE_NUMS) };
     match decide_ownership_rewrite(true, result != 0, exist) {
         OwnershipRewrite::LeaveOriginal => result,
@@ -477,7 +465,7 @@ fn try_init_fake_license_once() {
         return;
     }
     // # Safety
-    // pkg 来自 GetPackageInfo 返回的 PackageInfo*.
+    // pkg 是原函数返回的 PackageInfo.
     let status = unsafe { read_u32(pkg as *mut u8, package_info::STATUS) };
     if status != PACKAGE_STATUS_AVAILABLE {
         return;
@@ -494,7 +482,7 @@ fn try_init_fake_license_once() {
         return;
     }
     // # Safety
-    // Status 已确认 Available; apps 为配置快照.
+    // 状态已确认可用, apps 是配置快照.
     if unsafe { append_app_ids(pkg, &apps) } {
         let _ = rt.queue.mark_fake_license_ready(status);
         rt.queue.seed_injected_from_owned(apps.iter().copied());
@@ -513,7 +501,7 @@ fn ensure_injected_package() -> *mut c_void {
         return std::ptr::null_mut();
     }
     // # Safety
-    // 卸补丁后调原 GetPackageInfo; mgr 为捕获的 CPackageInfo this.
+    // 卸补丁后调原函数, mgr 是捕获的 this.
     unsafe {
         let p = call_while_unhooked(|| {
             let f: GetPackageInfoFn = std::mem::transmute(gpi);
@@ -526,10 +514,10 @@ fn ensure_injected_package() -> *mut c_void {
     }
 }
 
-/// 读 package0 AppIdVec 当前内容 (上限防异常 size).
+/// 读当前 AppIdVec, 长度有上限防异常值.
 ///
 /// # Safety
-/// `pkg` 须为有效 PackageInfo*.
+/// pkg 须是有效的 PackageInfo.
 unsafe fn read_app_id_vec(pkg: *mut c_void) -> Vec<AppId> {
     const MAX_IDS: usize = 65_536;
     if pkg.is_null() {
@@ -552,13 +540,13 @@ unsafe fn read_app_id_vec(pkg: *mut c_void) -> Vec<AppId> {
 }
 
 /// # Safety
-/// `pkg` 须为有效 PackageInfo*; Grow 已 resolve; 调用后 AppIdVec 可写.
+/// pkg 须是有效的 PackageInfo, Grow 已确认.
 unsafe fn append_app_ids(pkg: *mut c_void, apps: &[AppId]) -> bool {
     let grow = FN_GROW.load(Ordering::SeqCst);
     if grow.is_null() || pkg.is_null() || apps.is_empty() {
         return false;
     }
-    // 跳过已在向量里 / 本次重复的 id, 保序 (重复条目会让 Steam license 处理异常).
+    // 跳过重复 id 并保序, 重复条目会让 license 处理出问题.
     let mut seen: HashSet<AppId> = read_app_id_vec(pkg).into_iter().collect();
     let mut to_add = Vec::with_capacity(apps.len());
     for &id in apps {
@@ -574,8 +562,7 @@ unsafe fn append_app_ids(pkg: *mut c_void, apps: &[AppId]) -> bool {
     let old_size = read_u32(pkg as *mut u8, package_info::APP_ID_VEC_SIZE) as usize;
     let f: CUtlMemoryGrowFn = std::mem::transmute(grow);
     let grown = f(vec_ptr, to_add.len() as i32);
-    // 写前校验: grow 返回值必须非空, 且重读的 size/capacity 足以覆盖 old + apps.
-    // Grow 之后重新读指针与容量 (可能 realloc).
+    // grow 后重读指针和容量, 不够就放弃写入.
     let new_size = read_u32(pkg as *mut u8, package_info::APP_ID_VEC_SIZE) as usize;
     let capacity = read_u32(
         pkg as *mut u8,
@@ -590,15 +577,14 @@ unsafe fn append_app_ids(pkg: *mut c_void, apps: &[AppId]) -> bool {
     for (i, &id) in to_add.iter().enumerate() {
         *mem.add(old_size + i) = id;
     }
-    // CUtlMemoryGrow 只扩 capacity 并增加 size 字段 (对标上游对 vector 的 grow).
-    // 上游 InitFakeLicense 在 grow 后直接写 memory[old+i]; size 由 grow 内部 +=.
+    // grow 已把 size 加好, 这里只写元素.
     true
 }
 
-/// 幂等删除: 找不到也算成功 (Steam 卸载可能已清空 AppIdVec).
+/// 找不到也算成功, 向量可能已被清空.
 ///
 /// # Safety
-/// `pkg` 须为有效 PackageInfo*.
+/// pkg 须是有效的 PackageInfo.
 unsafe fn remove_app_id(pkg: *mut c_void, app_id: AppId) -> bool {
     if pkg.is_null() {
         return false;
@@ -606,7 +592,7 @@ unsafe fn remove_app_id(pkg: *mut c_void, app_id: AppId) -> bool {
     let size = read_u32(pkg as *mut u8, package_info::APP_ID_VEC_SIZE) as usize;
     let mem = read_usize(pkg as *mut u8, package_info::APP_ID_VEC_MEMORY) as *mut u32;
     if mem.is_null() || size == 0 {
-        // 向量空 = 目标已不在, 对 remove 语义成功.
+        // 空向量就是已删掉, 算成功.
         return true;
     }
     for i in 0..size {
@@ -622,7 +608,7 @@ unsafe fn remove_app_id(pkg: *mut c_void, app_id: AppId) -> bool {
             return true;
         }
     }
-    // 未找到: 可能已被 wipe / 先前删过 — 仍成功, 否则 all() 会挡住后续 insert.
+    // 没找到也算成功, 不挡后面的插入.
     true
 }
 
@@ -634,7 +620,7 @@ fn mark_license_and_process() -> bool {
         return false;
     }
     // # Safety
-    // 符号已 resolve; user 来自 CheckAppOwnership 捕获的 CUser*.
+    // 符号已确认, user 是捕获到的 CUser.
     unsafe {
         let m: MarkLicenseFn = std::mem::transmute(mark);
         let p: ProcessPendingFn = std::mem::transmute(proc);
@@ -644,11 +630,7 @@ fn mark_license_and_process() -> bool {
     true
 }
 
-/// 配置变更后的 notify: 有 hook 则改 PackageInfo; 否则纯逻辑.
-///
-/// 每次 client 路径都会先把逻辑 injected **resync 到 AppIdVec 真值**,
-/// 再按 configured 做 reconcile: 这样 Steam 原生卸载 wipe 向量后,
-/// 仍在配置里的入库 id 会重新入队补回, 而不是整库「消失到刷新清单」。
+/// 先把逻辑状态和向量真值对齐, 再按配置补回被清掉的 id.
 pub fn notify_license_changed(queue: &LicenseQueue) -> LicenseNotifyPlan {
     if !is_attached() {
         let plan = queue.plan_notify_logic_only();
@@ -656,7 +638,7 @@ pub fn notify_license_changed(queue: &LicenseQueue) -> LicenseNotifyPlan {
         return plan;
     }
 
-    // 热路径之外再尝试一次假 license (需要已捕获 CUser / CPackageInfo).
+    // 在热路径外再试一次初始化假 license.
     if !queue.is_fake_license_ready() {
         try_init_fake_license_once();
     }
@@ -672,21 +654,19 @@ pub fn notify_license_changed(queue: &LicenseQueue) -> LicenseNotifyPlan {
     // pkg 非空, 来自 GetPackageInfo.
     let status = unsafe { read_u32(pkg as *mut u8, package_info::STATUS) };
     if status != PACKAGE_STATUS_AVAILABLE {
-        // Status 不可用时仍走逻辑队列, 避免入库 UI 协议卡住.
+        // 状态不对就走纯逻辑, 别卡住 UI.
         let plan = queue.plan_notify_logic_only();
         apply_ui_actions(&plan);
         return plan;
     }
 
-    // 1) 内存真值 → 逻辑 injected (发现 Steam 卸载后的 wipe)
+    // 先用内存里的真值更新逻辑状态.
     // # Safety
-    // Status 已 Available; pkg 有效.
+    // 状态已确认可用, pkg 有效.
     let present = unsafe { read_app_id_vec(pkg) };
     queue.resync_injected(present.iter().copied());
 
-    // 2) 只补回「配置仍要、但向量里没有」的 id.
-    //    不能 full reconcile_owned(present→desired): package0 可能含 Steam 原生条目,
-    //    差集 remove 会误删它们. 显式 queue_removal (移除入库) 仍走 pending.
+    // 只补配置里要但向量里没有的 id. 不能做全量差集删除, 会误删原生条目.
     if let Some(rt) = RUNTIME.get() {
         let desired: Vec<AppId> = rt
             .configured
@@ -696,7 +676,6 @@ pub fn notify_license_changed(queue: &LicenseQueue) -> LicenseNotifyPlan {
             .copied()
             .collect();
         for id in desired {
-            // queue_addition: 已在 injected(=present) 则跳过; 被 wipe 的会入 pending_add.
             queue.queue_addition(id);
         }
     }
@@ -704,8 +683,7 @@ pub fn notify_license_changed(queue: &LicenseQueue) -> LicenseNotifyPlan {
     let mut plan = queue.plan_notify(status, true);
     if plan.should_mark_license_changed {
         // # Safety
-        // Status==Available 且 plan 给出要写的 id 列表.
-        // remove 幂等 (wipe 后找不到也算成功), 不挡后续 insert 补回.
+        // 状态已确认可用. remove 找不到也算成功, 不挡后面的插入.
         let memory_applied = unsafe {
             let removed = plan.remove_ids.iter().all(|id| remove_app_id(pkg, *id));
             let inserted = plan.insert_ids.is_empty() || append_app_ids(pkg, &plan.insert_ids);
@@ -722,7 +700,7 @@ pub fn notify_license_changed(queue: &LicenseQueue) -> LicenseNotifyPlan {
 }
 
 /// # Safety
-/// `base` 非空且 `off` 落在可读对象内.
+/// base 非空且 off 落在可读对象内.
 unsafe fn read_u32(base: *mut u8, off: usize) -> u32 {
     if base.is_null() {
         return 0;
@@ -731,7 +709,7 @@ unsafe fn read_u32(base: *mut u8, off: usize) -> u32 {
 }
 
 /// # Safety
-/// `base` 非空且 `off` 落在可写对象内.
+/// base 非空且 off 落在可写对象内.
 unsafe fn write_u32(base: *mut u8, off: usize, v: u32) {
     if base.is_null() {
         return;
@@ -740,7 +718,7 @@ unsafe fn write_u32(base: *mut u8, off: usize, v: u32) {
 }
 
 /// # Safety
-/// 同 `write_u32`.
+/// 同 write_u32.
 unsafe fn write_u8(base: *mut u8, off: usize, v: u8) {
     if base.is_null() {
         return;
@@ -749,7 +727,7 @@ unsafe fn write_u8(base: *mut u8, off: usize, v: u8) {
 }
 
 /// # Safety
-/// 同 `read_u32`.
+/// 同 read_u32.
 unsafe fn read_usize(base: *mut u8, off: usize) -> usize {
     if base.is_null() {
         return 0;
@@ -764,18 +742,17 @@ mod tests {
 
     #[test]
     fn env_default_allows_attach() {
-        // 不依赖真实环境变量内容做强断言; 仅保证函数可调用.
+        // 只保证能调用, 不断言具体结果.
         let _ = package_hooks_enabled_by_env();
     }
 
-    /// 回归: host seed 直写 HashSet 后必须刷闸门, 否则 checks 涨 forged 一直 0.
+    /// 直写后不刷闸门, 拦截就一直不生效.
     #[test]
     fn direct_configured_write_needs_refresh_gate() {
         let queue = Arc::new(LicenseQueue::new());
         let configured = Arc::new(RwLock::new(HashSet::new()));
         register_runtime(Arc::clone(&queue), Arc::clone(&configured));
-        // 若 RUNTIME 已被其它测试占用, 下面写的是本地 Arc, 闸门仍应能被 refresh 读到 runtime 真值.
-        // 能控制的路径: 走 set_configured_apps / add 或本测试独占的第一次 register.
+        // 其他测试可能已占用 RUNTIME, 只能测能控制的路径.
         if let Some(rt) = RUNTIME.get() {
             {
                 let mut g = rt
@@ -796,7 +773,7 @@ mod tests {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 g.insert(42);
             }
-            // 直写后未 refresh: 闸门仍关 (本 bug 的根).
+            // 直写后没刷闸门, 还是关着.
             assert!(
                 !CONFIGURED_NONEMPTY.load(Ordering::Relaxed),
                 "direct write alone must not open gate"
@@ -811,12 +788,12 @@ mod tests {
         }
     }
 
-    /// 模拟 CUtlMemoryGrow 失败: 返回空指针, 不扩容量.
+    /// 模拟 grow 失败, 返回空指针.
     unsafe extern "C" fn mock_grow_null(_vec: *mut c_void, _add: i32) -> *mut c_void {
         std::ptr::null_mut()
     }
 
-    /// 模拟 CUtlMemoryGrow 成功: 扩 ALLOCATION_COUNT 与 SIZE 并返回内存指针.
+    /// 模拟 grow 成功, 把容量和长度都加上.
     unsafe extern "C" fn mock_grow_ok(vec: *mut c_void, add: i32) -> *mut c_void {
         let base = vec as *mut u8;
         let cap = std::ptr::read_unaligned(base.add(utl_vector::ALLOCATION_COUNT) as *const u32);
@@ -841,7 +818,7 @@ mod tests {
         let ok = unsafe { append_app_ids(pkg, &[1001]) };
         assert!(!ok);
         assert!(APPEND_FAILURES.load(Ordering::Relaxed) > before);
-        // 失败路径不写任何元素.
+        // 失败时不写任何元素.
         assert_eq!(
             unsafe { read_u32(buf.as_mut_ptr(), package_info::APP_ID_VEC_SIZE) },
             0
@@ -876,7 +853,7 @@ mod tests {
     fn remove_app_id_is_idempotent_on_empty_or_missing() {
         let mut buf = [0u8; 0x58];
         let pkg = buf.as_mut_ptr() as *mut c_void;
-        // 空向量 / 找不到: 都算成功, 不挡后续 insert 补回.
+        // 空向量或找不到都算成功.
         assert!(unsafe { remove_app_id(pkg, 42) });
         assert!(!unsafe { remove_app_id(std::ptr::null_mut(), 42) });
     }

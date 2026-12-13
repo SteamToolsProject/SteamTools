@@ -1,22 +1,17 @@
-//! 本机 steamclient64 (sha 61dd80e8…) 已钉偏移; 仅作常量, 本 crate 不写进程内存.
-//!
-//! 证据: docs/plan/scratch/m5-steamclient-recon.md §3.
+//! steamclient64 的已确认偏移常量.
 
-/// 注入用的假 package id (上游 kInjectedPackageId).
+/// 注入用的假 package id.
 pub const INJECTED_PACKAGE_ID: u32 = 0;
 
-/// package0 查询用的 access token (上游硬编码, 非用户密钥).
+/// package0 查询用的 access token, 不是用户密钥.
 pub const INJECTED_PACKAGE_ACCESS_TOKEN: u64 = 10_660_652_434_190_618_804;
 
-/// `EPackageStatus::Available`.
 pub const PACKAGE_STATUS_AVAILABLE: u32 = 0;
-/// `EPackageStatus::Invalid` (空构造初值).
 pub const PACKAGE_STATUS_INVALID: u32 = 3;
 
-/// `EAppReleaseState::Released`.
 pub const APP_RELEASE_STATE_RELEASED: u32 = 4;
 
-/// `AppOwnership` 出参大致长度 (字节).
+/// 大概的字节长度.
 pub const APP_OWNERSHIP_SIZE: usize = 0x38;
 
 pub mod app_ownership {
@@ -41,13 +36,11 @@ pub mod package_info {
     pub const CHANGE_NUMBER: usize = 0x04;
     pub const PICS_TOKEN: usize = 0x08;
     pub const STATUS: usize = 0x18;
-    /// `AppIdVec.m_Memory.m_pMemory`
     pub const APP_ID_VEC_MEMORY: usize = 0x40;
-    /// `AppIdVec.m_Size`
     pub const APP_ID_VEC_SIZE: usize = 0x50;
 }
 
-/// `CUtlMemory` / 整段 `CUtlVector` 上传给 `CUtlMemoryGrow` 时的字段.
+/// 传给 CUtlMemoryGrow 的字段偏移.
 pub mod utl_vector {
     pub const MEMORY_PTR: usize = 0x00;
     pub const ALLOCATION_COUNT: usize = 0x08;
