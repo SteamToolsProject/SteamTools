@@ -1,4 +1,4 @@
-//! 代理 `dwmapi.dll`: 转发导出, 在 steam.exe 下加载宿主.
+//! 代理 dwmapi.dll, 只在 steam.exe 下加载宿主.
 
 #![cfg(windows)]
 
@@ -11,7 +11,7 @@ extern "system" {
     fn DisableThreadLibraryCalls(h: *mut core::ffi::c_void) -> i32;
 }
 
-/// 仅当进程是 steam.exe 且 stbase.dll 加载失败时返回 false.
+// 非 steam.exe 直接返回 true, 是才加载宿主.
 unsafe fn load_steam_tools_if_steam() -> bool {
     let mut buf = [0u8; 260];
     let len = GetModuleFileNameA(core::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32);
