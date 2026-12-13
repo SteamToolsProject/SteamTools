@@ -11,21 +11,15 @@ use crate::swap::{
 use crate::version::Version;
 use crate::{asset_url, latest_release_url, Fetcher, CHECKSUMS_FILE_NAME};
 
-/// 一次更新检查的结果 (host 转成日志和面板状态).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateOutcome {
-    /// 发现新版本并已换进根目录; 重启 Steam 生效.
     Applied { tag: String },
-    /// 上一个会话已换好, 只等重启.
     AppliedPendingRestart { tag: String },
-    /// 已是最新, 无需动作.
     Latest,
-    /// 检查失败 (网络/校验/落盘), 不阻塞, 等下次启动再试.
     Failed(String),
 }
 
 impl UpdateOutcome {
-    /// host.log 用的一行摘要.
     pub fn summary(&self) -> String {
         match self {
             UpdateOutcome::Applied { tag } => format!("update=applied tag={tag} restart_to_use=1"),
@@ -38,7 +32,7 @@ impl UpdateOutcome {
     }
 }
 
-/// 执行一轮完整更新检查. 出错全部收敛成 [`UpdateOutcome::Failed`], 绝不 panic.
+/// 出错收敛为 Failed, 不 panic.
 pub fn run(steam_root: &Path, fetcher: &dyn Fetcher) -> UpdateOutcome {
     match rollback_if_broken(steam_root) {
         Ok(true) => {}
@@ -147,7 +141,6 @@ mod tests {
         }
     }
 
-    /// 构造一个"有 v9.9.9 可用"的假远端.
     fn fake_remote(host_body: &[u8]) -> FakeFetcher {
         let checksums = format!(
             "{}  {HOST_FILE_NAME}\n",
@@ -169,7 +162,6 @@ mod tests {
     #[test]
     fn full_flow_applies_new_host() {
         let root = tempfile::tempdir().unwrap();
-        // 模拟旧宿主在根目录.
         std::fs::write(root.path().join(HOST_FILE_NAME), b"old-host").unwrap();
         let fetcher = fake_remote(b"new-host");
 
@@ -185,7 +177,6 @@ mod tests {
             std::fs::read(root.path().join(HOST_FILE_NAME)).unwrap(),
             b"new-host"
         );
-        // 旧文件留了 .old 备份, 等下次启动清理.
         assert!(root.path().join(format!("{HOST_FILE_NAME}.old")).is_file());
     }
 
@@ -205,7 +196,6 @@ mod tests {
     #[test]
     fn pending_restart_skips_redownload() {
         let root = tempfile::tempdir().unwrap();
-        // 上个会话已应用 v9.9.9, 状态文件在, 但当前运行版本还是旧的.
         std::fs::write(root.path().join(HOST_FILE_NAME), b"new-host").unwrap();
         std::fs::create_dir_all(crate::update_dir(root.path())).unwrap();
         std::fs::write(crate::state_file(root.path()), "v9.9.9").unwrap();
@@ -225,7 +215,6 @@ mod tests {
     #[test]
     fn cleanup_runs_when_version_caught_up() {
         let root = tempfile::tempdir().unwrap();
-        // 新版本已经跑起来 (状态文件版本 == 运行版本), 残留 .old/staging 被清掉.
         std::fs::write(root.path().join(HOST_FILE_NAME), b"new-host").unwrap();
         std::fs::write(root.path().join(format!("{HOST_FILE_NAME}.old")), b"old").unwrap();
         std::fs::create_dir_all(crate::update_dir(root.path())).unwrap();
@@ -249,7 +238,6 @@ mod tests {
     fn bad_checksum_fails_cleanly_and_keeps_old_host() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join(HOST_FILE_NAME), b"old-host").unwrap();
-        // 远端给的 checksum 对不上.
         let mut responses = HashMap::new();
         responses.insert(
             latest_release_url(),
@@ -267,7 +255,6 @@ mod tests {
 
         let outcome = run(root.path(), &fetcher);
         assert!(matches!(outcome, UpdateOutcome::Failed(_)));
-        // 旧宿主没被动过.
         assert_eq!(
             std::fs::read(root.path().join(HOST_FILE_NAME)).unwrap(),
             b"old-host"
@@ -277,7 +264,7 @@ mod tests {
     #[test]
     fn rollback_restores_after_broken_swap() {
         let root = tempfile::tempdir().unwrap();
-        // 模拟上次 swap 只完成一半: 新文件没落盘, 只有 .old.
+        // 只有 .old, 模拟 swap 中断.
         std::fs::write(
             root.path().join(format!("{HOST_FILE_NAME}.old")),
             b"old-host",
@@ -287,7 +274,6 @@ mod tests {
 
         let outcome = run(root.path(), &fetcher);
 
-        // 先回滚 .old, 再正常走一轮更新.
         assert_eq!(
             outcome,
             UpdateOutcome::Applied {

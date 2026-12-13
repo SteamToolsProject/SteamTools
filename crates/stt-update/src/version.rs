@@ -27,7 +27,6 @@ impl Version {
         })
     }
 
-    /// 是否严格大于另一个版本.
     pub fn is_newer_than(self, other: Self) -> bool {
         self.cmp(&other) == Ordering::Greater
     }

@@ -1,8 +1,4 @@
-//! 把 staging 里的宿主换进 Steam 根目录 (rename 旧文件 -> .old, 再拷新的).
-//!
-//! 当前进程里 `stbase.dll` 已被映射, 不能覆盖写; Windows 允许改名已加载的 DLL,
-//! 所以先改名旧文件腾出名字, 再把新文件拷进根目录. 旧文件留 `.old` 备份,
-//! 下次启动时新 DLL 报出新的版本号, 由清理逻辑删掉 `.old`.
+//! 已加载的 DLL 不能覆盖写, 先改名腾位再拷新文件.
 
 use std::path::{Path, PathBuf};
 
@@ -10,7 +6,6 @@ use crate::error::UpdateError;
 use crate::version::Version;
 use crate::{staging_dir, state_file, update_dir, HOST_FILE_NAME};
 
-/// 应用的 tag 落盘状态: 内容就是 `vX.Y.Z`.
 pub fn read_applied_tag(steam_root: &Path) -> Option<String> {
     let path = state_file(steam_root);
     let text = std::fs::read_to_string(path).ok()?;
@@ -32,9 +27,7 @@ fn write_applied_tag(steam_root: &Path, tag: &str) -> Result<(), UpdateError> {
     std::fs::write(&path, tag).map_err(|source| UpdateError::Io { path, source })
 }
 
-/// 执行 swap: staging -> Steam 根目录.
-///
-/// 返回后 `stbase.dll` 已是新版本, 但当前进程仍用旧映射, 重启 Steam 生效.
+/// 当前进程仍用旧映射, 重启 Steam 后才生效.
 pub fn apply_staged(steam_root: &Path, tag: &str) -> Result<(), UpdateError> {
     let staged = staging_dir(steam_root).join(HOST_FILE_NAME);
     let target = steam_root.join(HOST_FILE_NAME);
@@ -81,9 +74,7 @@ pub fn apply_staged(steam_root: &Path, tag: &str) -> Result<(), UpdateError> {
     Ok(())
 }
 
-/// 上次 swap 可能只完成一半 (旧文件被改名但新文件没落盘).
-///
-/// 启动时调用: 若 `stbase.dll` 缺失但有 `.old`, 把 `.old` 改回去, 保证宿主可用.
+/// 宿主缺失但有 `.old` 时改回去, 保证能启动.
 pub fn rollback_if_broken(steam_root: &Path) -> Result<bool, UpdateError> {
     let target = steam_root.join(HOST_FILE_NAME);
     let old = steam_root.join(format!("{HOST_FILE_NAME}.old"));
@@ -97,7 +88,7 @@ pub fn rollback_if_broken(steam_root: &Path) -> Result<bool, UpdateError> {
     Ok(false)
 }
 
-/// 清理上一次应用留下的 `.old` 与 staging, 返回清理了多少个文件 (仅用于日志).
+/// 返回清理数, 仅供日志.
 pub fn cleanup_after_apply(steam_root: &Path) -> Result<u32, UpdateError> {
     let mut removed = 0u32;
     let old = steam_root.join(format!("{HOST_FILE_NAME}.old"));
@@ -132,12 +123,10 @@ pub fn cleanup_after_apply(steam_root: &Path) -> Result<u32, UpdateError> {
     Ok(removed)
 }
 
-/// 当前运行版本 (编译期注入).
 pub fn current_version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("workspace version must be semver")
 }
 
-/// 状态文件路径的便捷别名, 给 worker 用.
 pub fn applied_tag_path(steam_root: &Path) -> PathBuf {
     state_file(steam_root)
 }
@@ -159,7 +148,6 @@ mod tests {
     #[test]
     fn apply_swaps_host_and_writes_tag() {
         let root = tempfile::tempdir().unwrap();
-        // 模拟根目录已有旧宿主 (已加载, 但测试里只是文件).
         std::fs::write(root.path().join(HOST_FILE_NAME), b"old-host").unwrap();
         stage_fake(root.path(), "v0.2.0");
 
@@ -167,7 +155,6 @@ mod tests {
 
         let target = root.path().join(HOST_FILE_NAME);
         assert_eq!(std::fs::read(&target).unwrap(), fake_host_bytes("v0.2.0"));
-        // 旧文件备份还在.
         assert!(root.path().join(format!("{HOST_FILE_NAME}.old")).is_file());
         assert_eq!(read_applied_tag(root.path()).as_deref(), Some("v0.2.0"));
     }
@@ -175,7 +162,7 @@ mod tests {
     #[test]
     fn apply_rollback_restores_old_when_target_missing() {
         let root = tempfile::tempdir().unwrap();
-        // 模拟上次 swap 只完成一半: 只有 .old, 没有新文件.
+        // 只有 .old, 模拟 swap 中断.
         std::fs::write(
             root.path().join(format!("{HOST_FILE_NAME}.old")),
             b"old-host",

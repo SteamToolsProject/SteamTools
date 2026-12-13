@@ -1,8 +1,4 @@
-//! 冒烟: 真实 WinHTTP + 本地 HTTP 服务器, 走完整更新链路.
-//!
-//! 覆盖: latest 302 Location -> checksums 下载 -> 宿主下载 -> SHA-256 校验 ->
-//! swap 进根目录 -> 二次运行视为"待重启"不再重下 -> 版本追平后清理 .old.
-//! 不依赖外网与真实 Steam, 只用一个本地 TCP 服务器模拟 GitHub releases 布局.
+//! 本地 mock 服务器走完整更新链路, 不依赖外网.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -39,10 +35,7 @@ impl Fetcher for RewritingFetcher {
     }
 }
 
-/// 迷你 mock, 三个路径:
-///   /releases/latest                  -> 302 Location 指向 /releases/tag/<tag>
-///   /releases/download/<tag>/checksums.sha256 -> 200 + checksums 文本
-///   /releases/download/<tag>/stbase.dll       -> 200 + host 二进制
+/// 按 GitHub releases 布局回假响应.
 fn spawn_mock(host_bytes: &[u8], checksums: String, tag: &str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -102,7 +95,6 @@ fn fake_root() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
 
-/// 模拟旧宿主: 一个不是目标版本的 stbase.dll.
 fn install_old_host(root: &Path) {
     std::fs::write(root.join("stbase.dll"), b"old-host-bytes").unwrap();
 }
@@ -116,7 +108,6 @@ fn full_flow_applies_then_pending_then_cleanup() {
     );
     let fetcher = RewritingFetcher::new(&base);
 
-    // 第一轮: 有可用更新, 下载校验并 swap.
     let root = fake_root();
     install_old_host(root.path());
     assert_eq!(
@@ -132,8 +123,7 @@ fn full_flow_applies_then_pending_then_cleanup() {
     assert!(root.path().join("stbase.dll.old").is_file());
     assert!(root.path().join("steamtools").join("update").is_dir());
 
-    // 第二轮 (模拟还没重启): 状态文件 tag 比运行版本新, 应直接返回待重启,
-    // 不重复下载, 根目录文件不变.
+    // 还没重启时应直接返回待重启, 不重复下载.
     assert_eq!(
         run(root.path(), &fetcher),
         UpdateOutcome::AppliedPendingRestart {
@@ -144,7 +134,6 @@ fn full_flow_applies_then_pending_then_cleanup() {
 
 #[test]
 fn cleanup_runs_when_running_version_catches_up() {
-    // 状态文件已写当前运行版本 -> 清理 .old/staging/状态, 远端也是当前版本 -> Latest.
     let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     let base = spawn_mock(
         b"new-host-bytes",
@@ -173,7 +162,7 @@ fn cleanup_runs_when_running_version_catches_up() {
 
 #[test]
 fn bad_checksum_keeps_old_host_and_aborts() {
-    // mock 里 checksums 与 stbase 内容故意不一致.
+    // checksums 与内容故意不一致.
     let base = spawn_mock(b"different-bytes", checksums_for(b"other-bytes"), "v9.9.9");
     let fetcher = RewritingFetcher::new(&base);
 
@@ -181,7 +170,6 @@ fn bad_checksum_keeps_old_host_and_aborts() {
     install_old_host(root.path());
     let outcome = run(root.path(), &fetcher);
     assert!(matches!(outcome, UpdateOutcome::Failed(_)), "{outcome:?}");
-    // 旧宿主原封不动, 没有 .old 也没有 staging.
     assert_eq!(
         std::fs::read(root.path().join("stbase.dll")).unwrap(),
         b"old-host-bytes"
@@ -192,7 +180,7 @@ fn bad_checksum_keeps_old_host_and_aborts() {
 
 #[test]
 fn broken_swap_recovers_from_old() {
-    // 模拟上次 swap 只完成一半: 根目录只有 .old, 新文件没落盘.
+    // 只有 .old, 模拟 swap 中断.
     let base = spawn_mock(
         b"new-host-bytes",
         checksums_for(b"new-host-bytes"),
@@ -213,6 +201,5 @@ fn broken_swap_recovers_from_old() {
         std::fs::read(root.path().join("stbase.dll")).unwrap(),
         b"new-host-bytes"
     );
-    // 回滚后 .old 重新被占用为新备份.
     assert!(root.path().join("stbase.dll.old").is_file());
 }

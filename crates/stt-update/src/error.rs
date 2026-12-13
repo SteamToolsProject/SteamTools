@@ -1,5 +1,3 @@
-//! 自更新的错误类型.
-
 use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]

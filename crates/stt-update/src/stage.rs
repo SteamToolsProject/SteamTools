@@ -8,9 +8,7 @@ use crate::{asset_url, checksums::Checksums, staging_dir, Fetcher, HOST_FILE_NAM
 /// 宿主 DLL 的响应体上限 (当前约 5.6 MB, 留余量).
 const HOST_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-/// 下载并校验宿主, 落到 `steamtools/update/staging/stbase.dll`.
-///
-/// 先下载到同目录临时文件, 校验 SHA-256 一致后再原子改名, 避免半截文件.
+/// 先写同目录临时文件, 校验通过后改名, 避免半截文件.
 pub fn stage_host(
     steam_root: &Path,
     fetcher: &dyn Fetcher,
@@ -44,7 +42,6 @@ pub fn stage_host(
     write_staged(steam_root, &response.body)
 }
 
-/// 写 staging 文件: 临时名落盘后改名 (同目录 rename 原子).
 fn write_staged(steam_root: &Path, bytes: &[u8]) -> Result<PathBuf, UpdateError> {
     let dir = staging_dir(steam_root);
     std::fs::create_dir_all(&dir).map_err(|source| UpdateError::Io {
@@ -64,7 +61,6 @@ fn write_staged(steam_root: &Path, bytes: &[u8]) -> Result<PathBuf, UpdateError>
     Ok(target)
 }
 
-/// 清掉 staging 目录 (更新已应用或已放弃).
 pub fn clear_staging(steam_root: &Path) {
     let dir = staging_dir(steam_root);
     if dir.is_dir() {
@@ -136,7 +132,6 @@ mod tests {
             stage_host(root.path(), &fetcher, "v0.2.0", &checksums),
             Err(UpdateError::ChecksumMismatch { .. })
         ));
-        // staging 目录里不该留半截文件.
         assert!(!staging_dir(root.path()).join(HOST_FILE_NAME).exists());
     }
 

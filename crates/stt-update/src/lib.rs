@@ -1,7 +1,4 @@
-//! 自更新: 发现最新 tag, 校验后 stage, 重启时 swap 进宿主.
-//!
-//! 自动更新只换 `stbase.dll` (宿主). 两个 loader 是纯转发壳, 基本不变, 交给安装器,
-//! 这里不碰, 以缩小 swap 失败时的风险面 (Steam 找不到 dwmapi/xinput 壳会退回系统 DLL).
+//! 只换宿主 DLL, loader 壳不动, 避免 swap 失败影响 Steam 启动.
 
 pub mod checksums;
 pub mod discover;
@@ -15,15 +12,10 @@ pub use error::UpdateError;
 
 use std::path::{Path, PathBuf};
 
-/// 数据目录下的更新子目录: `steamtools/update/`.
 pub const UPDATE_DIR_NAME: &str = "update";
-/// staging 子目录名, 存放校验通过的下载文件.
 pub const STAGING_DIR_NAME: &str = "staging";
-/// 自动更新的目标文件 (宿主 DLL).
 pub const HOST_FILE_NAME: &str = "stbase.dll";
-/// Release 里带 SHA-256 清单的资产名.
 pub const CHECKSUMS_FILE_NAME: &str = "checksums.sha256";
-/// 记录"已应用的 tag"的状态文件名.
 pub const STATE_FILE_NAME: &str = "applied_tag.txt";
 
 const REPO_OWNER: &str = "SteamToolsProject";
@@ -49,9 +41,7 @@ pub fn asset_url(tag: &str, name: &str) -> String {
     format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{name}")
 }
 
-/// 更新检查用的受限 GET. 注入以便单测用假数据, 实机用 [`PlatformFetcher`].
 pub trait Fetcher: Send + Sync {
-    /// GET 一个 URL, 响应体不得超过 `max_body_bytes`.
     fn get(
         &self,
         url: &str,
@@ -59,7 +49,6 @@ pub trait Fetcher: Send + Sync {
     ) -> Result<HttpResponse, stt_platform::HttpError>;
 }
 
-/// 走 `stt-platform` 的 WinHTTP 实现.
 pub struct PlatformFetcher;
 
 impl Fetcher for PlatformFetcher {
