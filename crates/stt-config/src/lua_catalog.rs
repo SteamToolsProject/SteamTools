@@ -1,4 +1,4 @@
-//! SteamTools 扩展的 Lua Catalog provider.
+//! Lua catalog provider.
 
 use std::sync::Arc;
 
@@ -13,18 +13,13 @@ use crate::lua_vm::new_sandboxed;
 
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
-/// 执行 `fetch_catalog(app_id)` 并解析 wire v1 JSON 的 provider.
 pub struct LuaCatalogProvider {
     source: String,
     http_client: Option<Arc<dyn LuaHttpClient>>,
 }
 
 impl LuaCatalogProvider {
-    /// 创建 provider. Lua VM 会在每次 `fetch` 的调用线程内创建.
-    ///
-    /// # Errors
-    ///
-    /// 脚本为空或超过大小上限时返回 unavailable.
+    /// 每次 fetch 在调用线程新建 VM, 脚本为空或过大时报错.
     pub fn new(
         source: impl Into<String>,
         http_client: Option<Arc<dyn LuaHttpClient>>,

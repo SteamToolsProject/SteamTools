@@ -1,4 +1,4 @@
-//! Lua HTTP helper 的受限契约.
+//! 给 lua 用的受限 HTTP helper.
 
 use std::sync::Arc;
 
@@ -10,14 +10,12 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 
-/// Lua helper 允许的 HTTP 方法.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LuaHttpMethod {
     Get,
     Post,
 }
 
-/// 已通过 Lua 边界校验的 HTTP 请求.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaHttpRequest {
     pub method: LuaHttpMethod,
@@ -26,14 +24,14 @@ pub struct LuaHttpRequest {
     pub body: Vec<u8>,
 }
 
-/// HTTP client 返回给 Lua 的白名单字段.
+/// 只回 body 和 status 给 lua.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
 }
 
-/// 不携带远端响应或凭据正文的稳定失败分类.
+/// 不带响应正文的失败分类, 避免把远端内容漏给 lua.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LuaHttpErrorKind {
     InvalidRequest,
@@ -55,7 +53,7 @@ impl LuaHttpErrorKind {
     }
 }
 
-/// 在调用线程同步执行请求. 调用方必须把运行时放在有界后台 worker.
+/// 同步执行, 调用方要放在有界后台线程里.
 pub trait LuaHttpClient: Send + Sync {
     fn execute(&self, request: LuaHttpRequest) -> Result<LuaHttpResponse, LuaHttpErrorKind>;
 }
@@ -79,7 +77,6 @@ pub(crate) fn register_lua_http(lua: &Lua, client: Arc<dyn LuaHttpClient>) -> ml
     Ok(())
 }
 
-/// 从 URL 提取 host: 去掉 scheme 与 path 部分.
 fn url_host(url: &str) -> Option<&str> {
     let rest = url
         .strip_prefix("http://")
@@ -88,16 +85,15 @@ fn url_host(url: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
-/// host 是否禁止访问: 回环/链路本地/组播/IPv6/本地主机名.
-/// 残余说明: 主机名 DNS 重绑定到回环 IP 的场景本层不覆盖 (脚本作者即信任边界).
+/// 拒绝回环, 链路本地, 组播, IPv6 和 localhost.
+/// DNS 重绑定到回环不在这里防, 脚本作者本身可信.
 fn host_forbidden(host: &str) -> bool {
-    // 剥掉 :port 后缀 (仅当后缀全是数字); IPv6 字面量里的 ':' 不匹配数字后缀,
-    // 会整体保留并在下一行因含 ':' 被拒.
+    // 只剥纯数字端口, IPv6 里的冒号不会被当成端口.
     let host = match host.rsplit_once(':') {
         Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
         _ => host,
     };
-    // 任何含 ':' 的 host 都是 IPv6 字面量 (::1 / fe80:: / :: / ff00:: 等), 一律拒绝.
+    // 含冒号的就是 IPv6 字面量, 一律拒绝.
     if host.contains(':') {
         return true;
     }
@@ -108,14 +104,14 @@ fn host_forbidden(host: &str) -> bool {
     let Some(octets) = parse_ipv4(&lower) else {
         return false;
     };
-    // 127.0.0.0/8 回环, 169.254.0.0/16 链路本地, 0.0.0.0, 224.0.0.0/4 组播.
+    // 回环, 链路本地, 未指定地址和组播段.
     octets[0] == 127
         || (octets[0] == 169 && octets[1] == 254)
         || (octets[0] == 0 && octets[1] == 0 && octets[2] == 0 && octets[3] == 0)
         || octets[0] >= 224
 }
 
-/// 手写 dotted-quad IPv4 解析, 避免新增依赖.
+/// 手写 IPv4 解析, 免加依赖.
 fn parse_ipv4(host: &str) -> Option<[u8; 4]> {
     let mut parts = host.split('.');
     let mut octets = [0u8; 4];
@@ -145,7 +141,7 @@ fn build_request(
     if !valid_url {
         return Err(LuaHttpErrorKind::InvalidRequest);
     }
-    // 合法校验后解析 host, 拒绝回环/链路本地/组播/IPv6/本地主机名, 防 SSRF.
+    // 拒绝回环等本地地址, 防 SSRF.
     let host = url_host(&url).ok_or(LuaHttpErrorKind::InvalidRequest)?;
     if host_forbidden(host) {
         return Err(LuaHttpErrorKind::InvalidRequest);

@@ -1,4 +1,4 @@
-//! 上游兼容的 manifest request code Lua 执行器.
+//! 执行 lua 拿 manifest request code.
 
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ pub enum LuaManifestCodeErrorKind {
 
 pub type LuaManifestCodeResult = Result<Option<u64>, LuaManifestCodeErrorKind>;
 
-/// 每次调用都在当前后台 worker 创建独立 Lua VM.
+/// 每次调用新建 VM, 在当前线程执行.
 pub struct LuaManifestCodeExecutor {
     source: String,
     http_client: Option<Arc<dyn LuaHttpClient>>,
@@ -40,7 +40,6 @@ impl LuaManifestCodeExecutor {
         })
     }
 
-    /// 调用 `fetch_manifest_code_ex(app_id, depot_id, manifest_gid)`.
     pub fn resolve_extended(
         &self,
         app_id: u32,
@@ -54,7 +53,6 @@ impl LuaManifestCodeExecutor {
         })
     }
 
-    /// 调用 `fetch_manifest_code(manifest_gid)`.
     pub fn resolve_basic(&self, manifest_gid: u64) -> LuaManifestCodeResult {
         let gid =
             i64::try_from(manifest_gid).map_err(|_| LuaManifestCodeErrorKind::InvalidResponse)?;

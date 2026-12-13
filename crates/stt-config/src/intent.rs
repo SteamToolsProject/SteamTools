@@ -1,7 +1,4 @@
-//! 配置页发回来的改动意图.
-//!
-//! 页面只发这些定好的意图, 值全部在这里校验; 页面永远不能直接决定写什么进 toml.
-//! 落盘用定点改而不是整份重写 — 用户是手写这个文件的, 注释和键序不该被吃掉.
+//! 配置页意图只在这里校验, 落盘定点改 toml 以保留注释和键序.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -13,19 +10,15 @@ use crate::host_toml::{CatalogMode, HostConfig, HOST_TOML_NAME};
 use crate::tools::ToolId;
 use crate::ConfigState;
 
-/// 允许的日志级别.
 pub const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
 
-/// 允许的上游源 id (真实实现还没接, 先只认这几个名字).
+/// 允许的 manifest 源名字.
 pub const MANIFEST_SOURCES: &[&str] = &["manifestdex", "opensteamtool", "steamrun", "wudrm"];
 
-/// 配置页允许切换的完整 Catalog 模式.
 pub const CATALOG_MODES: &[&str] = &["disabled", "custom_http", "lua", "community", "mock"];
 
-/// 额外 lua 目录的条数上限.
 const MAX_LUA_PATHS: usize = 8;
 
-/// 单条路径的长度上限.
 const MAX_PATH_LEN: usize = 260;
 
 /// 页面能提出的改动; 构造函数就是白名单.
@@ -106,7 +99,6 @@ impl ConfigIntent {
         (app_id > 0).then_some(Self::RemoveApp(app_id))
     }
 
-    /// 面板拖入: 最多 16 个文件, 单文件 2 MiB, 只要 .lua 文本.
     pub fn import_lua(files: Vec<(String, String)>) -> Option<Self> {
         const MAX_FILES: usize = 16;
         const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -135,12 +127,10 @@ impl ConfigIntent {
         }
     }
 
-    /// 本地导入意图也不写 toml.
     pub fn is_import(&self) -> bool {
         matches!(self, Self::ImportLua { .. })
     }
 
-    /// 改一份配置副本; 只有这里通过了才会落盘.
     fn apply_to(&self, host: &mut HostConfig) -> Result<String> {
         match self {
             Self::SetTool { id, on } => {
@@ -214,9 +204,7 @@ fn sane_path(path: &str) -> Option<String> {
     Some(path.to_owned())
 }
 
-/// 校验 → 写盘 → 进内存. 写盘失败就不改内存, 免得两边不一致.
-///
-/// 写完文件监视会再重载一次同样的内容, 那是幂等的, 顺带当确认.
+/// 先写盘再改内存, 写盘失败不改内存.
 pub fn apply_intent(
     state: &ConfigState,
     steam_root: &Path,
@@ -274,7 +262,7 @@ pub fn save_host_change(
             let table = table_at(&mut doc, &["manifest"])?;
             table["url"] = toml_edit::value(source.as_str());
         }
-        // 这些不动 toml, 走不到这儿 (apply_intent 已经挡住).
+        // 这些意图不会走到这里.
         ConfigIntent::RefreshApp(_)
         | ConfigIntent::CompleteDlc(_)
         | ConfigIntent::RemoveApp(_)
@@ -346,7 +334,6 @@ mod tests {
         assert!(ConfigIntent::set_log_level("verbose").is_none());
     }
 
-    /// 页面不能自己指定一个上游地址 —— 只认这几个源的名字.
     #[test]
     fn set_manifest_url_refuses_arbitrary_urls() {
         assert!(ConfigIntent::set_manifest_url("wudrm").is_some());
@@ -397,7 +384,6 @@ mod tests {
         assert_eq!(intent.app_target(), Some(730));
         assert!(ConfigIntent::complete_dlc(0).is_none());
 
-        // 和 RefreshApp / RemoveApp 一样: 只走宿主, 不写 toml.
         let root = tempfile::tempdir().unwrap();
         for intent in [
             intent,

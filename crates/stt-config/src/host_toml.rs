@@ -25,7 +25,7 @@ pub struct HostConfig {
     pub store_accel: StoreAccelSection,
     #[serde(default)]
     pub update: UpdateSection,
-    /// 工具 id -> 是否启用; 缺省键走工具默认值.
+    /// 工具 id 对应是否启用, 缺省走工具默认值.
     #[serde(default)]
     pub tools: ToolsSection,
 }
@@ -54,7 +54,6 @@ pub struct StoreAccelSection {
     pub clash_fallback: String,
 }
 
-/// helper 如何从本机到达 Steam 网页域名.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StoreAccelEgress {
@@ -105,7 +104,6 @@ impl Default for StoreAccelSection {
 }
 
 impl StoreAccelSection {
-    /// 配置只接受固定 IPv4 DNS 地址, 防止 helper 再走系统解析.
     pub fn validate(&self) -> Result<()> {
         const MAX_TIMEOUT_MS: u32 = 60_000;
         const MAX_CONNECTIONS: usize = 256;
@@ -193,7 +191,6 @@ impl StoreAccelSection {
     }
 }
 
-/// 自更新配置.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSection {
     /// 是否在启动时检查并应用新版本. 默认开; 关掉后完全不做网络请求.
@@ -230,7 +227,6 @@ impl UpdateSection {
     }
 }
 
-/// 完整 Catalog 的来源模式.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogMode {
@@ -271,7 +267,7 @@ impl CatalogMode {
     }
 }
 
-/// 完整 Catalog 配置, 与 manifest request-code 源完全独立.
+/// Catalog 配置, 和 manifest 源独立.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogSection {
     #[serde(default)]
@@ -288,10 +284,9 @@ pub struct CatalogSection {
     pub timeout_recv_ms: u32,
     #[serde(default = "default_catalog_response_limit")]
     pub max_response_bytes: usize,
-    /// 主游戏入库后自动添加 DLC (默认开, 对齐 Fluent).
+    /// 入库后自动添加 DLC, 默认开.
     #[serde(default = "default_auto_dlc")]
     pub auto_dlc: bool,
-    /// 单次最多处理的 DLC 数.
     #[serde(default = "default_max_dlc")]
     pub max_dlc: u32,
     /// DLC 扩展总预算 (含列表兜底 HTTP), 毫秒.
@@ -333,7 +328,6 @@ fn default_dlc_timeout_ms() -> u32 {
 }
 
 impl CatalogSection {
-    /// 校验资源上限和当前模式需要的字段.
     pub fn validate(&self) -> Result<()> {
         const MAX_TIMEOUT_MS: u32 = 60_000;
         let timeouts = [
@@ -403,7 +397,7 @@ pub struct ManifestSection {
 }
 
 fn default_manifest_url() -> String {
-    // manifest.opensteamtool.com 已 403 不可用; manifestdex 是当前实测可用的默认源.
+    // 旧源已不可用, 用 manifestdex.
     "manifestdex".into()
 }
 fn default_timeout_5s() -> u32 {
@@ -454,10 +448,10 @@ impl ManifestSection {
     }
 }
 
-/// 额外 lua 目录的条数上限 (与 intent.rs 的 MAX_LUA_PATHS 一致).
+/// 额外 lua 目录条数上限.
 const MAX_LUA_PATHS: usize = 8;
 
-/// 单条路径的长度上限 (与 intent.rs 的 MAX_PATH_LEN 一致).
+/// 单条路径长度上限.
 const MAX_PATH_LEN: usize = 260;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -468,7 +462,7 @@ pub struct LuaSection {
 }
 
 impl LuaSection {
-    /// 解析期体检: 每条路径非空、≤260、无控制字符, 条数 ≤ 8; 目录存在性留到 intent 阶段查.
+    /// 每条路径非空且不超 260 字节, 条数不超 8. 目录存在性留到落盘前查.
     pub fn validate(&self) -> Result<()> {
         if self.paths.len() > MAX_LUA_PATHS {
             return Err(ConfigError::Invalid(format!(
@@ -477,7 +471,7 @@ impl LuaSection {
             )));
         }
         for path in &self.paths {
-            // 镜像 intent.rs 的 sane_path: 先 trim 再查长度与非法字符.
+            // 先 trim 再查长度和非法字符.
             let path = path.trim();
             if path.is_empty() || path.len() > MAX_PATH_LEN {
                 return Err(ConfigError::Invalid(
@@ -751,7 +745,6 @@ timeout_recv_ms = 2000
         let parsed = HostConfig::parse_str("[lua]\npaths = [\"D:/extra/lua\"]").unwrap();
         assert_eq!(parsed.lua.paths, vec!["D:/extra/lua"]);
 
-        // 上限 8 条也通过.
         let eight = (0..8)
             .map(|i| format!("\"D:/dir{i}\""))
             .collect::<Vec<_>>()

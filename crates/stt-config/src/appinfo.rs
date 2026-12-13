@@ -1,7 +1,4 @@
-//! Steam 本地 appinfo 缓存里的最小名称读取器.
-//!
-//! 这里只读 `appcache/appinfo.vdf`, 不把完整二进制 VDF 载入配置状态. Steam 的
-//! appinfo 使用键表编号, `common/name` 的键编号在当前格式中是 4; 其余字段不关心.
+//! 只从本地 appinfo 缓存读名称, `common/name` 的键编号是 4.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -10,7 +7,6 @@ const APPINFO_PATH: &str = "appcache/appinfo.vdf";
 const COMMON_NAME_SUFFIX: [u8; 10] = [0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00];
 const MAX_NAME_LEN: usize = 256;
 
-/// 从 Steam 本地缓存读取指定 AppId 的显示名称.
 pub fn app_names(steam_root: &Path, app_ids: &[u32]) -> BTreeMap<u32, String> {
     let path = steam_root.join(APPINFO_PATH);
     let Ok(bytes) = std::fs::read(path) else {

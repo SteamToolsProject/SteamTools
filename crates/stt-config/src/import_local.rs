@@ -1,8 +1,4 @@
-//! 本地 lua 包导入 (拖放 / 其它入口共用).
-//!
-//! 不走 CatalogProvider: 信任用户 lua 原文, 校验能解析后拷进 `config/lua`,
-//! 旁路 `.manifest` 写入 depotcache; `UserGameStatsSchema_*.bin` 写到
-//! `appcache/stats`. 生效靠既有 `reload_lua_dirs` (ticket 在 eval 时已写注册表).
+//! 把本地 lua 和旁路文件导入 Steam 配置目录.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -18,18 +14,12 @@ use crate::lua_load::default_lua_dir;
 use crate::tools::ToolId;
 use crate::ConfigState;
 
-/// 单次导入最多收多少个 .lua.
 const MAX_LUA_FILES: usize = 64;
-/// 单个 .lua 大小上限.
 const MAX_LUA_BYTES: u64 = 2 * 1024 * 1024;
-/// 单个 .manifest 大小上限.
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
-/// 单个 stats schema 大小上限.
 const MAX_STATS_SCHEMA_BYTES: u64 = 4 * 1024 * 1024;
-/// 目录扫描深度 (0 = 只看这一层).
 const MAX_DIR_DEPTH: usize = 2;
 
-/// 一次本地导入的汇总.
 #[derive(Debug, Clone, Default)]
 pub struct ImportLocalReport {
     pub lua_written: Vec<PathBuf>,
@@ -113,9 +103,7 @@ impl ImportLocalReport {
     }
 }
 
-/// 把用户拖入/选中的路径导入到 Steam 配置目录.
-///
-/// `paths` 可以是 `.lua` 文件、含 lua 的文件夹、旁路 `.manifest`.
+/// 导入拖入的 lua, 文件夹或旁路 manifest.
 #[cfg(feature = "lua")]
 pub fn import_local_paths(
     state: &ConfigState,
@@ -210,7 +198,7 @@ pub fn import_local_paths(
         return Ok(report);
     }
 
-    // 以磁盘为准重载, 与 catalog_add 一致.
+    // 以磁盘为准重载.
     if !report.lua_written.is_empty() {
         let _ = state.reload_lua_dirs(steam_root);
     }
@@ -398,7 +386,7 @@ fn import_one_lua_text(lua_dir: &Path, src: &Path, text: &str) -> Result<(PathBu
     Ok((dest, apps))
 }
 
-/// 面板上传文件名: 只要叶子名, 必须是 .lua, 去掉路径分隔.
+/// 只留叶子名, 且必须是 .lua.
 fn sanitize_upload_name(name: &str) -> Option<String> {
     let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
     if leaf.is_empty() || leaf.len() > 180 {
@@ -415,7 +403,6 @@ fn sanitize_upload_name(name: &str) -> Option<String> {
     if !is_lua {
         return None;
     }
-    // 文件名只留安全字符.
     let safe: String = leaf
         .chars()
         .map(|c| {
@@ -564,7 +551,7 @@ fn humanize_import_error(raw: &str) -> String {
     if raw.is_empty() {
         return "本地导入失败".to_owned();
     }
-    // "3167020.lua: lua error: ..." → 文件名 + 精简原因
+    // 前缀是文件名时拆出来单独处理.
     let (file, rest) = match raw.split_once(':') {
         Some((name, rest)) if name.trim().ends_with(".lua") => (Some(name.trim()), rest.trim()),
         _ => (None, raw),
@@ -584,10 +571,9 @@ fn humanize_import_error(raw: &str) -> String {
     } else if rest.contains("空文件") {
         "空文件".to_owned()
     } else if let Some(idx) = rest.find("runtime error:") {
-        // 截断堆栈
         let body = rest[idx + "runtime error:".len()..].trim();
         let first = body.lines().next().unwrap_or(body).trim();
-        // 去掉内部路径噪声
+        // 去掉路径前缀.
         if let Some(msg) = first.rsplit("]: ").next() {
             msg.to_owned()
         } else {
@@ -614,7 +600,6 @@ fn is_manifest_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("manifest"))
 }
 
-/// `UserGameStatsSchema_<appid>.bin` (大小写不敏感).
 fn is_stats_schema_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -696,7 +681,6 @@ pub fn managed_lua_paths_for_app(steam_root: &Path, app_id: AppId) -> Vec<PathBu
             out.push(p);
         }
     }
-    // import_{id}_{n}.lua
     if let Ok(rd) = std::fs::read_dir(&dir) {
         let prefix = format!("import_{app_id}_");
         for ent in rd.flatten() {
@@ -726,7 +710,6 @@ mod tests {
         host.tools
             .enabled
             .insert(ToolId::LuaDrop.as_str().to_owned(), true);
-        // catalog_add 等保持默认.
         state.apply_host(host);
     }
 

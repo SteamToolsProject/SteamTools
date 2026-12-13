@@ -1,4 +1,4 @@
-//! Lua DSL -> CatalogBundle / AppRules (mlua).
+//! 执行 lua DSL 并生成 CatalogBundle.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -13,16 +13,7 @@ fn lock_bundle(b: &Mutex<CatalogBundle>) -> MutexGuard<'_, CatalogBundle> {
     b.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// 执行一段 Lua 配置并合并进 `rules`.
-///
-/// 兼容面 (小写主名 + 社区常见大小写别名):
-/// - `addappid` / `AddAppId`
-/// - `addtoken` / `AddToken`
-/// - `setmanifestid` / `setManifestid` / `SetManifestid` / `SetManifestId`
-/// - `setappdepots` / `setAppDepots` / `SetAppDepots`
-/// - `setappticket` / `setAppticket` / `setAppTicket` (写本机 AppTicket)
-/// - `seteticket` / `setETicket` / `setAppEticket` (写本机 ETicket)
-/// - `setstat` / `setStat` (写 per-app SteamID, 成就路径用)
+/// 执行 lua 并把结果合并进 rules.
 pub fn apply_lua_chunk(rules: &mut AppRules, source: &str) -> Result<()> {
     let bundle = eval_lua_to_bundle(source)?;
     rules.apply_catalog_bundle(&bundle);
@@ -33,7 +24,6 @@ pub fn eval_lua_to_bundle(source: &str) -> Result<CatalogBundle> {
     eval_lua_to_bundle_inner(source, None)
 }
 
-/// 使用注入的受限 HTTP client 执行 Lua DSL.
 pub fn eval_lua_to_bundle_with_http(
     source: &str,
     client: Arc<dyn LuaHttpClient>,
@@ -63,8 +53,7 @@ fn eval_lua_to_bundle_inner(
                         if key_ok {
                             g.depot_keys.insert(id, k);
                         }
-                        // 社区常见: addappid(app, purchaseTime, "64hex") 主 app 自带 key.
-                        // purchase_time != 0 视为 app; ==0 多为纯 depot (只收 key).
+                        // purchase_time 非 0 视为 app, 为 0 多半是纯 depot, 只收 key.
                         let treat_as_app = purchase_time.is_some_and(|t| t != 0);
                         if treat_as_app {
                             if !g.apps.contains(&id) {
@@ -92,7 +81,7 @@ fn eval_lua_to_bundle_inner(
                 },
             )
             .map_err(lua_err)?;
-        // 社区 lua 大小写不统一, 主名 + 常见别名都挂同一函数.
+        // 大小写别名都挂同一函数.
         set_global_aliases(&lua, &["addappid", "AddAppId", "AddAppID"], f)?;
     }
 
@@ -153,7 +142,7 @@ fn eval_lua_to_bundle_inner(
                         depot_id,
                         ManifestOverride {
                             manifest_gid: gid,
-                            // size 写入 hook 快照; 0 = 保留 Steam 原值 (假 license 时常为 0 → UI 0B).
+                            // size 为 0 表示保留 Steam 原值.
                             size: size.unwrap_or(0),
                         },
                     );
@@ -161,7 +150,6 @@ fn eval_lua_to_bundle_inner(
                 },
             )
             .map_err(lua_err)?;
-        // ManifestAutoUpdate / OpenSteamTool 系常用 setManifestid.
         set_global_aliases(
             &lua,
             &[
@@ -174,7 +162,7 @@ fn eval_lua_to_bundle_inner(
         )?;
     }
 
-    // setAppTicket(appId, hex): 写 HKCU AppTicket, 不进 CatalogBundle.
+    // 写注册表, 不进 CatalogBundle.
     {
         let f = lua
             .create_function(move |_, (app_id, hex): (u32, String)| {
@@ -194,7 +182,7 @@ fn eval_lua_to_bundle_inner(
         )?;
     }
 
-    // setETicket / setAppEticket: 写 HKCU ETicket.
+    // 写 ETicket 到注册表.
     {
         let f = lua
             .create_function(move |_, (app_id, hex): (u32, String)| {
@@ -217,7 +205,7 @@ fn eval_lua_to_bundle_inner(
         )?;
     }
 
-    // setStat(appId, "steamId"): 写 per-app SteamID (成就 spoof 用).
+    // 写 per-app SteamID.
     {
         let f = lua
             .create_function(move |_, (app_id, sid_s): (u32, String)| {
@@ -243,7 +231,7 @@ fn lua_err(e: mlua::Error) -> ConfigError {
     ConfigError::Lua(e.to_string())
 }
 
-/// 同一函数挂多个全局名 (社区脚本大小写混用).
+/// 同一函数挂多个全局名.
 fn set_global_aliases(lua: &mlua::Lua, names: &[&str], f: mlua::Function) -> Result<()> {
     for name in names {
         lua.globals().set(*name, f.clone()).map_err(lua_err)?;
@@ -297,7 +285,7 @@ setmanifestid(228980, "9876543210")
         assert!(!rules.is_owned(43));
     }
 
-    /// 社区 ManifestAutoUpdate 系常用 setManifestid (大写 M).
+    /// 大写别名也要能用.
     #[test]
     fn community_case_aliases_work() {
         let src = r#"
@@ -316,7 +304,7 @@ AddToken(3167020, "42")
         assert_eq!(rules.access_token(3167020), Some(42));
     }
 
-    /// 社区包: 主 app 一行带 purchaseTime + key, depot 用 purchaseTime=0.
+    /// 主 app 带 key 时算 owned, depot 行只收 key.
     #[test]
     fn app_with_purchase_time_and_key_is_owned() {
         let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -328,13 +316,12 @@ AddToken(3167020, "42")
         assert!(rules.is_owned(4570720));
         assert_eq!(rules.purchase_time(4570720), Some(1));
         assert_eq!(rules.depot_key(4570720).map(|s| s.len()), Some(64));
-        // depot 行不进 owned, 只收 key.
         assert!(!rules.is_owned(4570721));
         assert_eq!(rules.depot_key(4570721).map(|s| s.len()), Some(64));
         assert!(rules.is_owned(4742640));
     }
 
-    /// setAppticket 写注册表, 脚本不因未知函数失败.
+    /// setAppticket 应写注册表且不报错.
     #[test]
     fn set_appticket_writes_credential_store() {
         const APP: u32 = 4_000_000_010;

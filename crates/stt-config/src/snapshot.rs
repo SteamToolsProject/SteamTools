@@ -1,4 +1,4 @@
-//! 配置页要显示的一份只读快照 (宿主推给页面, 页面不自己算).
+//! 配置页只读快照, 由宿主推给页面.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,40 +9,32 @@ use crate::intent::{CATALOG_MODES, LOG_LEVELS, MANIFEST_SOURCES};
 use crate::tools::ToolId;
 use crate::ConfigState;
 
-/// 一个工具在配置页上的样子.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ToolView {
     pub id: &'static str,
     pub name: &'static str,
     pub enabled: bool,
-    /// 占位工具: 功能尚未实现, 页面应显示为禁用开关.
+    /// 未实现的工具, 页面要标出来.
     pub placeholder: bool,
-    /// 这个工具此刻在干什么 / 为什么没干成.
-    ///
-    /// 开着不等于跑起来了: 缺 pattern 会降级, 通道没起来会哑火. 这些原来只进
-    /// host.log, 用户在界面上看不出区别 —— 工具中心就是为了把它摆出来.
+    /// 开着不等于跑起来了, 缺 pattern 时会降级.
     pub detail: String,
 }
 
-/// 宿主每轮给配置页的工具运行状态 (id → 一句话).
+/// 宿主给的工具状态, id 对应一句话.
 pub type ToolDetails = std::collections::HashMap<&'static str, String>;
 
-/// 只有宿主知道 (或算起来贵, 不该每轮重算) 的那部分.
+/// 宿主才知道或不适合每轮重算的数据.
 #[derive(Debug, Default, Clone)]
 pub struct HostFacts {
-    /// 各工具此刻在干什么 / 为什么没干成.
     pub tool_details: ToolDetails,
-    /// 自更新的一行状态 (已是最新 / 新版本已就绪等).
     pub update_status: String,
-    /// 我们自己入库的 app; 由宿主按 rules epoch 缓存, 见 [`managed_apps`].
+    /// 我们入库的 app, 宿主按 epoch 缓存.
     pub managed: Vec<u32>,
-    /// 受管 app 的本地显示名称, 找不到时由页面回退到 AppId.
+    /// 找不到显示名时页面回退到 AppId.
     pub managed_names: BTreeMap<u32, String>,
-    /// `AppId -> 缺失 DLC 数`, 由宿主的后台审计填; 没有条目 = 还没审过.
+    /// 没有条目表示还没审过.
     pub managed_missing_dlc: BTreeMap<u32, u32>,
 }
-
-/// 配置页一次渲染需要的全部数据.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigSnapshot {
     pub version: &'static str,
@@ -53,33 +45,27 @@ pub struct ConfigSnapshot {
     pub catalog_modes: &'static [&'static str],
     pub catalog_url_template: String,
     pub catalog_status: String,
-    /// 主游戏入库后是否自动添加 DLC.
     pub catalog_auto_dlc: bool,
     pub manifest_url: String,
     pub manifest_sources: &'static [&'static str],
-    /// 额外 lua 目录 (默认目录不在其中, 单独给).
+    /// 额外目录, 默认目录单独放在 lua_dir.
     pub lua_paths: Vec<String>,
     pub lua_dir: String,
     pub owned_count: usize,
     pub epoch: u64,
-    /// 调试通道: pipe 或 127.0.0.1:端口.
     pub channel: String,
-    /// 最近一次保存的结果, 给页面显示.
     pub note: String,
-    /// 自更新状态一行 (页面直接展示).
     pub update_status: String,
-    /// 我们自己入库的 app (有 `stt_{id}.lua` 那些), 升序.
-    ///
-    /// 库里右键要用它判断"这一项是不是我们加的" —— 不是我们加的就别抢 Steam 的菜单.
+    /// 我们入库的 app, 升序, 库右键菜单靠它判断归属.
     pub managed: Vec<u32>,
-    /// `AppId -> Steam 显示名称`, 只来自本机 appinfo 缓存.
+    /// 只来自本机 appinfo 缓存.
     pub managed_names: BTreeMap<u32, String>,
-    /// `AppId -> 缺失 DLC 数`, 只含已审过且确实有缺失的; 页面据此显示「补全 DLC」.
+    /// 只含已审过且确实缺 DLC 的, 页面据此显示补全入口.
     pub managed_missing_dlc: BTreeMap<u32, u32>,
 }
 
 impl ConfigSnapshot {
-    /// 不带宿主补给的快照 (测试用; 受管列表就地扫一次目录).
+    /// 不带宿主补给的快照, 测试用.
     pub fn from_state(state: &ConfigState, steam_root: &Path, channel: &str, note: &str) -> Self {
         let facts = HostFacts {
             managed: managed_apps(state, steam_root),
@@ -90,7 +76,6 @@ impl ConfigSnapshot {
         Self::new(state, steam_root, channel, note, &facts)
     }
 
-    /// 带上宿主补给的那部分.
     pub fn new(
         state: &ConfigState,
         steam_root: &Path,
@@ -116,7 +101,7 @@ impl ConfigSnapshot {
                         .unwrap_or_default(),
                 })
                 .collect(),
-            // `host` 已经是 `state.host()` 给的副本, 直接搬走字段, 别再克隆一遍.
+            // host 已是副本, 直接搬字段.
             log_level: host.log.level,
             log_levels: LOG_LEVELS,
             catalog_mode: host.catalog.mode.as_str().to_owned(),
@@ -148,12 +133,8 @@ impl ConfigSnapshot {
     }
 }
 
-/// 我们自己入库的 app: 目录里有 `stt_{id}.lua` / `import_{id}.lua` 的那些.
-///
-/// 按文件名认而不是按 `AppRules` 里的 owned —— owned 是所有 lua 合并出来的,
-/// 里面混着用户手写的, 那些不该由我们的菜单去"移除".
-///
-/// 要扫一次目录, 所以调用方应按 `rules_epoch` 缓存, 别每轮都来.
+/// 我们入库的 app, 按文件名认, 不按合并后的 owned.
+/// 扫目录较贵, 调用方按 epoch 缓存.
 pub fn managed_apps(state: &ConfigState, steam_root: &Path) -> Vec<u32> {
     let dir = ConfigState::default_lua_dir(steam_root);
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -165,7 +146,7 @@ pub fn managed_apps(state: &ConfigState, steam_root: &Path) -> Vec<u32> {
             let name = e.file_name();
             let name = name.to_str()?;
             let id = managed_app_id_from_filename(name)?;
-            // 文件在但规则里没有 = 那份 lua 有问题, 别当成管着.
+            // 文件在但没进规则, 说明 lua 没加载成功.
             state.with_rules(|r| r.is_owned(id)).then_some(id)
         })
         .collect();
@@ -174,18 +155,17 @@ pub fn managed_apps(state: &ConfigState, steam_root: &Path) -> Vec<u32> {
     ids
 }
 
-/// `stt_730.lua` / `import_730.lua` / `import_730_2.lua` / `730.lua` → 730.
+/// 从 `stt_730.lua` 这类文件名里取 730.
 fn managed_app_id_from_filename(name: &str) -> Option<u32> {
     let stem = name.strip_suffix(".lua")?;
     if let Some(id) = stem.strip_prefix("stt_") {
         return id.parse().ok().filter(|v| *v != 0);
     }
     if let Some(rest) = stem.strip_prefix("import_") {
-        // import_730 或 import_730_2
         let id_part = rest.split('_').next()?;
         return id_part.parse().ok().filter(|v| *v != 0);
     }
-    // 社区包常用纯数字文件名.
+    // 纯数字文件名也认.
     if !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit()) {
         return stem.parse().ok().filter(|v| *v != 0);
     }
@@ -197,7 +177,6 @@ mod tests {
     use super::*;
     use crate::host_toml::HostConfig;
 
-    /// 只认我们自己写的 `stt_*.lua`; 用户手写的不归菜单管.
     #[cfg(feature = "lua")]
     #[test]
     fn managed_lists_only_our_own_files() {
@@ -213,7 +192,6 @@ mod tests {
         assert_eq!(snap.managed, vec![730]);
     }
 
-    /// 文件在但规则里没有 = 那份 lua 坏了, 不该报成"管着".
     #[cfg(feature = "lua")]
     #[test]
     fn managed_skips_files_that_did_not_load() {
@@ -299,7 +277,7 @@ mod tests {
         };
         let snap = ConfigSnapshot::new(&state, Path::new("C:/steam"), "pipe", "", &facts);
         assert_eq!(snap.managed_missing_dlc.get(&730), Some(&3));
-        // 不带宿主补给时为空表, 页面不显示按钮.
+        // 不带宿主补给时为空表.
         assert!(
             ConfigSnapshot::from_state(&state, Path::new("C:/steam"), "pipe", "")
                 .managed_missing_dlc

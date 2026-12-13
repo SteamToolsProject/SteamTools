@@ -31,7 +31,7 @@ impl CatalogDlcMode {
         }
     }
 
-    /// 映射到 expand 开关; Selected(空) 视作关闭.
+    /// Selected 空列表视作关闭.
     pub fn expand_options(&self, max_dlc: usize, timeout: Duration) -> DlcExpandOptions {
         match self {
             Self::GameOnly => DlcExpandOptions::disabled(),
@@ -53,7 +53,6 @@ impl CatalogDlcMode {
     }
 }
 
-/// DLC 扩展开关与预算.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DlcExpandOptions {
     pub enabled: bool,
@@ -81,14 +80,13 @@ impl DlcExpandOptions {
     }
 }
 
-/// 商店「选择 DLC」浮层用的一行.
+/// 商店选择 DLC 时用的一行.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DlcListItem {
     pub app_id: AppId,
     pub name: String,
 }
 
-/// 只读列出候选 DLC (不写盘).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DlcListOutcome {
     pub items: Vec<DlcListItem>,
@@ -96,10 +94,7 @@ pub struct DlcListOutcome {
     pub truncated: bool,
 }
 
-/// 一次 DLC 扩展的诊断.
-///
-/// - `unlock_only` / `downloadable`: 已写入 bundle 的 DLC
-/// - `skipped`: **未**写入的 (cap / max_apps); 探测失败仍仅解锁的不算 skip
+/// 一次 DLC 扩展的诊断. skipped 只记没写进 bundle 的.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DlcExpandReport {
     pub unlock_only: Vec<AppId>,
@@ -137,20 +132,14 @@ pub fn is_downloadable_dlc(app_id: AppId, bundle: &CatalogBundle) -> bool {
         && missing_download_data(app_id, bundle).is_empty()
 }
 
-/// 主游戏的候选 DLC id 列表: 优先 provider 元数据里的 `related_dlc_ids`,
-/// 空则 store appdetails 兜底. 已去重/去主 app/按 `max_dlc` 截断.
-/// 元数据非空但全是主 app 或 0 时不触发 store 兜底, 过滤后为空来源记 none.
-///
-/// 列表只含 id, 不带名称 —— 补全检测这类后台用途不需要为每个 DLC 扫 appinfo.
+/// 候选 DLC id: 优先元数据, 空则 store 兜底. 元数据非空但过滤后为空时不兜底, 来源记 none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DlcCandidates {
     pub ids: Vec<AppId>,
-    /// `metadata` / `store` / `none`.
     pub list_source: String,
     pub truncated: bool,
 }
 
-/// 只读取候选 DLC id 列表 (不写盘).
 pub fn dlc_candidates(
     main_app: AppId,
     provider: &dyn CatalogProvider,
@@ -160,7 +149,7 @@ pub fn dlc_candidates(
     dlc_candidates_with_store(main_app, provider, http, max_dlc, fetch_dlc_ids_store)
 }
 
-/// store 兜底可注入的内部实现: 生产路径传真实 WinHTTP 抓取, 测试传离线假函数免得打网.
+/// 可注入 store 兜底的实现, 测试用假函数免得打网.
 fn dlc_candidates_with_store(
     main_app: AppId,
     provider: &dyn CatalogProvider,
@@ -186,8 +175,7 @@ fn dlc_candidates_with_store(
     ids.retain(|&id| id != 0 && id != main_app);
     ids.sort_unstable();
     ids.dedup();
-    // 元数据只含主 app 或 0 时过滤后为空: 保持原触发条件, 不额外打 store 请求,
-    // 但来源改记 none 而不是 metadata, 免得日志误以为元数据给过候选.
+    // 过滤后为空时来源记 none, 不再打 store 请求.
     if ids.is_empty() {
         list_source = "none".to_owned();
     }
@@ -204,9 +192,7 @@ fn dlc_candidates_with_store(
     }
 }
 
-/// 只读列出主游戏的候选 DLC (供商店 picker).
-///
-/// 候选同 [`dlc_candidates`]; 名称来自本地 appinfo, 缺失时用 `DLC {id}`.
+/// 列出候选 DLC, 名称缺失时用 DLC {id}.
 pub fn list_related_dlcs(
     steam_root: &Path,
     main_app: AppId,
@@ -237,11 +223,7 @@ pub fn list_related_dlcs(
     }
 }
 
-/// 把 DLC 候选并入主 bundle; DLC 失败不返回 Err.
-///
-/// `selected_filter`:
-/// - `None` — 用 `related_dlc_ids` (空则 store 兜底), 即全量
-/// - `Some(ids)` — 只处理用户勾选的 id (不再 store 扩表)
+/// 把 DLC 候选并入主 bundle, 失败不返回 Err. selected_filter 有值时只处理勾选的 id.
 pub fn expand_dlcs(
     main_app: AppId,
     bundle: &mut CatalogBundle,
@@ -257,7 +239,6 @@ pub fn expand_dlcs(
         } else if related_dlc_ids.is_empty() {
             "none".to_owned()
         } else {
-            // community metadata (steamcmd/ddxnb/caigames) 已带列表.
             "metadata".to_owned()
         },
         ..DlcExpandReport::default()
@@ -277,7 +258,7 @@ pub fn expand_dlcs(
         related_dlc_ids.to_vec()
     };
     if selected_filter.is_none() && candidates.is_empty() {
-        // store 兜底: 用剩余预算收紧 HTTP 超时, 避免主路径已经很慢时再卡满 15s.
+        // 用剩余预算收紧超时, 免得兜底再卡满 15s.
         let remain_ms = opts
             .timeout
             .saturating_sub(started.elapsed())
@@ -329,7 +310,7 @@ pub fn expand_dlcs(
                 merge_dlc_bundle(bundle, &dlc_bundle, dlc_id);
                 report.downloadable.push(dlc_id);
             }
-            // 探测失败或不可下载 → 仅解锁, 不算 skip.
+            // 探测失败或不可下载时仅解锁, 不算 skip.
             Ok(_) | Err(_) => unlock.push(dlc_id),
         }
     }
@@ -370,7 +351,7 @@ pub fn expand_dlcs(
         bundle.purchase_times.retain(|app, _| kept.contains(app));
     }
 
-    // 最终 validate 由 add_to_library 再做一次.
+    // 调用方会再 validate.
     report
 }
 
@@ -420,7 +401,6 @@ mod tests {
     };
     use stt_core::ManifestOverride;
 
-    /// 元数据直接带 DLC 列表的测试 provider (不触发 store 兜底).
     struct RelatedProvider {
         ids: Vec<AppId>,
     }
@@ -458,7 +438,6 @@ mod tests {
         assert!(!found.truncated);
     }
 
-    /// provider 恒失败的替身: 走 store 兜底分支时用.
     struct FailingProvider;
 
     impl CatalogProvider for FailingProvider {
@@ -601,7 +580,7 @@ mod tests {
     #[test]
     fn unlock_only_when_fetch_fails() {
         let mut b = main_bundle();
-        let provider = MockCatalogProvider::new(); // 无 fixture → NotFound
+        let provider = MockCatalogProvider::new(); // 无 fixture 时 fetch 失败.
         let report = expand_dlcs(
             10,
             &mut b,

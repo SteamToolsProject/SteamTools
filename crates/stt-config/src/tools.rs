@@ -1,4 +1,4 @@
-//! 工具注册表骨架 (id, 默认开关).
+//! 工具 id 与默认开关.
 
 use std::collections::HashMap;
 
@@ -9,7 +9,7 @@ pub enum ToolId {
     ConfigUi,
     DownloadKit,
     StoreAccel,
-    /// 在配置面板拖入本地 lua 包.
+    /// 拖入本地 lua 包.
     LuaDrop,
 }
 
@@ -46,12 +46,7 @@ impl ToolId {
         }
     }
 
-    /// 默认开: 入库 + 库 UX + 配置页 + 下载清单 + 拖放导入.
-    ///
-    /// 产品表常写「默认仅 catalog_add + library_ux」; 狗粮期把 `config_ui` 也默认开,
-    /// 否则通道 gating (`catalog_add || config_ui`) 下关掉入库会把自己关没,
-    /// 也没法在面板里拨开关. 2026-07-31 起 `download_kit` 默认开.
-    /// 用户仍可在 toml 里关掉.
+    /// config_ui 默认开, 否则关掉入库会把配置页通道也关掉.
     pub fn default_enabled(self) -> bool {
         matches!(
             self,
@@ -74,7 +69,7 @@ impl ToolId {
         }
     }
 
-    /// 仍未实现的工具在 UI 上标出来, 别让人以为开了就有效果.
+    /// 未实现的工具, 页面要标出来.
     pub fn is_placeholder(self) -> bool {
         false
     }
@@ -85,7 +80,7 @@ pub struct ToolManifest {
     pub id: ToolId,
     pub name: &'static str,
     pub default_enabled: bool,
-    /// UI 贡献点落地前的占位.
+    /// 还需要 client 侧配合.
     pub needs_client: bool,
 }
 
@@ -171,7 +166,7 @@ mod tests {
         assert!(!reg.is_enabled(ToolId::StoreAccel));
     }
 
-    /// id 字符串是配置文件里的键, 改了会静默丢用户的开关.
+    /// id 是配置里的键, 改了会丢掉用户的开关.
     #[test]
     fn ids_round_trip() {
         for id in ToolId::ALL {
