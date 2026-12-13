@@ -11,14 +11,14 @@ mod host_log;
 #[cfg(feature = "download-request-code")]
 mod manifest_code;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use host_log::{HostLogLevel, HostLogger};
 use stt_catalog::{
@@ -28,11 +28,11 @@ use stt_catalog::{
     CustomHttpCatalogProvider, MockCatalogProvider, ProviderErrorKind,
 };
 use stt_config::{
-    add_to_library_with_mode, apply_intent, import_local_texts, list_related_dlcs,
+    add_to_library_with_mode, apply_intent, dlc_candidates, import_local_texts, list_related_dlcs,
     remove_from_library, CatalogDlcMode, CatalogMode, CatalogSection, ConfigIntent, ConfigSnapshot,
-    ConfigState, DlcExpandOptions, HostConfig, LuaCatalogProvider, LuaHttpClient, LuaHttpErrorKind,
-    LuaHttpMethod, LuaHttpRequest, LuaHttpResponse, MissingDownloadData, StoreAccelEgress,
-    StoreAccelSection, ToolId,
+    ConfigState, DlcCandidates, DlcExpandOptions, HostConfig, LuaCatalogProvider, LuaHttpClient,
+    LuaHttpErrorKind, LuaHttpMethod, LuaHttpRequest, LuaHttpResponse, MissingDownloadData,
+    StoreAccelEgress, StoreAccelSection, ToolId,
 };
 use stt_core::{AppId, AppRules};
 use stt_steamclient::{LicenseQueue, UiLicenseAction};
@@ -947,6 +947,8 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
 enum CatalogJobSource {
     StoreCdp,
     ConfigRefresh,
+    /// 面板「补全 DLC」: 强制全量 DLC 重拉.
+    CompleteDlc,
     Inbox,
 }
 
@@ -955,6 +957,7 @@ impl CatalogJobSource {
         match self {
             Self::StoreCdp => "store_cdp",
             Self::ConfigRefresh => "config_refresh",
+            Self::CompleteDlc => "complete_dlc",
             Self::Inbox => "inbox",
         }
     }
@@ -1099,6 +1102,281 @@ fn spawn_catalog_worker(
     (jobs_tx, feedback_rx)
 }
 
+/// 单个 app 的 DLC 审计结果.
+///
+/// `epoch` 是审计时比对过的 rules 代数, `generation` 是宿主侧单调代数:
+/// `replace_rules` 会把 epoch 从新 `AppRules` 重新计数, epoch 回退时旧条目
+/// 可能与新 epoch 数值撞上, 只靠 epoch 判新鲜会把旧结果当新结果留下.
+/// 两者都对上才算新鲜; 任一对不上都自动作废, 不需要在每次入库/刷新后手工清.
+#[derive(Debug, Clone, Copy)]
+struct DlcAuditEntry {
+    missing: u32,
+    failed: bool,
+    epoch: u64,
+    generation: u64,
+    checked_at: Instant,
+}
+
+/// 受管 app 的 DLC 缺失审计缓存; `pending` 给回填中的请求去重.
+///
+/// `generation` 只在宿主侧递增: epoch 订阅事件或轮询观察到 epoch 与上次
+/// 不同 (含回退) 就加一, 保证跨 `replace_rules` 也不回绕到旧条目的代数上.
+/// 只靠轮询会漏掉两次快照之间 `2 -> 0 -> 2` 的回退再回升, 故生产路径
+/// 额外订阅 epoch 事件兜底 (见 `spawn_store_cdp_bridge`); 同值替换
+/// (epoch 数值不变但整表内容变了) 时订阅不触发, 再靠内容指纹兜底.
+#[derive(Debug, Default)]
+struct DlcAuditState {
+    entries: HashMap<AppId, DlcAuditEntry>,
+    /// 在途审计的去重表: app -> 本次请求的 token. 发送失败回滚、移除/补全
+    /// 清理、worker 迟到结果丢弃都靠 token 对不上来判定, 不能只记 app 存在.
+    pending: HashMap<AppId, u64>,
+    /// 下一个审计 token, 只增不回绕 (饱和到顶后停在顶值, 撞上概率忽略).
+    next_audit_token: u64,
+    generation: u64,
+    last_seen_epoch: Option<u64>,
+    last_seen_fingerprint: Option<u64>,
+}
+
+impl DlcAuditState {
+    /// 同步到当前 rules 状态: epoch 或内容指纹变了就递增宿主代数, 返回当前代数.
+    ///
+    /// 首次观察只记状态不递增: 还没有旧条目需要作废, 且测试里直接写入
+    /// 当前 epoch 的条目应保持新鲜.
+    fn sync_generation(&mut self, epoch: u64, fingerprint: u64) -> u64 {
+        match (self.last_seen_epoch, self.last_seen_fingerprint) {
+            (None, _) => {
+                self.last_seen_epoch = Some(epoch);
+                self.last_seen_fingerprint = Some(fingerprint);
+            }
+            (Some(seen_epoch), Some(seen_fingerprint))
+                if seen_epoch != epoch || seen_fingerprint != fingerprint =>
+            {
+                self.last_seen_epoch = Some(epoch);
+                self.last_seen_fingerprint = Some(fingerprint);
+                self.generation = self.generation.saturating_add(1);
+            }
+            (Some(_), None) => {
+                self.last_seen_fingerprint = Some(fingerprint);
+            }
+            _ => {}
+        }
+        self.generation
+    }
+
+    /// 条目是否与当前 epoch/代数一致. 失败条目也算一致, 只是不展示.
+    fn is_fresh(entry: &DlcAuditEntry, epoch: u64, generation: u64) -> bool {
+        entry.epoch == epoch && entry.generation == generation
+    }
+
+    /// epoch 事件到达时递增代数并记下该 epoch.
+    ///
+    /// 与 `sync_generation` 的区别: 事件路径无条件递增, 轮询路径只在
+    /// epoch/指纹变化时递增. 注意同值替换时上游不发事件, 那条路径靠
+    /// 轮询侧的指纹变化检出.
+    fn bump_generation(&mut self, epoch: u64) {
+        self.last_seen_epoch = Some(epoch);
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    /// 登记一次在途审计并返回其 token; 已在途则返回 None (去重).
+    fn insert_pending(&mut self, app_id: AppId) -> Option<u64> {
+        if self.pending.contains_key(&app_id) {
+            return None;
+        }
+        // token 从 1 起: 0 留作 "无 token" 哨兵, 免得饱和停在 0 时误判.
+        let token = self.next_audit_token.saturating_add(1).max(1);
+        self.next_audit_token = token;
+        self.pending.insert(app_id, token);
+        Some(token)
+    }
+
+    /// 发送失败回滚: 只删 token 仍对得上的在途登记, 免得误删期间新登记的请求.
+    fn rollback_pending(&mut self, app_id: AppId, token: u64) {
+        if self.pending.get(&app_id) == Some(&token) {
+            self.pending.remove(&app_id);
+        }
+    }
+
+    /// worker 结果落盘: token 对得上才写条目并清在途登记, 返回是否写入.
+    ///
+    /// 移除/补全/刷新在审计途中清过登记后, 迟到结果 token 对不上直接丢弃,
+    /// 已移除的 app 不会被在途审计复活.
+    fn complete_audit(&mut self, app_id: AppId, token: u64, entry: DlcAuditEntry) -> bool {
+        if self.pending.get(&app_id) != Some(&token) {
+            return false;
+        }
+        self.pending.remove(&app_id);
+        self.entries.insert(app_id, entry);
+        true
+    }
+
+    /// 清掉某 app 的条目与在途登记: 补全/刷新后旧缺失数不能再当新鲜结果,
+    /// 移除后在途审计的迟到结果也不能复活该 app.
+    fn clear(&mut self, app_id: AppId) {
+        self.entries.remove(&app_id);
+        self.pending.remove(&app_id);
+    }
+}
+
+/// rules 内容指纹: owned 集合的混合哈希. epoch 同值替换时数值不变,
+/// 但内容变了指纹就会变, 供 `sync_generation` 检出并递增宿主代数.
+fn rules_fingerprint(rules: &AppRules) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut ids: Vec<AppId> = rules.owned_iter().collect();
+    ids.sort_unstable();
+    for id in ids {
+        hash ^= u64::from(id).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        hash ^= hash >> 29;
+    }
+    hash
+}
+
+/// 一次审计请求: 代数随请求走, 审计途中 rules 换代时结果自动作废.
+#[derive(Debug, Clone, Copy)]
+struct DlcAuditRequest {
+    app_id: AppId,
+    generation: u64,
+    /// 本次在途登记的 token: worker 落盘时核对, 对不上说明期间被移除/补全清理过.
+    token: u64,
+}
+
+/// 失败条目隔这么久才允许重审, 免得断网时每轮快照都重打一遍.
+const DLC_AUDIT_RETRY: Duration = Duration::from_secs(300);
+
+/// 失败条目冷却是否到期. 单独抽出好测: 测试可合成任意时刻差, 不必构造
+/// 真实旧 `Instant` (低 uptime 机器上减法会下溢). 用饱和减法防时钟回退 panic.
+fn audit_retry_due(entry: &DlcAuditEntry, now: Instant) -> bool {
+    entry.failed && now.saturating_duration_since(entry.checked_at) >= DLC_AUDIT_RETRY
+}
+
+struct DlcAuditDone {
+    candidates: usize,
+    missing: u32,
+    failed: bool,
+    truncated: bool,
+    epoch: u64,
+    list_source: String,
+}
+
+/// 审一个 app: 候选 DLC 减当前 rules 已拥有 = 缺失数.
+///
+/// 仅解锁 (owned 但没有可下载面) 不算缺失 —— 很多 DLC 本来就没有 depot,
+/// 仅解锁就是终态, 算上它按钮会永远消不掉.
+///
+/// 先取 epoch 再比对 rules: 中途撞上重载只会让结果偏旧作废, 不会把旧比对
+/// 当成新状态留下.
+fn audit_app_dlcs(
+    state: &ConfigState,
+    steam_root: &Path,
+    app_id: AppId,
+) -> stt_config::Result<DlcAuditDone> {
+    let host = state.host();
+    let provider = build_catalog_provider(steam_root, &host.catalog)?;
+    let http = catalog_http_get_options(&host.catalog);
+    let found = dlc_candidates(
+        app_id,
+        provider.as_ref(),
+        http,
+        host.catalog.max_dlc as usize,
+    );
+    let epoch = state.rules_epoch();
+    let (missing, failed) = state.with_rules(|rules| dlc_audit_result(rules, &found, app_id));
+    Ok(DlcAuditDone {
+        candidates: found.ids.len(),
+        missing,
+        failed,
+        truncated: found.truncated,
+        epoch,
+        list_source: found.list_source,
+    })
+}
+
+/// 候选列表可信才计数: `none` 表示 provider 与 store 都没拿到列表 (多半是
+/// 断网/上游失败), 空列表不能当成没有缺失的成功结果; `truncated` 表示列表被
+/// `max_dlc` 截断, 按截断后的子集计数会低估缺失. 两者都记失败走冷却重试,
+/// 且不计数 (missing=0), 免得把不可信的低估值展示成按钮依据.
+fn dlc_audit_result(rules: &AppRules, found: &DlcCandidates, main_app: AppId) -> (u32, bool) {
+    if found.truncated || !matches!(found.list_source.as_str(), "metadata" | "store") {
+        return (0, true);
+    }
+    (rules_missing_dlc_count(rules, &found.ids, main_app), false)
+}
+
+/// 候选里有几个 id 既没 owned 也不是主 app 自己. 单独一个函数好测.
+fn rules_missing_dlc_count(rules: &AppRules, candidates: &[AppId], main_app: AppId) -> u32 {
+    candidates
+        .iter()
+        .filter(|&&id| id != main_app && !rules.is_owned(id))
+        .count() as u32
+}
+
+/// DLC 审计的慢线程: 一次审一个 app, 与 catalog worker 分开, 不挡用户操作.
+fn spawn_dlc_audit_worker(
+    steam_root: &Path,
+    state: &ConfigState,
+    audits: &Arc<Mutex<DlcAuditState>>,
+) -> Sender<DlcAuditRequest> {
+    let (tx, rx) = mpsc::channel::<DlcAuditRequest>();
+    let root = steam_root.to_path_buf();
+    let state = state.clone();
+    let audits = Arc::clone(audits);
+    let spawn = std::thread::Builder::new()
+        .name("dlc-audit-worker".into())
+        .spawn(move || {
+            while let Ok(request) = rx.recv() {
+                let app_id = request.app_id;
+                let result = audit_app_dlcs(&state, &root, app_id);
+                // 日志与 epoch 都在锁外算好: 持 audits 锁时做文件 IO 或回进
+                // ConfigState 只会拉长临界区, 还多一层锁序风险.
+                let (entry, log_line) = match result {
+                    Ok(done) => {
+                        // 候选列表不可信 (none/截断) 记失败: 日志仍留 source/truncated
+                        // 方便定位, 但条目走失败冷却, 不会被当成 missing=0 的成功缓存.
+                        let outcome = if done.failed { "err" } else { "ok" };
+                        (
+                            DlcAuditEntry {
+                                missing: done.missing,
+                                failed: done.failed,
+                                epoch: done.epoch,
+                                generation: request.generation,
+                                checked_at: Instant::now(),
+                            },
+                            format!(
+                                "dlc_audit={outcome} app_id={app_id} candidates={} missing={} source={} truncated={}",
+                                done.candidates, done.missing, done.list_source, done.truncated
+                            ),
+                        )
+                    }
+                    Err(error) => (
+                        DlcAuditEntry {
+                            missing: 0,
+                            failed: true,
+                            epoch: state.rules_epoch(),
+                            generation: request.generation,
+                            checked_at: Instant::now(),
+                        },
+                        format!(
+                            "dlc_audit=err app_id={app_id} {}",
+                            catalog_error_text(&error)
+                        ),
+                    ),
+                };
+                append_host_log(&root, &log_line);
+                // token 对不上 (期间被移除/补全/刷新清过登记) 就丢弃迟到结果:
+                // 已移除的 app 不会被在途审计复活, 补全后的旧缺失数也不会回写.
+                let mut g = audits
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.complete_audit(app_id, request.token, entry);
+            }
+        });
+    if let Err(error) = spawn {
+        append_host_log(steam_root, &format!("dlc_audit_worker=spawn_err {error}"));
+    }
+    tx
+}
+
 /// 配置页的宿主侧: 出快照, 收意图, 落盘.
 struct HostPanel {
     steam_root: std::path::PathBuf,
@@ -1119,6 +1397,9 @@ struct HostPanel {
     managed: Vec<u32>,
     managed_names: std::collections::BTreeMap<u32, String>,
     managed_epoch: Option<u64>,
+    /// DLC 缺失审计: 结果缓存 + 回填请求通道.
+    dlc_audits: Arc<Mutex<DlcAuditState>>,
+    dlc_audit_tx: Sender<DlcAuditRequest>,
 }
 
 fn set_shared_note(note: &Arc<Mutex<String>>, text: impl Into<String>) {
@@ -1154,10 +1435,96 @@ impl HostPanel {
         &self.managed
     }
 
+    /// 给还没审过 / 结果已过期 (rules 换了代, 含 epoch 回退) / 失败且冷却结束的受管 app 排队审计.
+    fn request_dlc_audits(&self, managed: &[u32]) {
+        self.request_dlc_audits_at(managed, Instant::now());
+    }
+
+    /// 同上, 但时刻可注入: 失败条目冷却判定要合成时间差测试, 不必构造真实旧时刻.
+    fn request_dlc_audits_at(&self, managed: &[u32], now: Instant) {
+        let epoch = self.state.rules_epoch();
+        let fingerprint = self.state.with_rules(rules_fingerprint);
+        let mut queued = Vec::new();
+        {
+            let mut g = self
+                .dlc_audits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // epoch 任意变化 (含 replace_rules 后回退) 或同值替换后内容变化
+            // 都递增宿主代数, 旧条目靠代数对不上作废.
+            let generation = g.sync_generation(epoch, fingerprint);
+            for &id in managed {
+                let needs = match g.entries.get(&id) {
+                    None => true,
+                    // 失败条目即使过期也要先过冷却: 断网时 rules 换代不该让每轮
+                    // 快照都重打一遍; 冷却到期后照常重审. 成功条目过期立即重审.
+                    Some(entry) if entry.failed => audit_retry_due(entry, now),
+                    Some(entry) if !DlcAuditState::is_fresh(entry, epoch, generation) => true,
+                    Some(_) => false,
+                };
+                if needs {
+                    if let Some(token) = g.insert_pending(id) {
+                        queued.push(DlcAuditRequest {
+                            app_id: id,
+                            generation,
+                            token,
+                        });
+                    }
+                }
+            }
+        }
+        for request in queued {
+            // 发送失败 (worker 已死/通道断开) 必须回滚在途登记, 否则该 app
+            // 永远卡在 pending 里再也排不上; 回滚后下一轮快照可重试.
+            if self.dlc_audit_tx.send(request).is_err() {
+                self.dlc_audits
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .rollback_pending(request.app_id, request.token);
+            }
+        }
+    }
+
+    /// 清掉某 app 的审计条目与在途登记: 补全/刷新/移除后旧结果作废,
+    /// 在途审计的迟到结果靠 token 对不上被丢弃, 不会复活已移除的 app.
+    fn clear_dlc_audit(&self, app_id: AppId) {
+        self.dlc_audits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear(app_id);
+    }
+
+    /// 快照视图: 只含审过、未过期、确实有缺失且仍受管的 app.
+    ///
+    /// 与受管列表取交集: 条目可能比受管列表晚一拍清掉 (如 lua 被外部删掉),
+    /// 不交集会给已不受管的 app 留着补全按钮.
+    fn missing_dlc_view(&self, managed: &[u32]) -> std::collections::BTreeMap<u32, u32> {
+        let epoch = self.state.rules_epoch();
+        let fingerprint = self.state.with_rules(rules_fingerprint);
+        let mut g = self
+            .dlc_audits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = g.sync_generation(epoch, fingerprint);
+        g.entries
+            .iter()
+            .filter(|(&id, entry)| {
+                managed.contains(&id)
+                    && !entry.failed
+                    && DlcAuditState::is_fresh(entry, epoch, generation)
+                    && entry.missing > 0
+            })
+            .map(|(&id, entry)| (id, entry.missing))
+            .collect()
+    }
+
     /// 针对某个 app 的意图: 刷新 = 重新拉一次清单覆盖 lua; 移除 = 删掉那份 lua.
     fn apply_app_intent(&self, intent: &ConfigIntent, app_id: u32) -> stt_config::Result<String> {
         match intent {
             ConfigIntent::RefreshApp(_) => {
+                // 刷新会重写 lua: 旧审计条目先清掉, 不然 job 没新增 owned 时
+                // 旧缺失数还当新鲜结果留着; 在途审计迟到结果一并作废.
+                self.clear_dlc_audit(app_id);
                 set_shared_note(&self.note, format!("正在刷新 {app_id}"));
                 queue_catalog_job(
                     &self.catalog_jobs,
@@ -1169,9 +1536,28 @@ impl HostPanel {
                 )?;
                 Ok(format!("已排队刷新 {app_id}"))
             }
+            ConfigIntent::CompleteDlc(_) => {
+                // 补全意图一到就清审计: job 若没新增 owned 或失败, 旧条目还新鲜
+                // 时按钮永远消不掉; 清掉后下一轮快照自动重审, 在途结果作废.
+                self.clear_dlc_audit(app_id);
+                set_shared_note(&self.note, format!("正在补全 {app_id} 的 DLC"));
+                queue_catalog_job(
+                    &self.catalog_jobs,
+                    CatalogJob {
+                        app_id,
+                        source: CatalogJobSource::CompleteDlc,
+                        // 补全的语义就是全量 DLC, 不看全局 auto_dlc 开关.
+                        dlc_mode: CatalogDlcMode::Full,
+                    },
+                )?;
+                Ok(format!("已排队补全 {app_id} 的 DLC"))
+            }
             ConfigIntent::RemoveApp(_) => {
                 let out = remove_from_library(&self.state, &self.steam_root, app_id)?;
                 on_library_removed(&self.steam_root, &self.state, app_id);
+                // 条目与在途登记一起清: 只删条目时在途审计回来会把已移除的
+                // app 复活成条目, 之后靠受管交集也挡不住它重新受管时的旧结果.
+                self.clear_dlc_audit(app_id);
                 Ok(format!("已移除 {app_id} (owned={})", out.owned_count))
             }
             _ => Err(stt_config::ConfigError::Invalid("不是 app 意图".into())),
@@ -1225,11 +1611,16 @@ impl stt_steamui::PanelBridge for HostPanel {
     }
 
     fn snapshot(&mut self) -> Option<ConfigSnapshot> {
+        let managed = self.managed_cached().to_vec();
+        self.request_dlc_audits(&managed);
+        // 先算视图再 move managed 进 facts, 免得借用已移动的值.
+        let missing_dlc = self.missing_dlc_view(&managed);
         let facts = stt_config::HostFacts {
             tool_details: self.details.clone(),
             update_status: update_status(),
-            managed: self.managed_cached().to_vec(),
+            managed,
             managed_names: self.managed_names.clone(),
+            managed_missing_dlc: missing_dlc,
         };
         let note = shared_note(&self.note);
         Some(ConfigSnapshot::new(
@@ -1267,10 +1658,12 @@ impl stt_steamui::PanelBridge for HostPanel {
                         &self.state,
                     );
                     append_host_log(&self.steam_root, &format!("config_ui=saved {done}"));
-                    // 导入/刷新自己已经写过 note; 其它意图统一 "已保存".
+                    // 导入/刷新/补全自己已经写过 note; 其它意图统一 "已保存".
                     if !matches!(
                         intent,
-                        ConfigIntent::RefreshApp(_) | ConfigIntent::ImportLua { .. }
+                        ConfigIntent::RefreshApp(_)
+                            | ConfigIntent::CompleteDlc(_)
+                            | ConfigIntent::ImportLua { .. }
                     ) {
                         set_shared_note(&self.note, format!("已保存 {done}"));
                     }
@@ -1327,6 +1720,20 @@ fn spawn_store_cdp_bridge(
         .spawn(move || {
             let note = global_note();
             let (catalog_jobs, catalog_feedback) = spawn_catalog_worker(&root, &state, &note);
+            let dlc_audits = Arc::new(Mutex::new(DlcAuditState::default()));
+            // epoch 事件兜底: 两次快照之间 epoch 回退再回升 (2 -> 0 -> 2) 时
+            // 轮询看不到中间值, 订阅事件保证每次变化都递增宿主代数.
+            // 回调只碰 audits 锁, 不回进 ConfigState, 避免锁序问题.
+            {
+                let audits_for_epoch = Arc::clone(&dlc_audits);
+                state.subscribe_epoch(move |epoch| {
+                    let mut g = audits_for_epoch
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.bump_generation(epoch);
+                });
+            }
+            let dlc_audit_tx = spawn_dlc_audit_worker(&root, &state, &dlc_audits);
             let mut panel = HostPanel {
                 steam_root: root.clone(),
                 state: state.clone(),
@@ -1338,6 +1745,8 @@ fn spawn_store_cdp_bridge(
                 managed: Vec::new(),
                 managed_names: std::collections::BTreeMap::new(),
                 managed_epoch: None,
+                dlc_audits,
+                dlc_audit_tx,
             };
             // 短脚本: 大 STORE_INJECT_JS 在 CEF evaluate 上易挂起.
             // 工具关掉就换成摘按钮的脚本, 让开关当场看得见.
@@ -3220,6 +3629,425 @@ mod tests {
     fn placeholder_init_empty() {
         let rules = init_placeholder();
         assert_eq!(rules.epoch(), 0);
+    }
+
+    /// 造一个不接任何线程的面板: catalog/audit 通道都空挂, 按需收 job.
+    fn test_panel(root: &Path) -> (HostPanel, Receiver<CatalogJob>, Receiver<DlcAuditRequest>) {
+        let (catalog_jobs, jobs_rx) = mpsc::sync_channel(8);
+        let (dlc_audit_tx, audit_rx) = mpsc::channel();
+        let panel = HostPanel {
+            steam_root: root.to_path_buf(),
+            state: ConfigState::new(),
+            channel: "pipe".into(),
+            note: Arc::new(Mutex::new(String::new())),
+            recon_done: true,
+            details: stt_config::ToolDetails::default(),
+            catalog_jobs,
+            managed: Vec::new(),
+            managed_names: std::collections::BTreeMap::new(),
+            managed_epoch: None,
+            dlc_audits: Arc::new(Mutex::new(DlcAuditState::default())),
+            dlc_audit_tx,
+        };
+        (panel, jobs_rx, audit_rx)
+    }
+
+    #[test]
+    fn complete_dlc_queues_full_mode_job() {
+        let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (panel, jobs_rx, _audit_rx) = test_panel(&root);
+
+        let intent = ConfigIntent::complete_dlc(730).unwrap();
+        let done = panel.apply_app_intent(&intent, 730).unwrap();
+
+        assert!(done.contains("补全"), "{done}");
+        let job = jobs_rx.try_recv().unwrap();
+        assert_eq!(job.app_id, 730);
+        assert_eq!(job.source.as_str(), "complete_dlc");
+        // 补全不看全局 auto_dlc 开关, 强制全量 DLC.
+        assert_eq!(job.dlc_mode, CatalogDlcMode::Full);
+        assert!(shared_note(&panel.note).contains("正在补全"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dlc_audit_requests_are_deduplicated_until_result_lands() {
+        let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
+        let (panel, _jobs_rx, audit_rx) = test_panel(&root);
+
+        panel.request_dlc_audits(&[730, 731]);
+        panel.request_dlc_audits(&[730, 731]);
+
+        let mut got = Vec::new();
+        while let Ok(request) = audit_rx.try_recv() {
+            got.push(request.app_id);
+        }
+        got.sort_unstable();
+        assert_eq!(got, vec![730, 731]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_dlc_view_shows_only_fresh_results_and_reaudits_stale() {
+        let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
+        let (panel, _jobs_rx, audit_rx) = test_panel(&root);
+        let epoch = panel.state.rules_epoch();
+        {
+            let mut g = panel.dlc_audits.lock().unwrap();
+            // 先同步一次当前 epoch: 首次观察不递增代数, 下面条目与面板同代.
+            let fingerprint = panel.state.with_rules(rules_fingerprint);
+            let generation = g.sync_generation(epoch, fingerprint);
+            let fresh = |missing, failed, epoch| DlcAuditEntry {
+                missing,
+                failed,
+                epoch,
+                generation,
+                checked_at: Instant::now(),
+            };
+            g.entries.insert(730, fresh(3, false, epoch));
+            g.entries.insert(731, fresh(0, false, epoch));
+            g.entries.insert(732, fresh(5, false, epoch + 1));
+            g.entries.insert(733, fresh(9, true, epoch));
+        }
+
+        let view = panel.missing_dlc_view(&[730, 731, 732, 733]);
+        assert_eq!(view.len(), 1);
+        assert_eq!(view.get(&730), Some(&3));
+
+        // 只有过期 (epoch 对不上) 的 732 会重审; 新鲜失败条目在冷却期内不重审.
+        panel.request_dlc_audits(&[730, 731, 732, 733]);
+        let mut got = Vec::new();
+        while let Ok(request) = audit_rx.try_recv() {
+            got.push(request.app_id);
+        }
+        assert_eq!(got, vec![732]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_audit_is_retried_after_cooldown() {
+        let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
+        let (panel, _jobs_rx, audit_rx) = test_panel(&root);
+        let epoch = panel.state.rules_epoch();
+        let now = Instant::now();
+        // 纯函数判定: 合成 checked_at 与 now 的差值, 不构造真实旧时刻,
+        // 低 uptime 机器上也不会因减法下溢 panic 或误判.
+        let cooled = DlcAuditEntry {
+            missing: 0,
+            failed: true,
+            epoch,
+            generation: 0,
+            checked_at: now,
+        };
+        assert!(audit_retry_due(
+            &cooled,
+            now + DLC_AUDIT_RETRY + Duration::from_secs(1)
+        ));
+        assert!(!audit_retry_due(&cooled, now));
+        // 成功条目永不因冷却到期而重审.
+        let fresh = DlcAuditEntry {
+            failed: false,
+            ..cooled
+        };
+        assert!(!audit_retry_due(&fresh, now + DLC_AUDIT_RETRY * 2));
+
+        // 面板路径: 新鲜失败条目在冷却期内不重审 (checked_at=now, 无下溢风险).
+        {
+            let mut g = panel.dlc_audits.lock().unwrap();
+            let fingerprint = panel.state.with_rules(rules_fingerprint);
+            let generation = g.sync_generation(epoch, fingerprint);
+            g.entries.insert(
+                730,
+                DlcAuditEntry {
+                    missing: 0,
+                    failed: true,
+                    epoch,
+                    generation,
+                    checked_at: now,
+                },
+            );
+        }
+        panel.request_dlc_audits(&[730]);
+        assert!(audit_rx.try_recv().is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dlc_audit_result_treats_none_and_truncated_as_failed() {
+        let mut rules = AppRules::new();
+        rules.add_app(730);
+        rules.add_app(731);
+        let candidates = |list_source: &str, truncated: bool| DlcCandidates {
+            ids: vec![731, 732, 733],
+            list_source: list_source.to_owned(),
+            truncated,
+        };
+
+        // 断网时 provider/store 都失败: 空/不可信列表不能算 missing=0 成功.
+        assert_eq!(
+            dlc_audit_result(&rules, &candidates("none", false), 730),
+            (0, true)
+        );
+        // 截断列表只含子集, 按它计数会低估缺失, 同样记失败不计数.
+        assert_eq!(
+            dlc_audit_result(&rules, &candidates("metadata", true), 730),
+            (0, true)
+        );
+        assert_eq!(
+            dlc_audit_result(&rules, &candidates("store", true), 730),
+            (0, true)
+        );
+        // 可信列表照常计数: 731 已 owned, 只剩 732/733 缺失.
+        assert_eq!(
+            dlc_audit_result(&rules, &candidates("metadata", false), 730),
+            (2, false)
+        );
+        assert_eq!(
+            dlc_audit_result(&rules, &candidates("store", false), 730),
+            (2, false)
+        );
+    }
+
+    #[test]
+    fn epoch_rollback_reaudits_entries_with_colliding_epoch() {
+        let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
+        let (panel, _jobs_rx, audit_rx) = test_panel(&root);
+        // 先把 rules 推到 epoch=2 并写入该代的成功条目.
+        panel.state.with_rules_mut(|rules| {
+            rules.add_app(730);
+            rules.add_app(731);
+        });
+        let epoch = panel.state.rules_epoch();
+        assert_eq!(epoch, 2);
+        {
+            let mut g = panel.dlc_audits.lock().unwrap();
+            let fingerprint = panel.state.with_rules(rules_fingerprint);
+            let generation = g.sync_generation(epoch, fingerprint);
+            g.entries.insert(
+                730,
+                DlcAuditEntry {
+                    missing: 4,
+                    failed: false,
+                    epoch,
+                    generation,
+                    checked_at: Instant::now(),
+                },
+            );
+        }
+        assert_eq!(panel.missing_dlc_view(&[730]).get(&730), Some(&4));
+
+        // replace_rules 换上全新 AppRules: epoch 从 0 重新计数并回到 2,
+        // 数值与旧条目撞上且同值替换不触发 epoch 订阅, 但内容指纹变了,
+        // 宿主代数随之递增, 旧条目必须作废重审.
+        let mut fresh_rules = AppRules::new();
+        fresh_rules.add_app(730);
+        fresh_rules.add_app(732);
+        panel.state.replace_rules(fresh_rules);
+        assert_eq!(panel.state.rules_epoch(), epoch);
+        assert!(panel.missing_dlc_view(&[730]).is_empty());
+
+        panel.request_dlc_audits(&[730]);
+        assert_eq!(audit_rx.try_recv().unwrap().app_id, 730);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dlc_audit_send_failure_rolls_back_pending() {
+        let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
+        let (mut panel, _jobs_rx, audit_rx) = test_panel(&root);
+        // 接收端先断开模拟 worker 已死: 发送必失败, 在途登记必须回滚,
+        // 否则该 app 永远卡在 pending 里再也排不上审计.
+        drop(audit_rx);
+        panel.request_dlc_audits(&[730]);
+        {
+            let g = panel.dlc_audits.lock().unwrap();
+            assert!(
+                g.pending.is_empty(),
+                "发送失败后 pending 应回滚: {:?}",
+                g.pending
+            );
+        }
+        // 换上活通道后同一 app 应能重新排队 (回滚后可重试).
+        let (tx, rx) = mpsc::channel();
+        panel.dlc_audit_tx = tx;
+        panel.request_dlc_audits(&[730]);
+        assert_eq!(rx.try_recv().unwrap().app_id, 730);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_failed_entry_respects_cooldown() {
+        let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
+        let (panel, _jobs_rx, audit_rx) = test_panel(&root);
+        let epoch = panel.state.rules_epoch();
+        let now = Instant::now();
+        {
+            let mut g = panel.dlc_audits.lock().unwrap();
+            let fingerprint = panel.state.with_rules(rules_fingerprint);
+            let generation = g.sync_generation(epoch, fingerprint);
+            // 失败条目且 epoch/代数都过期: 冷却期内不重审 (断网免重打),
+            // 不能因为 "过期" 就绕过冷却每轮快照都重打.
+            g.entries.insert(
+                730,
+                DlcAuditEntry {
+                    missing: 0,
+                    failed: true,
+                    epoch: epoch + 9,
+                    generation: generation + 9,
+                    checked_at: now,
+                },
+            );
+            // 成功条目过期仍立即重审 (对照组): 冷却只管失败条目.
+            g.entries.insert(
+                731,
+                DlcAuditEntry {
+                    missing: 3,
+                    failed: false,
+                    epoch: epoch + 9,
+                    generation: generation + 9,
+                    checked_at: now,
+                },
+            );
+        }
+        panel.request_dlc_audits_at(&[730, 731], now);
+        let mut got = Vec::new();
+        while let Ok(request) = audit_rx.try_recv() {
+            got.push(request.app_id);
+        }
+        assert_eq!(got, vec![731], "冷却期内只有过期成功条目重审");
+
+        // 冷却到期后失败条目照常重审.
+        panel.request_dlc_audits_at(&[730], now + DLC_AUDIT_RETRY + Duration::from_secs(1));
+        assert_eq!(audit_rx.try_recv().unwrap().app_id, 730);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn complete_dlc_intent_clears_audit_entry_and_pending() {
+        let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (panel, jobs_rx, audit_rx) = test_panel(&root);
+        let epoch = panel.state.rules_epoch();
+        {
+            let mut g = panel.dlc_audits.lock().unwrap();
+            let fingerprint = panel.state.with_rules(rules_fingerprint);
+            let generation = g.sync_generation(epoch, fingerprint);
+            g.entries.insert(
+                730,
+                DlcAuditEntry {
+                    missing: 4,
+                    failed: false,
+                    epoch,
+                    generation,
+                    checked_at: Instant::now(),
+                },
+            );
+            // 在途登记也一并清: 补全途中旧审计的迟到结果不许回写.
+            assert!(g.insert_pending(730).is_some());
+        }
+        assert_eq!(panel.missing_dlc_view(&[730]).get(&730), Some(&4));
+
+        let intent = ConfigIntent::complete_dlc(730).unwrap();
+        panel.apply_app_intent(&intent, 730).unwrap();
+        assert_eq!(jobs_rx.try_recv().unwrap().source.as_str(), "complete_dlc");
+
+        {
+            let g = panel.dlc_audits.lock().unwrap();
+            assert!(!g.entries.contains_key(&730), "补全意图后旧条目应清掉");
+            assert!(!g.pending.contains_key(&730), "补全意图后在途登记应清掉");
+        }
+        assert!(panel.missing_dlc_view(&[730]).is_empty());
+        // 下一轮快照重新排队审计, 不再被旧新鲜条目挡住.
+        panel.request_dlc_audits(&[730]);
+        assert_eq!(audit_rx.try_recv().unwrap().app_id, 730);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_app_during_inflight_audit_does_not_resurrect() {
+        let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (panel, _jobs_rx, audit_rx) = test_panel(&root);
+        // 先排一次审计拿到在途 token, 模拟审计在途.
+        panel.request_dlc_audits(&[730]);
+        let in_flight = audit_rx.try_recv().unwrap();
+        assert_eq!(in_flight.app_id, 730);
+
+        // 审计途中移除该 app: 条目与在途登记一起清.
+        let intent = ConfigIntent::remove_app(730).unwrap();
+        panel.apply_app_intent(&intent, 730).unwrap();
+        {
+            let g = panel.dlc_audits.lock().unwrap();
+            assert!(!g.entries.contains_key(&730));
+            assert!(!g.pending.contains_key(&730), "移除应清在途登记");
+        }
+
+        // worker 迟到结果回来: token 对不上直接丢弃, 不复活已移除的 app.
+        let epoch = panel.state.rules_epoch();
+        let mut g = panel.dlc_audits.lock().unwrap();
+        let landed = g.complete_audit(
+            730,
+            in_flight.token,
+            DlcAuditEntry {
+                missing: 7,
+                failed: false,
+                epoch,
+                generation: in_flight.generation,
+                checked_at: Instant::now(),
+            },
+        );
+        assert!(!landed, "迟到结果不应写入");
+        assert!(!g.entries.contains_key(&730), "已移除的 app 不应被复活");
+        drop(g);
+        assert!(panel.missing_dlc_view(&[730]).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_dlc_view_excludes_unmanaged_apps() {
+        let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
+        let (panel, _jobs_rx, _audit_rx) = test_panel(&root);
+        let epoch = panel.state.rules_epoch();
+        {
+            let mut g = panel.dlc_audits.lock().unwrap();
+            let fingerprint = panel.state.with_rules(rules_fingerprint);
+            let generation = g.sync_generation(epoch, fingerprint);
+            // 731 的条目新鲜且有缺失, 但已不在受管列表里 (如 lua 被外部删掉):
+            // 视图必须与受管列表取交集, 不给它留补全按钮.
+            for id in [730, 731] {
+                g.entries.insert(
+                    id,
+                    DlcAuditEntry {
+                        missing: 2,
+                        failed: false,
+                        epoch,
+                        generation,
+                        checked_at: Instant::now(),
+                    },
+                );
+            }
+        }
+        let view = panel.missing_dlc_view(&[730]);
+        assert_eq!(view.len(), 1);
+        assert_eq!(view.get(&730), Some(&2));
+        assert!(!view.contains_key(&731));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rules_missing_dlc_count_skips_owned_and_main_app() {
+        let mut rules = AppRules::new();
+        rules.add_app(730);
+        rules.add_app(731);
+        assert_eq!(
+            rules_missing_dlc_count(&rules, &[730, 731, 732, 733], 730),
+            2
+        );
+        assert_eq!(rules_missing_dlc_count(&rules, &[731], 730), 0);
     }
 
     #[test]

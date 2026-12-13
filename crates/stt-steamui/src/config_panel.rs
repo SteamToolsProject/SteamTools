@@ -826,6 +826,7 @@ fn parse_one(item: &Value) -> Option<ConfigIntent> {
         "add_lua_path" => ConfigIntent::add_lua_path(value),
         "remove_lua_path" => ConfigIntent::remove_lua_path(value),
         "refresh_app" => ConfigIntent::refresh_app(app_id(item)?),
+        "complete_dlc" => ConfigIntent::complete_dlc(app_id(item)?),
         "remove_app" => ConfigIntent::remove_app(app_id(item)?),
         "import_lua" => {
             let arr = item.get("files")?.as_array()?;
@@ -1542,11 +1543,16 @@ mod tests {
     fn app_intents_are_parsed() {
         let tick = parse_panel_tick(&json!({"q":[
             {"kind":"refresh_app","app_id":730},
+            {"kind":"complete_dlc","app_id":440},
             {"kind":"remove_app","app_id":440}
         ]}));
         assert_eq!(
             tick.intents,
-            vec![ConfigIntent::RefreshApp(730), ConfigIntent::RemoveApp(440)]
+            vec![
+                ConfigIntent::RefreshApp(730),
+                ConfigIntent::CompleteDlc(440),
+                ConfigIntent::RemoveApp(440)
+            ]
         );
     }
 

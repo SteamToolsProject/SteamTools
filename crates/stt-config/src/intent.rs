@@ -44,6 +44,8 @@ pub enum ConfigIntent {
     RemoveLuaPath(String),
     /// 重新拉一次清单并覆盖那个 app 的 lua.
     RefreshApp(u32),
+    /// 补全 DLC: 强制按全量 DLC 模式重拉一次, 无视全局 auto_dlc 开关.
+    CompleteDlc(u32),
     /// 撤掉入库: 删我们写的那个 lua.
     RemoveApp(u32),
     /// 面板拖入的 lua 文本: (文件名, 内容). 不写 toml, 由宿主导入.
@@ -96,6 +98,10 @@ impl ConfigIntent {
         (app_id > 0).then_some(Self::RefreshApp(app_id))
     }
 
+    pub fn complete_dlc(app_id: u32) -> Option<Self> {
+        (app_id > 0).then_some(Self::CompleteDlc(app_id))
+    }
+
     pub fn remove_app(app_id: u32) -> Option<Self> {
         (app_id > 0).then_some(Self::RemoveApp(app_id))
     }
@@ -124,7 +130,7 @@ impl ConfigIntent {
     /// 针对某个 app 的意图不改 toml, 由宿主拿 provider 去执行.
     pub fn app_target(&self) -> Option<u32> {
         match self {
-            Self::RefreshApp(id) | Self::RemoveApp(id) => Some(*id),
+            Self::RefreshApp(id) | Self::CompleteDlc(id) | Self::RemoveApp(id) => Some(*id),
             _ => None,
         }
     }
@@ -186,7 +192,10 @@ impl ConfigIntent {
                 Ok(format!("lua.paths -= {path}"))
             }
             // 这些不动 toml, 由宿主接手.
-            Self::RefreshApp(_) | Self::RemoveApp(_) | Self::ImportLua { .. } => {
+            Self::RefreshApp(_)
+            | Self::CompleteDlc(_)
+            | Self::RemoveApp(_)
+            | Self::ImportLua { .. } => {
                 Err(ConfigError::Invalid("该意图不写 toml, 应由宿主处理".into()))
             }
         }
@@ -267,6 +276,7 @@ pub fn save_host_change(
         }
         // 这些不动 toml, 走不到这儿 (apply_intent 已经挡住).
         ConfigIntent::RefreshApp(_)
+        | ConfigIntent::CompleteDlc(_)
         | ConfigIntent::RemoveApp(_)
         | ConfigIntent::ImportLua { .. } => {
             return Err(ConfigError::Invalid("该意图不写 toml".into()))
@@ -379,6 +389,33 @@ mod tests {
         let fresh = HostConfig::load_from_steam_root(root.path()).unwrap();
         assert_eq!(fresh.catalog.mode, CatalogMode::CustomHttp);
         assert_eq!(fresh.manifest.url, "manifestdex");
+    }
+
+    #[test]
+    fn complete_dlc_is_an_app_intent_not_a_toml_write() {
+        let intent = ConfigIntent::complete_dlc(730).unwrap();
+        assert_eq!(intent.app_target(), Some(730));
+        assert!(ConfigIntent::complete_dlc(0).is_none());
+
+        // 和 RefreshApp / RemoveApp 一样: 只走宿主, 不写 toml.
+        let root = tempfile::tempdir().unwrap();
+        for intent in [
+            intent,
+            ConfigIntent::refresh_app(730).unwrap(),
+            ConfigIntent::remove_app(730).unwrap(),
+        ] {
+            let mut host = HostConfig::default();
+            assert!(matches!(
+                intent.apply_to(&mut host),
+                Err(ConfigError::Invalid(_))
+            ));
+            assert_eq!(host, HostConfig::default());
+            assert!(matches!(
+                save_host_change(root.path(), &host, &intent),
+                Err(ConfigError::Invalid(_))
+            ));
+        }
+        assert!(!root.path().join(HOST_TOML_NAME).exists());
     }
 
     #[test]

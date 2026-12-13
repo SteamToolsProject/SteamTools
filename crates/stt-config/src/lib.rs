@@ -34,8 +34,8 @@ pub use catalog_add::{
     write_catalog_lua, write_manifest_blobs, AddToLibraryOutcome, MissingDownloadData,
 };
 pub use catalog_dlc::{
-    list_related_dlcs, CatalogDlcMode, DlcExpandOptions, DlcExpandReport, DlcListItem,
-    DlcListOutcome,
+    dlc_candidates, list_related_dlcs, CatalogDlcMode, DlcCandidates, DlcExpandOptions,
+    DlcExpandReport, DlcListItem, DlcListOutcome,
 };
 pub use error::{ConfigError, Result};
 pub use host_toml::{

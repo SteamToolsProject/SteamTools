@@ -38,6 +38,8 @@ pub struct HostFacts {
     pub managed: Vec<u32>,
     /// 受管 app 的本地显示名称, 找不到时由页面回退到 AppId.
     pub managed_names: BTreeMap<u32, String>,
+    /// `AppId -> 缺失 DLC 数`, 由宿主的后台审计填; 没有条目 = 还没审过.
+    pub managed_missing_dlc: BTreeMap<u32, u32>,
 }
 
 /// 配置页一次渲染需要的全部数据.
@@ -72,6 +74,8 @@ pub struct ConfigSnapshot {
     pub managed: Vec<u32>,
     /// `AppId -> Steam 显示名称`, 只来自本机 appinfo 缓存.
     pub managed_names: BTreeMap<u32, String>,
+    /// `AppId -> 缺失 DLC 数`, 只含已审过且确实有缺失的; 页面据此显示「补全 DLC」.
+    pub managed_missing_dlc: BTreeMap<u32, u32>,
 }
 
 impl ConfigSnapshot {
@@ -139,6 +143,7 @@ impl ConfigSnapshot {
             update_status: facts.update_status.clone(),
             managed: facts.managed.clone(),
             managed_names: facts.managed_names.clone(),
+            managed_missing_dlc: facts.managed_missing_dlc.clone(),
         }
     }
 }
@@ -283,5 +288,22 @@ mod tests {
         );
         let snap = ConfigSnapshot::from_state(&state, Path::new("C:/steam"), "pipe", "");
         assert!(!snap.catalog_auto_dlc);
+    }
+
+    #[test]
+    fn snapshot_carries_missing_dlc_map_from_facts() {
+        let state = ConfigState::new();
+        let facts = HostFacts {
+            managed_missing_dlc: BTreeMap::from([(730, 3)]),
+            ..HostFacts::default()
+        };
+        let snap = ConfigSnapshot::new(&state, Path::new("C:/steam"), "pipe", "", &facts);
+        assert_eq!(snap.managed_missing_dlc.get(&730), Some(&3));
+        // 不带宿主补给时为空表, 页面不显示按钮.
+        assert!(
+            ConfigSnapshot::from_state(&state, Path::new("C:/steam"), "pipe", "")
+                .managed_missing_dlc
+                .is_empty()
+        );
     }
 }

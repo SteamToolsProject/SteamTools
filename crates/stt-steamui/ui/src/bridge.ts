@@ -27,6 +27,7 @@ export interface ConfigSnapshot {
   update_status: string;
   managed: number[];
   managed_names: Record<string, string>;
+  managed_missing_dlc: Record<string, number>;
 }
 
 export type ConfigIntent =
@@ -39,6 +40,7 @@ export type ConfigIntent =
   | { kind: "add_lua_path"; value: string }
   | { kind: "remove_lua_path"; value: string }
   | { kind: "refresh_app"; app_id: number }
+  | { kind: "complete_dlc"; app_id: number }
   | { kind: "remove_app"; app_id: number }
   | { kind: "import_lua"; files: Array<{ name: string; body: string }> };
 
@@ -78,5 +80,6 @@ export const EMPTY_SNAPSHOT: ConfigSnapshot = {
   note: "",
   update_status: "",
   managed: [],
-  managed_names: {}
+  managed_names: {},
+  managed_missing_dlc: {}
 };

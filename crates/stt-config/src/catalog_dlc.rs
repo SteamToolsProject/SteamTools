@@ -137,17 +137,37 @@ pub fn is_downloadable_dlc(app_id: AppId, bundle: &CatalogBundle) -> bool {
         && missing_download_data(app_id, bundle).is_empty()
 }
 
-/// 只读列出主游戏的候选 DLC (供商店 picker).
+/// 主游戏的候选 DLC id 列表: 优先 provider 元数据里的 `related_dlc_ids`,
+/// 空则 store appdetails 兜底. 已去重/去主 app/按 `max_dlc` 截断.
+/// 元数据非空但全是主 app 或 0 时不触发 store 兜底, 过滤后为空来源记 none.
 ///
-/// 优先 provider 元数据里的 `related_dlc_ids`; 空则 store appdetails 兜底.
-/// 名称来自本地 appinfo, 缺失时用 `DLC {id}`.
-pub fn list_related_dlcs(
-    steam_root: &Path,
+/// 列表只含 id, 不带名称 —— 补全检测这类后台用途不需要为每个 DLC 扫 appinfo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DlcCandidates {
+    pub ids: Vec<AppId>,
+    /// `metadata` / `store` / `none`.
+    pub list_source: String,
+    pub truncated: bool,
+}
+
+/// 只读取候选 DLC id 列表 (不写盘).
+pub fn dlc_candidates(
     main_app: AppId,
     provider: &dyn CatalogProvider,
     http: WinHttpGetOptions,
     max_dlc: usize,
-) -> DlcListOutcome {
+) -> DlcCandidates {
+    dlc_candidates_with_store(main_app, provider, http, max_dlc, fetch_dlc_ids_store)
+}
+
+/// store 兜底可注入的内部实现: 生产路径传真实 WinHTTP 抓取, 测试传离线假函数免得打网.
+fn dlc_candidates_with_store(
+    main_app: AppId,
+    provider: &dyn CatalogProvider,
+    http: WinHttpGetOptions,
+    max_dlc: usize,
+    store_fetch: impl FnOnce(AppId, WinHttpGetOptions) -> Vec<AppId>,
+) -> DlcCandidates {
     let mut list_source = "none".to_owned();
     let mut ids: Vec<AppId> = match provider.fetch_with_trace(main_app) {
         Ok(fetched) if !fetched.related_dlc_ids.is_empty() => {
@@ -157,7 +177,7 @@ pub fn list_related_dlcs(
         _ => Vec::new(),
     };
     if ids.is_empty() {
-        let store_ids = fetch_dlc_ids_store(main_app, http);
+        let store_ids = store_fetch(main_app, http);
         if !store_ids.is_empty() {
             list_source = "store".to_owned();
             ids = store_ids;
@@ -166,13 +186,39 @@ pub fn list_related_dlcs(
     ids.retain(|&id| id != 0 && id != main_app);
     ids.sort_unstable();
     ids.dedup();
+    // 元数据只含主 app 或 0 时过滤后为空: 保持原触发条件, 不额外打 store 请求,
+    // 但来源改记 none 而不是 metadata, 免得日志误以为元数据给过候选.
+    if ids.is_empty() {
+        list_source = "none".to_owned();
+    }
 
     let mut truncated = false;
     if max_dlc > 0 && ids.len() > max_dlc {
         ids.truncate(max_dlc);
         truncated = true;
     }
+    DlcCandidates {
+        ids,
+        list_source,
+        truncated,
+    }
+}
 
+/// 只读列出主游戏的候选 DLC (供商店 picker).
+///
+/// 候选同 [`dlc_candidates`]; 名称来自本地 appinfo, 缺失时用 `DLC {id}`.
+pub fn list_related_dlcs(
+    steam_root: &Path,
+    main_app: AppId,
+    provider: &dyn CatalogProvider,
+    http: WinHttpGetOptions,
+    max_dlc: usize,
+) -> DlcListOutcome {
+    let DlcCandidates {
+        ids,
+        list_source,
+        truncated,
+    } = dlc_candidates(main_app, provider, http, max_dlc);
     let names = app_names(steam_root, &ids);
     let items = ids
         .into_iter()
@@ -367,8 +413,156 @@ fn merge_dlc_bundle(dest: &mut CatalogBundle, src: &CatalogBundle, dlc_id: AppId
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stt_catalog::MockCatalogProvider;
+    use std::cell::Cell;
+
+    use stt_catalog::{
+        CatalogError, CatalogFetchOutcome, CatalogResult, MockCatalogProvider, ProviderErrorKind,
+    };
     use stt_core::ManifestOverride;
+
+    /// 元数据直接带 DLC 列表的测试 provider (不触发 store 兜底).
+    struct RelatedProvider {
+        ids: Vec<AppId>,
+    }
+
+    impl CatalogProvider for RelatedProvider {
+        fn id(&self) -> &str {
+            "related"
+        }
+
+        fn fetch(&self, app_id: AppId) -> CatalogResult<CatalogBundle> {
+            let mut bundle = CatalogBundle::default();
+            bundle.apps.push(app_id);
+            Ok(bundle)
+        }
+
+        fn fetch_with_trace(&self, app_id: AppId) -> CatalogResult<CatalogFetchOutcome> {
+            Ok(CatalogFetchOutcome {
+                bundle: self.fetch(app_id)?,
+                source: self.id().to_owned(),
+                trace: Vec::new(),
+                manifest_blobs: Vec::new(),
+                related_dlc_ids: self.ids.clone(),
+            })
+        }
+    }
+
+    #[test]
+    fn candidates_use_metadata_ids_and_drop_main_app() {
+        let provider = RelatedProvider {
+            ids: vec![20, 10, 20, 0, 30],
+        };
+        let found = dlc_candidates(10, &provider, WinHttpGetOptions::default(), 64);
+        assert_eq!(found.ids, vec![20, 30]);
+        assert_eq!(found.list_source, "metadata");
+        assert!(!found.truncated);
+    }
+
+    /// provider 恒失败的替身: 走 store 兜底分支时用.
+    struct FailingProvider;
+
+    impl CatalogProvider for FailingProvider {
+        fn id(&self) -> &str {
+            "failing"
+        }
+
+        fn fetch(&self, _app_id: AppId) -> CatalogResult<CatalogBundle> {
+            Err(CatalogError::Provider {
+                provider: self.id().to_owned(),
+                kind: ProviderErrorKind::Unavailable,
+                detail: "test provider unavailable".to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn candidates_fall_back_to_store_when_metadata_empty() {
+        let provider = RelatedProvider { ids: Vec::new() };
+        let store_calls = Cell::new(0);
+        let found = dlc_candidates_with_store(
+            10,
+            &provider,
+            WinHttpGetOptions::default(),
+            64,
+            |app_id, _http| {
+                store_calls.set(store_calls.get() + 1);
+                assert_eq!(app_id, 10);
+                vec![30, 20, 20, 0, 10]
+            },
+        );
+        assert_eq!(store_calls.get(), 1);
+        assert_eq!(found.ids, vec![20, 30]);
+        assert_eq!(found.list_source, "store");
+        assert!(!found.truncated);
+    }
+
+    #[test]
+    fn candidates_fall_back_to_store_when_provider_errors() {
+        let provider = FailingProvider;
+        let store_calls = Cell::new(0);
+        let found = dlc_candidates_with_store(
+            10,
+            &provider,
+            WinHttpGetOptions::default(),
+            64,
+            |_app_id, _http| {
+                store_calls.set(store_calls.get() + 1);
+                vec![21]
+            },
+        );
+        assert_eq!(store_calls.get(), 1);
+        assert_eq!(found.ids, vec![21]);
+        assert_eq!(found.list_source, "store");
+    }
+
+    #[test]
+    fn candidates_empty_when_provider_errors_and_store_empty() {
+        let provider = FailingProvider;
+        let found = dlc_candidates_with_store(
+            10,
+            &provider,
+            WinHttpGetOptions::default(),
+            64,
+            |_app_id, _http| Vec::new(),
+        );
+        assert!(found.ids.is_empty());
+        assert_eq!(found.list_source, "none");
+        assert!(!found.truncated);
+    }
+
+    #[test]
+    fn candidates_metadata_only_main_app_reports_none() {
+        let provider = RelatedProvider { ids: vec![10, 0] };
+        let store_calls = Cell::new(0);
+        let found = dlc_candidates_with_store(
+            10,
+            &provider,
+            WinHttpGetOptions::default(),
+            64,
+            |_app_id, _http| {
+                store_calls.set(store_calls.get() + 1);
+                vec![20]
+            },
+        );
+        // 元数据非空不触发兜底, 过滤后为空来源记 none.
+        assert_eq!(store_calls.get(), 0);
+        assert!(found.ids.is_empty());
+        assert_eq!(found.list_source, "none");
+    }
+
+    #[test]
+    fn candidates_respect_max_dlc_cap() {
+        let provider = RelatedProvider {
+            ids: vec![22, 20, 21],
+        };
+        let found = dlc_candidates(10, &provider, WinHttpGetOptions::default(), 2);
+        assert_eq!(found.ids, vec![20, 21]);
+        assert!(found.truncated);
+        // cap=0 表示不限制.
+        let unlimited = dlc_candidates(10, &provider, WinHttpGetOptions::default(), 0);
+        assert_eq!(unlimited.ids, vec![20, 21, 22]);
+        assert!(!unlimited.truncated);
+    }
 
     fn main_bundle() -> CatalogBundle {
         let mut b = CatalogBundle::default();
