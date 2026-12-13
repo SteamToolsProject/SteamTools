@@ -15,7 +15,7 @@ pub struct PatternEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct PatternMap {
-    /// FNV-1a-32(name) → 条目
+    /// 以 name 的 FNV-1a-32 为键.
     by_hash: HashMap<u32, PatternEntry>,
     component: String,
     source: Option<PathBuf>,
@@ -118,11 +118,11 @@ fn parse_hex_u64(s: &str) -> Result<u64> {
     u64::from_str_radix(s, 16).map_err(|_| MetadataError::Invalid(format!("bad hex '{s}'")))
 }
 
-/// 解析后的 IDA 风格特征: `48 89 ?? 5C`.
+/// 带通配掩码的字节特征.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ByteSig {
     pub bytes: Vec<u8>,
-    pub mask: Vec<bool>, // true = must match
+    pub mask: Vec<bool>, // true 表示必须匹配.
 }
 
 impl ByteSig {
@@ -163,9 +163,7 @@ impl ByteSig {
     }
 }
 
-/// 在模块映像缓冲里解析命名符号 (优先 RVA, 否则特征码).
-///
-/// 查找键为 `name` 的 FNV-1a-32 (与上游 section 键一致).
+/// 优先用 RVA, 没有再扫特征码.
 pub fn resolve_in_image(
     map: &PatternMap,
     name: &str,
@@ -176,7 +174,7 @@ pub fn resolve_in_image(
     let entry = map.get_by_name(name)?;
     if let Some(rva) = entry.rva {
         let off = rva as usize;
-        // 整个补丁写入窗口须落在映像内, 否则放弃 RVA (防越界写).
+        // 补丁窗口须落在映像内, 否则放弃 RVA.
         if off.saturating_add(PATCH_LEN) <= image.len() {
             return Some(module_base.wrapping_add(off));
         }
@@ -190,9 +188,7 @@ pub fn resolve_in_image(
     None
 }
 
-/// 仅按 RVA 解析 (映像映射在 `module_base`).
-///
-/// 仅测试/工具用途, 不做实存边界检查; 生产路径请用 find_in_image / find_by_rva_only.
+/// 只做基址加 RVA, 不查边界.
 pub fn resolve_rva(module_base: usize, rva: u64) -> usize {
     module_base.wrapping_add(rva as usize)
 }
@@ -229,7 +225,7 @@ sig = "90 90"
 
     #[test]
     fn resolve_in_image_rva_window_fits_at_image_end() {
-        // rva = 0x14 (20), 补丁窗口 20..32 恰好贴住映像末尾 (32) -> 接受.
+        // 窗口刚好到映像末尾时接受.
         let hash = fnv1a32_str("DemoFunc");
         let text = format!(
             r#"
@@ -248,7 +244,7 @@ rva = "0x14"
 
     #[test]
     fn resolve_in_image_rva_near_end_falls_back_to_sig() {
-        // rva = 0x18 (24), 24 + 12 > 32 -> rva 拒绝; 特征码在 4 处命中 -> 回落成功.
+        // RVA 越界时回落到特征码.
         let hash = fnv1a32_str("DemoFunc");
         let text = format!(
             r#"
@@ -270,7 +266,7 @@ sig = "C3 C3"
 
     #[test]
     fn resolve_in_image_rva_near_end_without_sig_is_none() {
-        // rva = 0x18 (24), 24 + 12 > 32 -> 拒绝; 无特征码 -> None (不 panic).
+        // 越界且无特征码时返回 None.
         let hash = fnv1a32_str("DemoFunc");
         let text = format!(
             r#"

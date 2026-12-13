@@ -9,7 +9,6 @@ use crate::{MetadataError, Result};
 const SUPPORTED_SCHEMA: u32 = 1;
 const SHA256_LEN: usize = 64;
 
-/// `SteamTools-Patterns` 的一个 channel manifest.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatternManifest {
@@ -19,7 +18,6 @@ pub struct PatternManifest {
     components: HashMap<String, PatternManifestComponent>,
 }
 
-/// manifest 中描述一个组件 pattern 的条目.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatternManifestComponent {
@@ -29,37 +27,26 @@ pub struct PatternManifestComponent {
 }
 
 impl PatternManifest {
-    /// 解析并校验 `SteamTools-Patterns` 的发布 manifest.
-    ///
-    /// # Errors
-    ///
-    /// JSON 格式、schema 或组件路径不符合发布契约时返回错误.
+    /// 解析并校验发布契约.
     pub fn parse(body: &[u8]) -> Result<Self> {
         let manifest: Self = serde_json::from_slice(body)?;
         manifest.validate()?;
         Ok(manifest)
     }
 
-    /// 返回发布 channel.
     pub fn channel(&self) -> &str {
         &self.channel
     }
 
-    /// 返回生成该 manifest 的 Steam build.
     pub fn steam_build(&self) -> &str {
         &self.steam_build
     }
 
-    /// 按组件名称查找 manifest 条目.
     pub fn component(&self, name: &str) -> Option<&PatternManifestComponent> {
         self.components.get(name)
     }
 
-    /// 返回匹配本机 DLL 的远端 pattern 路径.
-    ///
-    /// # Errors
-    ///
-    /// `sha256` 不是 64 位十六进制字符串时返回错误.
+    /// dll 名和 sha256 都匹配时返回远端 pattern 路径.
     pub fn matching_pattern(
         &self,
         component: &str,
@@ -112,17 +99,14 @@ impl PatternManifest {
 }
 
 impl PatternManifestComponent {
-    /// 返回组件对应的 DLL 文件名.
     pub fn dll(&self) -> &str {
         &self.dll
     }
 
-    /// 返回组件对应的 DLL SHA-256.
     pub fn sha256(&self) -> &str {
         &self.sha256
     }
 
-    /// 返回仓库内的 pattern 相对路径.
     pub fn pattern(&self) -> &str {
         &self.pattern
     }

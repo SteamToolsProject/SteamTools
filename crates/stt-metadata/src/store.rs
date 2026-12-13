@@ -27,7 +27,7 @@ impl PatternStore {
         self.maps.get(component)
     }
 
-    /// 从指定文件加载; 失败则标记该组件禁用.
+    /// 加载失败时禁用该组件.
     pub fn load_file(&mut self, component: &str, path: &Path) -> Result<()> {
         match PatternMap::load_file(component, path) {
             Ok(map) => {
@@ -43,7 +43,7 @@ impl PatternStore {
         }
     }
 
-    /// 优先主路径, 否则 legacy; 文件不存在 -> 模块禁用 (非硬错误).
+    /// 主路径不存在时试 legacy 路径, 都没有则禁用组件.
     pub fn load_with_fallback(
         &mut self,
         component: &str,
@@ -95,9 +95,7 @@ impl PatternStore {
         }
     }
 
-    /// 仅用 pattern 里的 RVA (不扫映像). 大 DLL 上避免整模块拷贝.
-    ///
-    /// `image_size` 为模块映像大小: rva >= image_size 视为越界, 记入 missing 并返回 None.
+    /// 只用 RVA, 不扫映像, 大模块不用整份拷贝.
     pub fn find_by_rva_only(
         &self,
         component: &str,
