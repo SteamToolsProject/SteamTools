@@ -1,4 +1,4 @@
-//! Manifest request code 的 host provider 与有界后台 worker.
+//! request code 解析与有界后台 worker.
 
 use std::path::Path;
 use std::sync::mpsc;
@@ -83,7 +83,7 @@ fn resolve_once(
         executor: Arc::clone(executor),
         stage: ManifestCodeStage::LuaBasic,
     });
-    // 配置首选 + 其余内置源回退 (opensteamtool 现网 403 时仍能走 wudrm).
+    // 配置源优先, 其余内置源回退.
     let http = HttpManifestChain::for_config(&config);
     ManifestCodeResolverChain::new(
         lua_extended
@@ -157,8 +157,7 @@ enum HttpResponseFormat {
     SteamRunJson,
 }
 
-/// 内置 HTTP request-code 源 (在 OST ManifestClient::kProviders 基础上加 manifestdex).
-/// 末列是该源要求的 User-Agent (OST PR #200: manifestdex 无此头会 403).
+/// 内置源, 末列为必填 User-Agent, 缺失会 403.
 const HTTP_SOURCES: &[(&str, &str, HttpResponseFormat, Option<&str>)] = &[
     (
         "manifestdex",
@@ -172,7 +171,7 @@ const HTTP_SOURCES: &[(&str, &str, HttpResponseFormat, Option<&str>)] = &[
         HttpResponseFormat::PlainDecimal,
         None,
     ),
-    // OST 用明文 HTTP: 该站 HTTPS 证书主机名不匹配, WinHttp 严格校验会失败.
+    // 该站 HTTPS 证书不匹配, 只能用明文 HTTP.
     (
         "wudrm",
         "http://gmrc.wudrm.com/manifest/{manifest_gid}",
@@ -259,8 +258,7 @@ impl HttpManifestProvider {
     }
 }
 
-/// 配置首选源优先, 失败再试其余内置 HTTP 源 (不改 ManifestCodeResolverChain 契约).
-/// hit_index 记录最近命中, 供 id()/source 日志显示真实源名.
+/// 配置源优先, 失败回退其余内置源. hit_index 记最近命中供日志显示.
 struct HttpManifestChain {
     providers: Vec<HttpManifestProvider>,
     hit_index: std::sync::atomic::AtomicUsize,
@@ -336,7 +334,7 @@ fn parse_http_response(
 }
 
 fn parse_decimal(body: &[u8]) -> Result<u64, ManifestCodeFailureKind> {
-    // 允许首尾空白 (部分源带 \n).
+    // 部分源带首尾空白.
     let body = trim_ascii(body);
     if body.is_empty() || !body.iter().all(u8::is_ascii_digit) {
         return Err(ManifestCodeFailureKind::InvalidResponse);
@@ -470,7 +468,7 @@ mod tests {
             parse_http_response(HttpResponseFormat::SteamRunJson, br#"{"content":"456"}"#),
             Ok(456)
         );
-        // 部分源 body 带尾部换行, trim 后仍应解析成功.
+        // 带尾部换行也应解析成功.
         assert_eq!(
             parse_http_response(HttpResponseFormat::PlainDecimal, b"123\n"),
             Ok(123)

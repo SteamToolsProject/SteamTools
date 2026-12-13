@@ -1,10 +1,6 @@
-//! 宿主 DLL 入口 (`stbase.dll`).
-//!
-//! DllMain 只起工作线程, 真正初始化在线程里做.
+//! 宿主 DLL 入口, DllMain 只起工作线程.
 
-// crate 名与导出函数名都由产物 DLL 决定 (stbase.dll / DllMain), 不能蛇形.
-// 这里只能用 allow: crate 名的 non_snake_case 不被 expect 追踪, 写 expect 反而
-// 会报 unfulfilled_lint_expectations.
+// crate 名由产物 DLL 决定, 只能用 allow, expect 会报 unfulfilled.
 #![allow(non_snake_case)]
 
 mod host_log;
@@ -38,19 +34,16 @@ use stt_core::{AppId, AppRules};
 use stt_steamclient::{LicenseQueue, UiLicenseAction};
 use stt_steamui::StorePendingJob;
 
-/// 进程内 package 许可队列 (init 时注册).
 static LICENSE_QUEUE: OnceLock<Arc<LicenseQueue>> = OnceLock::new();
-/// 配置内 app 集合, CheckAppOwnership 钩子只读这份.
+/// 配置内 app 集合, CheckAppOwnership 只读这份.
 static CONFIGURED_APPS: OnceLock<Arc<RwLock<HashSet<AppId>>>> = OnceLock::new();
-/// 库 UX 纯逻辑控制器 (CancelRemoval / QueueRemoval).
 static LIBRARY_UX: OnceLock<stt_steamui::LibraryUx> = OnceLock::new();
-/// 进程内日志写入器, 只在 init 工作线程中创建.
+/// 只在 init 工作线程中创建.
 static HOST_LOGGER: OnceLock<HostLogger> = OnceLock::new();
-/// 自更新状态一行, 由后台 worker 写, 配置页快照读.
+/// 后台 worker 写, 配置页快照读.
 static UPDATE_STATUS: OnceLock<Mutex<String>> = OnceLock::new();
-/// 面板 / 入库 / 导入共用的最近一次操作文案.
+/// 面板与入库共用的最近操作文案.
 static SHARED_NOTE: OnceLock<Arc<Mutex<String>>> = OnceLock::new();
-/// DLL 内商店代理的唯一运行实例.
 static STORE_ACCEL_RUNTIME: OnceLock<Mutex<StoreAccelRuntime>> = OnceLock::new();
 
 #[derive(Default)]
@@ -82,11 +75,7 @@ fn configured_apps() -> Option<Arc<RwLock<HashSet<AppId>>>> {
     CONFIGURED_APPS.get().map(Arc::clone)
 }
 
-/// 对齐上游 OST `GetAllDepotIds` / `InitFakeLicense`:
-/// package0 与 CheckAppOwnership 要同时覆盖 **主 app + 全部 depot id**.
-///
-/// 只注入 app 时 Steam 认有 license, 但 depot 层 ownership/size 链不完整,
-/// 安装对话框会显示 0 B.
+/// package0 要同时覆盖主 app 与全部 depot, 只注入 app 会显示 0 B.
 fn package_ids_from_state(state: &ConfigState) -> Vec<AppId> {
     state.with_rules(|rules| {
         let mut ids = HashSet::new();
@@ -120,9 +109,7 @@ fn package_ids_for_app(state: &ConfigState, app_id: AppId) -> Vec<AppId> {
 }
 
 fn sync_configured_from_state(state: &ConfigState) {
-    // 先收集 id, 再锁一次.
-    // CONFIGURED_APPS 与 package runtime 共用同一把 Arc<RwLock<HashSet>>,
-    // 若持写锁时再调 set_configured_apps 会 **自死锁** (RwLock 写锁不可重入).
+    // 先收集 id 再锁一次, 持写锁再调 set_configured_apps 会自死锁.
     let ids = package_ids_from_state(state);
     if let Some(set) = configured_apps() {
         {
@@ -135,7 +122,7 @@ fn sync_configured_from_state(state: &ConfigState) {
         // 直写 HashSet 不走 set/add API, 必须手动刷 forge 闸门.
         stt_steamclient::refresh_configured_gate();
     } else {
-        // runtime 尚未注册时仍推一份给 hooks 侧 (若已 register 则写同一把锁).
+        // runtime 未注册时仍推一份给 hooks 侧.
         stt_steamclient::set_configured_apps(ids);
     }
 }
@@ -179,10 +166,7 @@ struct LibraryAddedResult {
     detail: String,
 }
 
-/// 入库成功后: 入队 + notify; package 降级必须反馈为部分成功.
-///
-/// 对齐 OST: package0 同时注入主 app 与全部 depot id (否则安装体积 0B).
-/// `owned_apps` 含主游戏 + 本次并入的 DLC app (单文件模型).
+/// 入库后入队并 notify, package 降级算部分成功. owned_apps 含主 app 与并入的 DLC.
 fn on_library_added(
     steam_root: &Path,
     state: &ConfigState,
@@ -265,11 +249,7 @@ fn catalog_button_label(result: CatalogJobResult, app_id: AppId, _dlc_total: usi
     }
 }
 
-/// 缺下载数据时的日志后缀 (空 = 齐全).
-///
-/// 注意: `access_token=` 后跟任何值都会被日志脱敏成 `<redacted>`,
-/// 所以状态用 `missing_access_token=1`, 否则 `access_token=missing` 里的
-/// `missing` 会被当成 token 值藏掉, 日志反而看不出"缺"。
+/// 缺数据后缀. 状态用 missing_access_token=1, 写成 access_token=missing 会被脱敏藏掉.
 fn missing_log_suffix(missing: &MissingDownloadData) -> String {
     if missing.is_empty() {
         return String::new();
@@ -285,9 +265,7 @@ fn missing_log_suffix(missing: &MissingDownloadData) -> String {
     format!(" missing={}", parts.join(" "))
 }
 
-/// 移除成功后.
-///
-/// 调用时 lua/rules 已不含该 app; 用全量 package id 集做差, 顺带清掉孤儿 depot.
+/// 移除后用全量 id 做差, 顺带清孤儿 depot.
 fn on_library_removed(steam_root: &Path, state: &ConfigState, app_id: AppId) {
     sync_download_runtime(state);
     sync_configured_from_state(state);
@@ -305,11 +283,7 @@ fn on_library_removed(steam_root: &Path, state: &ConfigState, app_id: AppId) {
     library_ux().queue_removal(app_id);
 }
 
-/// lua 全量重载后: 同步 configured, 只补缺, 再 notify 自愈 package0.
-///
-/// **禁止**在这里 `reconcile_owned`: setup 会 seed 逻辑 injected, notify 又会
-/// resync 成 package0 真值; 用 keep 差集硬删会把仍受管 id 清掉 (库变「购买」).
-/// 真移除只走 [`on_library_removed`].
+/// 重载后只补缺再 notify. 禁 reconcile_owned, 会误删仍受管 id.
 fn on_rules_reloaded(
     steam_root: &Path,
     state: &ConfigState,
@@ -330,7 +304,7 @@ fn on_rules_reloaded(
     // package0 对齐 app+depot; 库 UI 仍只跟 owned app.
     let package_ids = package_ids_from_state(state);
     let owned: Vec<AppId> = state.with_rules(|r| r.owned_iter().collect());
-    // 只补缺: 真正的 remove 留给用户点「移除」.
+    // 只补缺, 真正的 remove 留给用户点移除.
     q.ensure_configured(package_ids.iter().copied());
     // 从配置消失的 app 走 UI 移除队列 (RunFrame drain 清 ownership).
     let before: std::collections::HashSet<AppId> =
@@ -345,8 +319,7 @@ fn on_rules_reloaded(
     for id in &owned {
         library_ux().on_rules_app_present(*id);
     }
-    // 即使 pending 空也要 notify: client 路径会 resync package0 真值,
-    // 再按 configured 把被 wipe / 误删的 id 补回.
+    // 即使 pending 空也要 notify, 把被 wipe 的 id 补回.
     let plan = stt_steamclient::notify_license_changed(&q);
     append_host_log(steam_root, &plan.summary_line());
 }
@@ -358,7 +331,6 @@ pub fn init_placeholder() -> AppRules {
     AppRules::new()
 }
 
-/// 把宿主 toml 载入新的 `ConfigState`.
 pub fn bootstrap_config(steam_root: &Path) -> stt_config::Result<ConfigState> {
     let state = ConfigState::new();
     state.load_host_from_steam_root(steam_root)?;
@@ -432,7 +404,7 @@ fn catalog_http_options(config: &CatalogSection) -> stt_platform::WinHttpRequest
     }
 }
 
-/// 内置社区聚合: 内部已含默认 CatalogEnricher 列表 (CatMisteam → CaiGamer 补全).
+/// 内置社区聚合, 内部已含默认 enricher 列表.
 fn community_provider(steam_root: &Path, config: &CatalogSection) -> CommunityCatalogProvider {
     let request_options = catalog_http_options(config);
     let options = stt_platform::WinHttpGetOptions {
@@ -442,8 +414,7 @@ fn community_provider(steam_root: &Path, config: &CatalogSection) -> CommunityCa
     CommunityCatalogProvider::new(stt_platform::data_dir(steam_root).join("cache"), options)
 }
 
-/// CatMisteam 完整源兜底: Community 整段失败时, 在 CaiGamer 之前试 lua 直下.
-/// 与 Community 内部的 CatMisteam CatalogEnricher 角色不同, 勿合并.
+/// 整段失败时先试 lua 直下, 与内部 enricher 不是一回事勿合并.
 fn catmisteam_provider(config: &CatalogSection) -> CatmisteamCatalogProvider {
     let request_options = catalog_http_options(config);
     CatmisteamCatalogProvider::new(stt_platform::WinHttpGetOptions {
@@ -452,8 +423,7 @@ fn catmisteam_provider(config: &CatalogSection) -> CatmisteamCatalogProvider {
     })
 }
 
-/// 完整 CatalogProvider 兜底: 仅当前链上 Community / CatMisteam 等整段失败时使用.
-/// 与 Community 内部的 CaiGamer CatalogEnricher 角色不同, 勿合并.
+/// 整段失败时才用的完整源兜底, 与内部 enricher 不是一回事勿合并.
 fn caigamer_provider(config: &CatalogSection) -> CaigamerCatalogProvider {
     let request_options = catalog_http_options(config);
     CaigamerCatalogProvider::new(stt_platform::WinHttpGetOptions {
@@ -500,9 +470,7 @@ fn spawn_community_snapshot_refresh(steam_root: &Path, state: &ConfigState) {
     }
 }
 
-/// 后台自更新检查: 发现新版本则下载校验并 swap 进根目录.
-///
-/// 全程网络在独立线程, 不阻塞 init; 结果写 [`UPDATE_STATUS`] 给配置页, 并进 host.log.
+/// 后台检查更新并 swap, 网络在独立线程不阻塞 init.
 fn spawn_update_worker(steam_root: &Path, state: &ConfigState) {
     let config = state.host().update;
     if !config.enabled {
@@ -565,8 +533,7 @@ fn community_snapshot_text(state: &CommunitySnapshotState) -> String {
     }
 }
 
-/// 完整源链: 用户主源 → Community 聚合 → CatMisteam → CaiGamer.
-/// Community 成功时内部 enricher 已补 key/token; 外层完整源只在整段失败时跑.
+/// 完整源链顺序. Community 成功时外层完整源不跑.
 fn with_community_fallback(
     provider: Box<dyn CatalogProvider>,
     steam_root: &Path,
@@ -766,17 +733,13 @@ fn append_host_log(steam_root: &Path, line: &str) {
     append_host_log_at(steam_root, HostLogLevel::infer_legacy(line), line);
 }
 
-/// 初始化: 数据目录, 配置, 扫 lua, 启动日志 writer, 然后阻塞轮询监视.
 pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
     let data = stt_platform::ensure_data_dir(steam_root)?;
     init_host_logger(steam_root)?;
     append_host_log(steam_root, "host_init=starting");
 
-    // 抢在 Steam 拉起 steamwebhelper 之前装 CreateProcessW/AsUserW IAT hook.
-    // webhelper 在 Steam 启动 ~3s 就被拉起 (登录窗口 00:40:35 vs steam 00:40:32),
-    // 而 bootstrap_config (pattern 联网) + reconcile_store_accel 要 4-6s,
-    // 排后面每次首拉都错过 (实测 host.log missed_webhelper calls=1 webhelper=0).
-    // 先用默认 enable=true 装好; config 就绪后由下方 wait 校正开关 (install 幂等).
+    // 抢在 webhelper 被拉起前装 hook, 后面联网要 4-6s 会错过首拉.
+    // 先用默认开装好, config 就绪后校正开关.
     let use_pipe = !stt_platform::cef_pipe_fallback_marker(steam_root).is_file();
     let early = stt_steamui::install_cef_debug_hook(true, use_pipe);
     append_host_log(steam_root, &early.summary_line());
@@ -805,7 +768,7 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
 
     reconcile_store_accel(steam_root, false, None, &state);
 
-    // 上面已幂等装好; 这里校正开关并等 webhelper (或超时).
+    // 校正开关并等 webhelper.
     let channel_on = needs_cef_channel(&state);
     let cef = stt_steamui::wait_cef_debug_hook(channel_on, use_pipe, Duration::from_millis(2000));
 
@@ -847,7 +810,7 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
     log_module_hashes(steam_root);
     let patterns = log_pattern_probe(steam_root);
     let library_ux_report = log_library_ux_plan(steam_root, &state, &patterns);
-    // package attach 可能失败/较慢: 先打阶段日志, 再装, 避免 silent hang.
+    // 先打阶段日志再装, 避免 attach 卡住没痕迹.
     append_host_log(steam_root, "package=setup begin");
     let package = setup_package_layer(steam_root, &state, &patterns);
     append_host_log(steam_root, "package=setup end");
@@ -869,7 +832,7 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
         );
     }
 
-    // 拖放导入: 在配置面板「脚本目录」页拖入 .lua; 窗口级捕获已不做.
+    // 只做面板内拖放导入.
     if state.tools().is_enabled(ToolId::LuaDrop) {
         append_host_log(steam_root, "lua_drop=enabled (panel drop zone on Lua page)");
     } else {
@@ -884,9 +847,7 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
         Err(e) => append_host_log(steam_root, &format!("catalog_add=store_inject err {e}")),
     }
 
-    // 调试端点由 CreateProcessW hook 控制, 不再落 .cef-enable-remote-debugging
-    // (ADR 0010): 端口只活在本会话, 且顺手剥掉 Steam 自带的 --remote-allow-origins=*.
-    // hook 本身在 init 开头就装好了, 这里只报状态.
+    // 端口只活在本会话, 并剥掉 Steam 自带的 remote-allow-origins. 这里只报状态.
     append_host_log(steam_root, &cef.summary_line());
     if stt_platform::cef_remote_debugging_flag_path(steam_root).is_file() {
         append_host_log(
@@ -947,7 +908,7 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
 enum CatalogJobSource {
     StoreCdp,
     ConfigRefresh,
-    /// 面板「补全 DLC」: 强制全量 DLC 重拉.
+    /// 面板补全 DLC: 强制全量重拉.
     CompleteDlc,
     Inbox,
 }
@@ -1102,12 +1063,7 @@ fn spawn_catalog_worker(
     (jobs_tx, feedback_rx)
 }
 
-/// 单个 app 的 DLC 审计结果.
-///
-/// `epoch` 是审计时比对过的 rules 代数, `generation` 是宿主侧单调代数:
-/// `replace_rules` 会把 epoch 从新 `AppRules` 重新计数, epoch 回退时旧条目
-/// 可能与新 epoch 数值撞上, 只靠 epoch 判新鲜会把旧结果当新结果留下.
-/// 两者都对上才算新鲜; 任一对不上都自动作废, 不需要在每次入库/刷新后手工清.
+/// epoch 与 generation 都对上才算新鲜, 只看 epoch 会撞上回退后的旧条目.
 #[derive(Debug, Clone, Copy)]
 struct DlcAuditEntry {
     missing: u32,
@@ -1117,18 +1073,11 @@ struct DlcAuditEntry {
     checked_at: Instant,
 }
 
-/// 受管 app 的 DLC 缺失审计缓存; `pending` 给回填中的请求去重.
-///
-/// `generation` 只在宿主侧递增: epoch 订阅事件或轮询观察到 epoch 与上次
-/// 不同 (含回退) 就加一, 保证跨 `replace_rules` 也不回绕到旧条目的代数上.
-/// 只靠轮询会漏掉两次快照之间 `2 -> 0 -> 2` 的回退再回升, 故生产路径
-/// 额外订阅 epoch 事件兜底 (见 `spawn_store_cdp_bridge`); 同值替换
-/// (epoch 数值不变但整表内容变了) 时订阅不触发, 再靠内容指纹兜底.
+/// 审计缓存. generation 只在宿主侧递增, 防 epoch 回退撞旧条目.
 #[derive(Debug, Default)]
 struct DlcAuditState {
     entries: HashMap<AppId, DlcAuditEntry>,
-    /// 在途审计的去重表: app -> 本次请求的 token. 发送失败回滚、移除/补全
-    /// 清理、worker 迟到结果丢弃都靠 token 对不上来判定, 不能只记 app 存在.
+    /// 在途去重表, 靠 token 对不上判定迟到结果.
     pending: HashMap<AppId, u64>,
     /// 下一个审计 token, 只增不回绕 (饱和到顶后停在顶值, 撞上概率忽略).
     next_audit_token: u64,
@@ -1138,10 +1087,7 @@ struct DlcAuditState {
 }
 
 impl DlcAuditState {
-    /// 同步到当前 rules 状态: epoch 或内容指纹变了就递增宿主代数, 返回当前代数.
-    ///
-    /// 首次观察只记状态不递增: 还没有旧条目需要作废, 且测试里直接写入
-    /// 当前 epoch 的条目应保持新鲜.
+    /// epoch 或指纹变了才递增代数. 首次观察不递增.
     fn sync_generation(&mut self, epoch: u64, fingerprint: u64) -> u64 {
         match (self.last_seen_epoch, self.last_seen_fingerprint) {
             (None, _) => {
@@ -1168,22 +1114,18 @@ impl DlcAuditState {
         entry.epoch == epoch && entry.generation == generation
     }
 
-    /// epoch 事件到达时递增代数并记下该 epoch.
-    ///
-    /// 与 `sync_generation` 的区别: 事件路径无条件递增, 轮询路径只在
-    /// epoch/指纹变化时递增. 注意同值替换时上游不发事件, 那条路径靠
-    /// 轮询侧的指纹变化检出.
+    /// 事件路径无条件递增代数, 同值替换靠轮询指纹检出.
     fn bump_generation(&mut self, epoch: u64) {
         self.last_seen_epoch = Some(epoch);
         self.generation = self.generation.saturating_add(1);
     }
 
-    /// 登记一次在途审计并返回其 token; 已在途则返回 None (去重).
+    /// 登记在途审计, 已在途返回 None.
     fn insert_pending(&mut self, app_id: AppId) -> Option<u64> {
         if self.pending.contains_key(&app_id) {
             return None;
         }
-        // token 从 1 起: 0 留作 "无 token" 哨兵, 免得饱和停在 0 时误判.
+        // token 从 1 起, 0 留作无 token 哨兵.
         let token = self.next_audit_token.saturating_add(1).max(1);
         self.next_audit_token = token;
         self.pending.insert(app_id, token);
@@ -1197,10 +1139,7 @@ impl DlcAuditState {
         }
     }
 
-    /// worker 结果落盘: token 对得上才写条目并清在途登记, 返回是否写入.
-    ///
-    /// 移除/补全/刷新在审计途中清过登记后, 迟到结果 token 对不上直接丢弃,
-    /// 已移除的 app 不会被在途审计复活.
+    /// token 对得上才落盘, 迟到结果直接丢弃.
     fn complete_audit(&mut self, app_id: AppId, token: u64, entry: DlcAuditEntry) -> bool {
         if self.pending.get(&app_id) != Some(&token) {
             return false;
@@ -1210,16 +1149,14 @@ impl DlcAuditState {
         true
     }
 
-    /// 清掉某 app 的条目与在途登记: 补全/刷新后旧缺失数不能再当新鲜结果,
-    /// 移除后在途审计的迟到结果也不能复活该 app.
+    /// 清条目与在途登记, 防迟到结果复活已移除 app.
     fn clear(&mut self, app_id: AppId) {
         self.entries.remove(&app_id);
         self.pending.remove(&app_id);
     }
 }
 
-/// rules 内容指纹: owned 集合的混合哈希. epoch 同值替换时数值不变,
-/// 但内容变了指纹就会变, 供 `sync_generation` 检出并递增宿主代数.
+/// 内容指纹: epoch 同值替换时靠它检出变化.
 fn rules_fingerprint(rules: &AppRules) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut ids: Vec<AppId> = rules.owned_iter().collect();
@@ -1237,15 +1174,14 @@ fn rules_fingerprint(rules: &AppRules) -> u64 {
 struct DlcAuditRequest {
     app_id: AppId,
     generation: u64,
-    /// 本次在途登记的 token: worker 落盘时核对, 对不上说明期间被移除/补全清理过.
+    /// 落盘时核对的 token, 对不上说明期间被清理过.
     token: u64,
 }
 
 /// 失败条目隔这么久才允许重审, 免得断网时每轮快照都重打一遍.
 const DLC_AUDIT_RETRY: Duration = Duration::from_secs(300);
 
-/// 失败条目冷却是否到期. 单独抽出好测: 测试可合成任意时刻差, 不必构造
-/// 真实旧 `Instant` (低 uptime 机器上减法会下溢). 用饱和减法防时钟回退 panic.
+/// 失败冷却是否到期, 用饱和减法防时钟回退.
 fn audit_retry_due(entry: &DlcAuditEntry, now: Instant) -> bool {
     entry.failed && now.saturating_duration_since(entry.checked_at) >= DLC_AUDIT_RETRY
 }
@@ -1259,13 +1195,7 @@ struct DlcAuditDone {
     list_source: String,
 }
 
-/// 审一个 app: 候选 DLC 减当前 rules 已拥有 = 缺失数.
-///
-/// 仅解锁 (owned 但没有可下载面) 不算缺失 —— 很多 DLC 本来就没有 depot,
-/// 仅解锁就是终态, 算上它按钮会永远消不掉.
-///
-/// 先取 epoch 再比对 rules: 中途撞上重载只会让结果偏旧作废, 不会把旧比对
-/// 当成新状态留下.
+/// 仅解锁不算缺失, 否则按钮永远消不掉. 先取 epoch 再比对, 撞重载只会作废旧结果.
 fn audit_app_dlcs(
     state: &ConfigState,
     steam_root: &Path,
@@ -1292,10 +1222,7 @@ fn audit_app_dlcs(
     })
 }
 
-/// 候选列表可信才计数: `none` 表示 provider 与 store 都没拿到列表 (多半是
-/// 断网/上游失败), 空列表不能当成没有缺失的成功结果; `truncated` 表示列表被
-/// `max_dlc` 截断, 按截断后的子集计数会低估缺失. 两者都记失败走冷却重试,
-/// 且不计数 (missing=0), 免得把不可信的低估值展示成按钮依据.
+/// 列表不可信 (none 或截断) 时记失败不计数, 别把低估值当依据.
 fn dlc_audit_result(rules: &AppRules, found: &DlcCandidates, main_app: AppId) -> (u32, bool) {
     if found.truncated || !matches!(found.list_source.as_str(), "metadata" | "store") {
         return (0, true);
@@ -1303,7 +1230,6 @@ fn dlc_audit_result(rules: &AppRules, found: &DlcCandidates, main_app: AppId) ->
     (rules_missing_dlc_count(rules, &found.ids, main_app), false)
 }
 
-/// 候选里有几个 id 既没 owned 也不是主 app 自己. 单独一个函数好测.
 fn rules_missing_dlc_count(rules: &AppRules, candidates: &[AppId], main_app: AppId) -> u32 {
     candidates
         .iter()
@@ -1327,12 +1253,10 @@ fn spawn_dlc_audit_worker(
             while let Ok(request) = rx.recv() {
                 let app_id = request.app_id;
                 let result = audit_app_dlcs(&state, &root, app_id);
-                // 日志与 epoch 都在锁外算好: 持 audits 锁时做文件 IO 或回进
-                // ConfigState 只会拉长临界区, 还多一层锁序风险.
+                // 日志与 epoch 在锁外算, 别拉长临界区.
                 let (entry, log_line) = match result {
                     Ok(done) => {
-                        // 候选列表不可信 (none/截断) 记失败: 日志仍留 source/truncated
-                        // 方便定位, 但条目走失败冷却, 不会被当成 missing=0 的成功缓存.
+                        // 不可信列表记失败走冷却, 不当 missing=0 成功.
                         let outcome = if done.failed { "err" } else { "ok" };
                         (
                             DlcAuditEntry {
@@ -1363,8 +1287,7 @@ fn spawn_dlc_audit_worker(
                     ),
                 };
                 append_host_log(&root, &log_line);
-                // token 对不上 (期间被移除/补全/刷新清过登记) 就丢弃迟到结果:
-                // 已移除的 app 不会被在途审计复活, 补全后的旧缺失数也不会回写.
+                // token 对不上就丢弃迟到结果, 别复活已移除 app.
                 let mut g = audits
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1377,15 +1300,11 @@ fn spawn_dlc_audit_worker(
     tx
 }
 
-/// 配置页的宿主侧: 出快照, 收意图, 落盘.
 struct HostPanel {
     steam_root: std::path::PathBuf,
     state: ConfigState,
     channel: String,
-    /// 最近一次操作结果 (配置保存 / 商店入库), 下一份快照带给页面.
-    ///
-    /// 用 `Arc<Mutex<_>>`: 商店点击回调与面板快照不在同一条借用链上,
-    /// 但必须看到同一条 note, 否则入库成败只进 host.log.
+    /// 最近操作文案, 用 Arc<Mutex> 让回调与快照共用同一份.
     note: Arc<Mutex<String>>,
     /// 勘察样本只留第一份.
     recon_done: bool,
@@ -1393,11 +1312,10 @@ struct HostPanel {
     details: stt_config::ToolDetails,
     /// Catalog 拉取只入队, 不阻塞 CDP/面板回调.
     catalog_jobs: SyncSender<CatalogJob>,
-    /// 受管 app 的缓存与它对应的 rules epoch —— 算一次要扫目录, 别每轮来.
+    /// 受管缓存, 算一次要扫目录别每轮来.
     managed: Vec<u32>,
     managed_names: std::collections::BTreeMap<u32, String>,
     managed_epoch: Option<u64>,
-    /// DLC 缺失审计: 结果缓存 + 回填请求通道.
     dlc_audits: Arc<Mutex<DlcAuditState>>,
     dlc_audit_tx: Sender<DlcAuditRequest>,
 }
@@ -1435,12 +1353,12 @@ impl HostPanel {
         &self.managed
     }
 
-    /// 给还没审过 / 结果已过期 (rules 换了代, 含 epoch 回退) / 失败且冷却结束的受管 app 排队审计.
+    /// 给未审/过期/冷却结束的受管 app 排队审计.
     fn request_dlc_audits(&self, managed: &[u32]) {
         self.request_dlc_audits_at(managed, Instant::now());
     }
 
-    /// 同上, 但时刻可注入: 失败条目冷却判定要合成时间差测试, 不必构造真实旧时刻.
+    /// 同上, 时刻可注入以便合成冷却测试.
     fn request_dlc_audits_at(&self, managed: &[u32], now: Instant) {
         let epoch = self.state.rules_epoch();
         let fingerprint = self.state.with_rules(rules_fingerprint);
@@ -1450,14 +1368,12 @@ impl HostPanel {
                 .dlc_audits
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // epoch 任意变化 (含 replace_rules 后回退) 或同值替换后内容变化
-            // 都递增宿主代数, 旧条目靠代数对不上作废.
+            // epoch 或内容变化都递增代数, 旧条目靠代数对不上作废.
             let generation = g.sync_generation(epoch, fingerprint);
             for &id in managed {
                 let needs = match g.entries.get(&id) {
                     None => true,
-                    // 失败条目即使过期也要先过冷却: 断网时 rules 换代不该让每轮
-                    // 快照都重打一遍; 冷却到期后照常重审. 成功条目过期立即重审.
+                    // 失败条目先过冷却再重审, 成功条目过期立即重审.
                     Some(entry) if entry.failed => audit_retry_due(entry, now),
                     Some(entry) if !DlcAuditState::is_fresh(entry, epoch, generation) => true,
                     Some(_) => false,
@@ -1474,8 +1390,7 @@ impl HostPanel {
             }
         }
         for request in queued {
-            // 发送失败 (worker 已死/通道断开) 必须回滚在途登记, 否则该 app
-            // 永远卡在 pending 里再也排不上; 回滚后下一轮快照可重试.
+            // 发送失败必须回滚在途登记, 否则永远卡 pending.
             if self.dlc_audit_tx.send(request).is_err() {
                 self.dlc_audits
                     .lock()
@@ -1485,8 +1400,7 @@ impl HostPanel {
         }
     }
 
-    /// 清掉某 app 的审计条目与在途登记: 补全/刷新/移除后旧结果作废,
-    /// 在途审计的迟到结果靠 token 对不上被丢弃, 不会复活已移除的 app.
+    /// 清条目与在途登记, 防迟到结果复活 app.
     fn clear_dlc_audit(&self, app_id: AppId) {
         self.dlc_audits
             .lock()
@@ -1494,10 +1408,7 @@ impl HostPanel {
             .clear(app_id);
     }
 
-    /// 快照视图: 只含审过、未过期、确实有缺失且仍受管的 app.
-    ///
-    /// 与受管列表取交集: 条目可能比受管列表晚一拍清掉 (如 lua 被外部删掉),
-    /// 不交集会给已不受管的 app 留着补全按钮.
+    /// 只含仍受管且有缺失的 app, 与受管列表取交集.
     fn missing_dlc_view(&self, managed: &[u32]) -> std::collections::BTreeMap<u32, u32> {
         let epoch = self.state.rules_epoch();
         let fingerprint = self.state.with_rules(rules_fingerprint);
@@ -1518,12 +1429,10 @@ impl HostPanel {
             .collect()
     }
 
-    /// 针对某个 app 的意图: 刷新 = 重新拉一次清单覆盖 lua; 移除 = 删掉那份 lua.
     fn apply_app_intent(&self, intent: &ConfigIntent, app_id: u32) -> stt_config::Result<String> {
         match intent {
             ConfigIntent::RefreshApp(_) => {
-                // 刷新会重写 lua: 旧审计条目先清掉, 不然 job 没新增 owned 时
-                // 旧缺失数还当新鲜结果留着; 在途审计迟到结果一并作废.
+                // 刷新先清旧审计, 不然旧缺失数还当新鲜.
                 self.clear_dlc_audit(app_id);
                 set_shared_note(&self.note, format!("正在刷新 {app_id}"));
                 queue_catalog_job(
@@ -1537,8 +1446,7 @@ impl HostPanel {
                 Ok(format!("已排队刷新 {app_id}"))
             }
             ConfigIntent::CompleteDlc(_) => {
-                // 补全意图一到就清审计: job 若没新增 owned 或失败, 旧条目还新鲜
-                // 时按钮永远消不掉; 清掉后下一轮快照自动重审, 在途结果作废.
+                // 补全意图一到就清审计, 不然按钮消不掉.
                 self.clear_dlc_audit(app_id);
                 set_shared_note(&self.note, format!("正在补全 {app_id} 的 DLC"));
                 queue_catalog_job(
@@ -1555,8 +1463,7 @@ impl HostPanel {
             ConfigIntent::RemoveApp(_) => {
                 let out = remove_from_library(&self.state, &self.steam_root, app_id)?;
                 on_library_removed(&self.steam_root, &self.state, app_id);
-                // 条目与在途登记一起清: 只删条目时在途审计回来会把已移除的
-                // app 复活成条目, 之后靠受管交集也挡不住它重新受管时的旧结果.
+                // 条目与在途登记一起清, 只删条目会复活已移除 app.
                 self.clear_dlc_audit(app_id);
                 Ok(format!("已移除 {app_id} (owned={})", out.owned_count))
             }
@@ -1564,7 +1471,6 @@ impl HostPanel {
         }
     }
 
-    /// 面板拖入的 lua 文本导入.
     fn apply_import_intent(&self, intent: &ConfigIntent) -> stt_config::Result<String> {
         let ConfigIntent::ImportLua { files } = intent else {
             return Err(stt_config::ConfigError::Invalid("不是导入意图".into()));
@@ -1581,13 +1487,11 @@ impl HostPanel {
             &format!("lua_drop=panel {}", report.summary_line()),
         );
         if !report.lua_written.is_empty() {
-            // 面板线程没有 pattern store; reload 后走与手改 lua 相同的热重载路径
-            // (watch 循环会在下一轮 rescan 再对齐 package). 这里先触库 present.
+            // 面板线程没有 pattern store, 先触库 present, 热重载走 watch.
             for &app_id in &report.apps {
                 library_ux().on_rules_app_present(app_id);
             }
-            // 立刻对齐 package/configured, 不等 watch.
-            // 与 on_rules_reloaded 同策略: 只补缺 + 必 notify, 禁止 reconcile 误删.
+            // 立刻对齐, 不等 watch. 只补缺禁止 reconcile 误删.
             sync_download_runtime(&self.state);
             sync_configured_from_state(&self.state);
             if let Some(q) = license_queue() {
@@ -1689,8 +1593,7 @@ impl stt_steamui::PanelBridge for HostPanel {
     }
 }
 
-/// recon 样本最多留 4 KiB 并去掉控制字符: 页面内容不可信,
-/// 别让一份大样本把磁盘占满或把控制字符写进文件.
+/// 样本最多 4 KiB 并去控制字符, 页面内容不可信.
 fn clip_recon_sample(sample: &str) -> String {
     const MAX_RECON_BYTES: usize = 4096;
     let mut clipped = String::new();
@@ -1703,10 +1606,7 @@ fn clip_recon_sample(sample: &str) -> String {
     clipped
 }
 
-/// 后台: CEF CDP 向商店页注入按钮并取回点击, 顺带把配置页挂进客户端界面.
-///
-/// `use_pipe` 时先试无端口的管道通道; 它明确走不通才落标记文件并回退到端口,
-/// 这样最多一个会话入库不可用, 不会永久卡死.
+/// CDP 注入按钮并挂配置页. pipe 走不通才回退端口, 最多废一个会话.
 fn spawn_store_cdp_bridge(
     steam_root: &Path,
     state: &ConfigState,
@@ -1721,9 +1621,7 @@ fn spawn_store_cdp_bridge(
             let note = global_note();
             let (catalog_jobs, catalog_feedback) = spawn_catalog_worker(&root, &state, &note);
             let dlc_audits = Arc::new(Mutex::new(DlcAuditState::default()));
-            // epoch 事件兜底: 两次快照之间 epoch 回退再回升 (2 -> 0 -> 2) 时
-            // 轮询看不到中间值, 订阅事件保证每次变化都递增宿主代数.
-            // 回调只碰 audits 锁, 不回进 ConfigState, 避免锁序问题.
+            // epoch 事件兜底回退再回升, 回调只碰 audits 锁不回进 ConfigState.
             {
                 let audits_for_epoch = Arc::clone(&dlc_audits);
                 state.subscribe_epoch(move |epoch| {
@@ -1748,11 +1646,9 @@ fn spawn_store_cdp_bridge(
                 dlc_audits,
                 dlc_audit_tx,
             };
-            // 短脚本: 大 STORE_INJECT_JS 在 CEF evaluate 上易挂起.
-            // 工具关掉就换成摘按钮的脚本, 让开关当场看得见.
+            // 短脚本: 大脚本在 CEF evaluate 上易挂起. 关掉工具就摘按钮.
             let mut make_js = || {
-                // 商店按钮「已入库」依赖 managed 列表; 直接扫盘, 不借 panel
-                // (panel 同时要交给 loop 作 PanelBridge).
+                // 直接扫盘拿 managed, 不借 panel.
                 let managed = stt_config::managed_apps(&state, &root);
                 let mut script = if state.tools().is_enabled(ToolId::CatalogAdd) {
                     let mut s = stt_steamui::managed_apps_js(&managed);
@@ -1891,10 +1787,7 @@ fn log_module_hashes(steam_root: &Path) {
     }
 }
 
-/// 更新 pattern 时随发布流程改这个 commit (git ls-remote 取 main 最新),
-/// 别直接指 main: manifest 没有完整性校验, 钉死 commit 才算钉死信任根.
-/// Steam 换 DLL SHA 后单条 manifest 对不上, 再按 `{component}/{sha}.toml` 回退
-/// (本仓库 main + 上游 OST steam-monitor, 对齐 OST 每次启动按 SHA 拉).
+/// 钉死 commit: manifest 无完整性校验, 只能靠 commit 钉信任根.
 const PATTERN_MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/SteamToolsProject/SteamTools-Patterns/e85d2d63123822838f00cf0feedad052632f0a95/manifests/stable.json";
 const PATTERN_RAW_BASE_URL: &str =
@@ -1957,7 +1850,7 @@ fn is_pattern_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// SHA 对不上钉死 manifest 时的回退源: 本仓库 → jsDelivr → OST steam-monitor.
+/// SHA 对不上时的回退源顺序.
 fn pattern_sha_sources(component: &str, sha: &str) -> Option<Vec<(&'static str, String)>> {
     if !matches!(component, "steamui" | "steamclient") || !is_pattern_sha256(sha) {
         return None;
@@ -2200,7 +2093,6 @@ fn log_library_ux_plan(
     report
 }
 
-/// 注册 LicenseQueue / 配置集, 尝试 attach package hooks, 打日志.
 fn setup_package_layer(
     steam_root: &Path,
     state: &ConfigState,
@@ -2208,7 +2100,7 @@ fn setup_package_layer(
 ) -> stt_steamclient::PackageInstallReport {
     let queue = Arc::new(LicenseQueue::new());
     let configured = Arc::new(RwLock::new(HashSet::new()));
-    // OST InitFakeLicense: seed app + depot ids, 不只 owned 主 app.
+    // seed 主 app 与 depot id, 不只 owned 主 app.
     let package_ids = package_ids_from_state(state);
     {
         let mut g = configured
@@ -2220,12 +2112,11 @@ fn setup_package_layer(
 
     let _ = LICENSE_QUEUE.set(Arc::clone(&queue));
     let _ = CONFIGURED_APPS.set(Arc::clone(&configured));
-    // register 会按 Arc 内已 seed 的 id 刷 CONFIGURED_NONEMPTY;
-    // 若 OnceLock 已被测试占用, 再补一次 gate.
+    // OnceLock 已被测试占用时再补一次 gate.
     stt_steamclient::register_runtime(Arc::clone(&queue), Arc::clone(&configured));
     stt_steamclient::refresh_configured_gate();
     stt_steamclient::set_ui_action_handler(apply_ui_license_action);
-    // 已与 runtime 共享 configured Arc, 只填本地锁即可 (勿再嵌套 set_configured_apps).
+    // 已共享 configured Arc, 只填本地锁即可.
     append_host_log(
         steam_root,
         &format!(
@@ -2518,7 +2409,7 @@ struct ToolDetailsContext<'a> {
     caught: bool,
 }
 
-/// 各工具此刻的运行状态 —— 开着不等于跑起来了, 这些原来只进 host.log.
+/// 工具运行状态, 开着不等于跑起来了.
 fn tool_details(context: ToolDetailsContext<'_>) -> stt_config::ToolDetails {
     let ToolDetailsContext {
         steam_root,
@@ -2655,7 +2546,6 @@ fn store_accel_detail(_steam_root: &Path, state: &ConfigState) -> String {
     }
 }
 
-/// 在 DLL 内按工具开关启停商店访问线程.
 fn reconcile_store_accel(
     steam_root: &Path,
     was_enabled: bool,
@@ -2844,10 +2734,7 @@ fn clip_bad_line(line: &str) -> String {
         .collect()
 }
 
-/// 处理 steamtools/inbox/*.txt: 每行一个 app_id, 按当前 Catalog 配置入库.
-///
-/// 有效行只入有界 catalog worker 队列 (容量 32), 由 worker 线程跑 provider 链;
-/// 队列满就记日志放弃, 不让 watch 线程同步网络, 也不阻塞轮询.
+/// inbox 每行一个 app_id 入库. 只入有界队列, 满就丢不阻塞轮询.
 fn process_inbox(
     steam_root: &Path,
     state: &ConfigState,
@@ -2870,8 +2757,7 @@ fn process_inbox(
         if !is_txt {
             continue;
         }
-        // 符号链接 / 超过 1 MiB 的文件都不读: 前者防路径被指向别处,
-        // 后者防把大文件整个拖进内存再逐行解析.
+        // 符号链接与超大文件都不读, 防路径劫持与内存打爆.
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
@@ -2938,8 +2824,7 @@ fn process_inbox(
                 &format!("catalog_add=inbox empty path={}", path.display()),
             );
         }
-        // 处理完挪到 done, 避免反复触发; 挪成功才从 seen 摘掉,
-        // 不然集合会随长会话里不断出现的 inbox 文件越攒越大.
+        // 处理完挪到 done 才摘 seen, 不然集合越攒越大.
         let done_dir = dir.join("done");
         let _ = std::fs::create_dir_all(&done_dir);
         if let Some(name) = path.file_name() {
@@ -2951,10 +2836,7 @@ fn process_inbox(
     }
 }
 
-/// 持续补挂 CreateProcessW hook, 并在始终截不到 webhelper 时写明诊断.
-///
-/// 不设终点: 模块是陆续加载的, webhelper 崩了 Steam 还会重拉一个.
-/// 但 2s 一轮就够, 不占满 250ms 的 watch 节拍.
+/// 持续补挂 hook, 模块陆续加载且 webhelper 会被重拉, 故不设终点.
 #[derive(Default)]
 struct CefRearm {
     ticks: u32,
@@ -2969,10 +2851,7 @@ impl CefRearm {
     /// 每 8 个 watch tick 补挂一次 (~2s).
     const EVERY: u32 = 8;
 
-    /// 日志里怎么称呼当前通道.
-    ///
-    /// pipe 模式下不存在端口, 早先这里无脑打 `cdp_host_port()`, 结果日志显示
-    /// `cdp=127.0.0.1:8080` — 明明走的是管道, 读日志的人会以为端口还开着.
+    /// pipe 模式没有端口, 别在日志里打出假端口.
     fn channel_label(&self) -> String {
         channel_label(self.use_pipe)
     }
@@ -2995,8 +2874,7 @@ impl CefRearm {
                 steam_root,
                 &format!("cef_debug=caught webhelper via={}", self.channel_label()),
             );
-            // pipe 方案探路: Steam 给的 bInheritHandles / STARTUPINFO 决定
-            // 我们能不能干净地塞进 fd 3/4.
+            // 探路: 看能否干净塞进 fd 3/4.
             if let Some(snap) = stt_steamui::take_launch_snapshot() {
                 append_host_log(steam_root, &format!("cef_debug=launch_params {snap}"));
             }
@@ -3146,8 +3024,7 @@ fn run_watch_loop(
                 );
             }
         }
-        // package0 周期 sync: 启动补注入 + Steam 原生卸载后的 wipe 自愈.
-        // notify 内部会 resync AppIdVec 真值再 reconcile configured.
+        // package0 周期 sync, 补注入并自愈 wipe.
         if package_rearm_ticks.is_multiple_of(8) && stt_steamclient::is_attached() {
             if let Some(queue) = license_queue() {
                 let was_ready = queue.is_fake_license_ready();
@@ -3158,7 +3035,7 @@ fn run_watch_loop(
                         &format!("package=startup_sync {}", plan.summary_line()),
                     );
                 } else if plan.should_mark_license_changed && !plan.insert_ids.is_empty() {
-                    // 常见于: 卸载某游戏后 Steam 清了 package0, 我们把仍入库的 id 补回.
+                    // Steam 清了 package0 时把仍入库的 id 补回.
                     append_host_log(
                         steam_root,
                         &format!("package=heal_sync {}", plan.summary_line()),
@@ -3631,7 +3508,6 @@ mod tests {
         assert_eq!(rules.epoch(), 0);
     }
 
-    /// 造一个不接任何线程的面板: catalog/audit 通道都空挂, 按需收 job.
     fn test_panel(root: &Path) -> (HostPanel, Receiver<CatalogJob>, Receiver<DlcAuditRequest>) {
         let (catalog_jobs, jobs_rx) = mpsc::sync_channel(8);
         let (dlc_audit_tx, audit_rx) = mpsc::channel();
@@ -3732,8 +3608,7 @@ mod tests {
         let (panel, _jobs_rx, audit_rx) = test_panel(&root);
         let epoch = panel.state.rules_epoch();
         let now = Instant::now();
-        // 纯函数判定: 合成 checked_at 与 now 的差值, 不构造真实旧时刻,
-        // 低 uptime 机器上也不会因减法下溢 panic 或误判.
+        // 合成时间差测冷却, 不构造真实旧时刻.
         let cooled = DlcAuditEntry {
             missing: 0,
             failed: true,
@@ -3838,9 +3713,7 @@ mod tests {
         }
         assert_eq!(panel.missing_dlc_view(&[730]).get(&730), Some(&4));
 
-        // replace_rules 换上全新 AppRules: epoch 从 0 重新计数并回到 2,
-        // 数值与旧条目撞上且同值替换不触发 epoch 订阅, 但内容指纹变了,
-        // 宿主代数随之递增, 旧条目必须作废重审.
+        // epoch 回退撞旧数值时靠内容指纹递增代数, 旧条目作废.
         let mut fresh_rules = AppRules::new();
         fresh_rules.add_app(730);
         fresh_rules.add_app(732);
@@ -3857,8 +3730,7 @@ mod tests {
     fn dlc_audit_send_failure_rolls_back_pending() {
         let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
         let (mut panel, _jobs_rx, audit_rx) = test_panel(&root);
-        // 接收端先断开模拟 worker 已死: 发送必失败, 在途登记必须回滚,
-        // 否则该 app 永远卡在 pending 里再也排不上审计.
+        // 模拟 worker 已死, 在途登记必须回滚.
         drop(audit_rx);
         panel.request_dlc_audits(&[730]);
         {
@@ -3887,8 +3759,7 @@ mod tests {
             let mut g = panel.dlc_audits.lock().unwrap();
             let fingerprint = panel.state.with_rules(rules_fingerprint);
             let generation = g.sync_generation(epoch, fingerprint);
-            // 失败条目且 epoch/代数都过期: 冷却期内不重审 (断网免重打),
-            // 不能因为 "过期" 就绕过冷却每轮快照都重打.
+            // 冷却期内不重审, 不能因过期就绕过冷却.
             g.entries.insert(
                 730,
                 DlcAuditEntry {
@@ -4016,8 +3887,7 @@ mod tests {
             let mut g = panel.dlc_audits.lock().unwrap();
             let fingerprint = panel.state.with_rules(rules_fingerprint);
             let generation = g.sync_generation(epoch, fingerprint);
-            // 731 的条目新鲜且有缺失, 但已不在受管列表里 (如 lua 被外部删掉):
-            // 视图必须与受管列表取交集, 不给它留补全按钮.
+            // 条目新鲜但已不受管时不留补全按钮.
             for id in [730, 731] {
                 g.entries.insert(
                     id,
@@ -4345,7 +4215,7 @@ end
         assert_eq!(snapshot.keys.get(&43).map(String::len), Some(64));
         assert_eq!(snapshot.tokens.get(&42), Some(&123));
         assert_eq!(snapshot.request_code_depots, HashSet::from([43]));
-        // OST 对齐: package0 注入主 app + depot.
+        // package0 注入主 app 与 depot.
         assert!(queue.injected_contains(42));
         assert!(queue.injected_contains(43));
         let configured_ids = configured

@@ -100,7 +100,7 @@ pub(super) struct HostLogger {
 
 impl HostLogger {
     pub(super) fn new(path: &Path, level: &str) -> io::Result<Self> {
-        // 轮转失败不阻断宿主启动, 追加旧文件仍比丢失本次诊断信息好.
+        // 轮转失败不阻断启动, 追加旧文件也比丢诊断好.
         let _ = rotate_log(path);
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         let has_content = file.metadata().is_ok_and(|metadata| metadata.len() > 0);
@@ -202,7 +202,7 @@ fn run_writer(
         if write_line(writer.as_mut().unwrap(), &line).is_err() {
             break;
         }
-        // 每次写后看一眼文件大小, 超上限就地轮转, 别等下次启动才轮.
+        // 写后查大小, 超限就地轮转.
         let over_limit = writer.as_ref().is_some_and(|w| {
             w.get_ref()
                 .metadata()
@@ -214,10 +214,9 @@ fn run_writer(
     }
 }
 
-/// 会话中就地轮转: 关掉旧句柄, 当前文件挪成 .log.1 (老 .log.1 顺延 .log.2),
-/// 再在原名上开新文件继续写.
+/// 就地轮转: 关旧句柄, 文件顺延, 再开新文件.
 fn rotate_writer(writer: &mut Option<BufWriter<File>>, path: &Path) -> io::Result<()> {
-    // 先落盘并关闭旧句柄, 不然 rename 会撞上仍打开的文件.
+    // 先关旧句柄, 否则 rename 会失败.
     if let Some(mut w) = writer.take() {
         w.flush()?;
     }
@@ -309,8 +308,7 @@ fn rotate_log(path: &Path) -> io::Result<()> {
 }
 
 fn sanitize_message(steam_root: &Path, line: &str) -> String {
-    // 先截断再脱敏: 超大输入 (>4 KiB) 先脱敏要反复全量扫描, 白白烧 CPU,
-    // 而且截掉的部分本来就是丢弃的, 脱敏了也没人看.
+    // 先截断再脱敏, 省得对要丢弃的大输入全量扫描.
     let mut message = truncate_message(line.to_owned());
     let root = steam_root.to_string_lossy();
     if !root.is_empty() {
@@ -472,8 +470,7 @@ fn escape_field(value: &str) -> String {
             '\n' => escaped.push_str("\\n"),
             '\r' => escaped.push_str("\\r"),
             '\t' => escaped.push_str("\\t"),
-            // 其余控制字符 (0x00-0x1F 除 \t) 与 0x7F 一律转义成 \xNN,
-            // 免得 ESC/NUL 这类不可见字节混进日志文件.
+            // 其余控制字符转义为 \xNN, 别混进日志.
             ch if ch <= '\u{1f}' || ch == '\u{7f}' => {
                 let code = ch as u32;
                 escaped.push_str("\\x");
