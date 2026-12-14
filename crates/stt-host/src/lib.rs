@@ -265,6 +265,56 @@ fn missing_log_suffix(missing: &MissingDownloadData) -> String {
     format!(" missing={}", parts.join(" "))
 }
 
+/// 证据等级提示后缀, 只报已验证和有冲突两种需要用户知道的.
+fn evidence_note_suffix(evidence: stt_catalog::CatalogEvidence) -> &'static str {
+    match evidence {
+        stt_catalog::CatalogEvidence::Verified => "; 数据已验证",
+        stt_catalog::CatalogEvidence::Conflicted => "; 数据源有冲突",
+        _ => "",
+    }
+}
+
+/// 入库后异步预检每个 depot 的 manifest request code, 结果只进日志.
+fn spawn_request_code_preflight(
+    steam_root: &Path,
+    state: &ConfigState,
+    app_id: AppId,
+    owned_apps: &[AppId],
+) {
+    let targets: Vec<(stt_core::DepotId, u64)> = state.with_rules(|rules| {
+        let mut targets = Vec::new();
+        for &owned in owned_apps {
+            for &depot_id in rules.app_depots(owned) {
+                if let Some(over) = rules.manifest_override(depot_id) {
+                    targets.push((depot_id, over.manifest_gid));
+                }
+            }
+        }
+        targets
+    });
+    if targets.is_empty() {
+        return;
+    }
+    let root = steam_root.to_path_buf();
+    let state = state.clone();
+    let spawn = std::thread::Builder::new()
+        .name("request-code-preflight".into())
+        .spawn(move || {
+            let (ok, fail) =
+                manifest_code::preflight_request_codes(&root, &state, app_id, &targets);
+            append_host_log(
+                &root,
+                &format!("request_code_preflight app_id={app_id} ok={ok} fail={fail}"),
+            );
+        });
+    if let Err(error) = spawn {
+        append_host_log(
+            steam_root,
+            &format!("request_code_preflight=spawn_err {error}"),
+        );
+    }
+}
+
 /// 移除后用全量 id 做差, 顺带清孤儿 depot.
 fn on_library_removed(steam_root: &Path, state: &ConfigState, app_id: AppId) {
     sync_download_runtime(state);
@@ -967,7 +1017,7 @@ fn spawn_catalog_worker(
                         append_host_log(
                             &root,
                             &format!(
-                                "catalog_add={} result={} source={} app_id={} provider={} trace={} lua={} epoch={} owned={} manifest_files={} dlc_unlock={} dlc_full={} dlc_skip={} dlc_list={} detail={}{missing_log}",
+                                "catalog_add={} result={} source={} app_id={} provider={} trace={} lua={} epoch={} owned={} manifest_files={} pruned={} evidence={} verified={} dlc_unlock={} dlc_full={} dlc_skip={} dlc_list={} detail={}{missing_log}",
                                 if applied.result == CatalogJobResult::Success {
                                     "ok"
                                 } else {
@@ -982,6 +1032,17 @@ fn spawn_catalog_worker(
                                 out.epoch,
                                 out.owned_count,
                                 out.manifest_files_written,
+                                out.pruned_depots
+                                    .iter()
+                                    .map(u32::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(","),
+                                out.evidence.as_str(),
+                                out.verified_depots
+                                    .iter()
+                                    .map(u32::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(","),
                                 out.dlc.unlock_only.len(),
                                 out.dlc.downloadable.len(),
                                 out.dlc.skipped.len(),
@@ -989,6 +1050,8 @@ fn spawn_catalog_worker(
                                 applied.detail
                             ),
                         );
+                        // 后台预检 request code, 只记日志不阻断入库结果.
+                        spawn_request_code_preflight(&root, &state, job.app_id, &out.owned_apps);
                         set_shared_note(
                             &note,
                             catalog_job_note(
@@ -996,10 +1059,11 @@ fn spawn_catalog_worker(
                                 job.app_id,
                                 &dlc_suffix,
                                 &format!(
-                                    "已落盘; provider={}; owned={}; {}{}",
+                                    "已落盘; provider={}; owned={}; {}{}{}",
                                     out.provider_id,
                                     out.owned_count,
                                     applied.detail,
+                                    evidence_note_suffix(out.evidence),
                                     if out.missing.is_empty() {
                                         String::new()
                                     } else {
@@ -4250,7 +4314,7 @@ end
     ))]
     #[test]
     fn store_catalog_job_prunes_keyless_depot_and_still_imports() {
-        // provider 只给 manifest 不给 key: prune 后下载面为空, 仍入库成功, 不弹缺 key.
+        // provider 只给 manifest 不给 key: prune 后下载面为空, 仍入库成功, 但要提示缺 key.
         let body = r#"{"schema_version":1,"apps":[{"app_id":42,"depots":[{"depot_id":43,"manifest":{"gid":"99","size":"100"}}]}]}"#
             .as_bytes()
             .to_vec();
@@ -4301,20 +4365,19 @@ end
         )
         .unwrap();
 
-        // 只有按钮回写; keyless depot 已被 prune, 不再二次弹缺 key.
+        // 按钮回写后还要弹缺 key 提示: depot 已被 prune, 用户得知道下不了.
         let first = feedback.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(first.contains("已入库"), "{first}");
-        assert!(
-            feedback.recv_timeout(Duration::from_millis(200)).is_err(),
-            "不应再发 missing-key 弹窗"
-        );
+        let second = feedback.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(second.contains("stt-missing-key"), "{second}");
+        assert!(second.contains("Depot 43"), "{second}");
 
         let note = note
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         assert!(note.contains("已落盘"), "{note}");
-        assert!(!note.contains("缺 下载密钥"), "{note}");
+        assert!(note.contains("缺 下载密钥 (Depot 43)"), "{note}");
 
         // 落盘 lua 只有 app 行, 没有无 key 的 depot.
         let lua = fs::read_to_string(root.path().join("config/lua/stt_42.lua")).unwrap();

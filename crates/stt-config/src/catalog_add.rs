@@ -24,6 +24,12 @@ pub struct AddToLibraryOutcome {
     pub owned_count: usize,
     /// 入库成功后仍缺的下载数据 (有清单但缺 key/token), 空 = 齐全.
     pub missing: MissingDownloadData,
+    /// 因无合法 key 被摘掉的 depot, 含 DLC 仓; 主 app 的同时出现在 missing 里.
+    pub pruned_depots: Vec<DepotId>,
+    /// 数据可信度等级 (单源 / 多源一致 / 有冲突 / blob 已验证).
+    pub evidence: stt_catalog::CatalogEvidence,
+    /// blob 验证通过的 depot.
+    pub verified_depots: Vec<DepotId>,
     /// 写入 depotcache 的原始 .manifest 文件数 (0 = 源没给字节, 不失败).
     pub manifest_files_written: usize,
     /// 本次并入的 DLC (仅解锁 / 可下载); 关 auto_dlc 时为空.
@@ -88,7 +94,7 @@ pub fn prune_keyless_depots(bundle: &mut CatalogBundle) -> Vec<DepotId> {
     dropped
 }
 
-/// 算缺的下载数据, 只算请求 app 的. 调用前先 prune_keyless_depots, 免得 DLC 仓缺 key 误报.
+/// 算缺的下载数据, 只算请求 app 的. 必须在 prune_keyless_depots 之前调用, 否则缺 key 的仓已被摘掉, 算不出来.
 pub fn missing_download_data(app_id: AppId, bundle: &CatalogBundle) -> MissingDownloadData {
     let app_depots = bundle.app_depots.get(&app_id);
     let mut depot_keys: Vec<DepotId> = app_depots
@@ -362,8 +368,10 @@ pub fn add_to_library_with_mode(
         http,
         filter,
     );
+    // 先算缺失再摘无 key 的仓, 顺序反了主 app 缺 key 会被摘除掩盖.
+    let missing = missing_download_data(app_id, &bundle);
     // 无 key 的 depot 不进下载面, 免得整包被判加密.
-    let _pruned = prune_keyless_depots(&mut bundle);
+    let pruned_depots = prune_keyless_depots(&mut bundle);
     // 扩展后可能多了 apps/depots, 再校验一次.
     let bundle = validate_bundle(app_id, bundle)?;
 
@@ -404,7 +412,10 @@ pub fn add_to_library_with_mode(
         lua_path,
         epoch: state.rules_epoch(),
         owned_count: state.owned_count(),
-        missing: missing_download_data(app_id, &bundle),
+        missing,
+        pruned_depots,
+        evidence: fetched.evidence,
+        verified_depots: fetched.verified_depots.clone(),
         manifest_files_written,
         dlc,
         owned_apps,
@@ -650,6 +661,36 @@ mod tests {
     }
 
     #[test]
+    fn add_to_library_reports_keyless_main_depot_instead_of_silent_success() {
+        // 主 app 的 depot 有清单无 key: 入库仍成功, 但 missing 和 pruned 都要报出来.
+        let mut bundle = CatalogBundle::default();
+        bundle.apps.push(42);
+        bundle.app_depots.insert(42, vec![43]);
+        bundle.manifests.insert(
+            43,
+            stt_core::ManifestOverride {
+                manifest_gid: 100,
+                size: 0,
+            },
+        );
+        let provider = MockCatalogProvider::new().with_fixture(42, bundle);
+        let root = tempfile::tempdir().unwrap();
+        let state = ConfigState::new();
+
+        let out = add_to_library(&state, root.path(), &provider, 42).unwrap();
+
+        assert_eq!(out.missing.depot_keys, vec![43]);
+        assert!(out.missing.access_token);
+        assert_eq!(out.pruned_depots, vec![43]);
+        let text = std::fs::read_to_string(&out.lua_path).unwrap();
+        assert!(text.contains("addappid(42,"), "{text}");
+        assert!(
+            !text.contains("addappid(43,"),
+            "无 key 的仓不应进下载面: {text}"
+        );
+    }
+
+    #[test]
     fn missing_download_data_ignores_other_apps_depots() {
         let mut b = CatalogBundle {
             apps: vec![42, 7],
@@ -746,11 +787,9 @@ mod tests {
         assert!(text.contains("setmanifestid(12,"), "{text}");
         assert!(!text.contains("setmanifestid(11,"), "{text}");
         assert!(text.contains("setappdepots(42, {12})"), "{text}");
-        assert!(
-            outcome.missing.depot_keys.is_empty(),
-            "{:?}",
-            outcome.missing
-        );
+        // depot 11 无 key 被摘, 但缺失统计要在摘除前算出来.
+        assert_eq!(outcome.missing.depot_keys, vec![11]);
+        assert_eq!(outcome.pruned_depots, vec![11]);
         assert!(text.contains("addappid(42,"), "{text}");
     }
 

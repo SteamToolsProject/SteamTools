@@ -97,6 +97,29 @@ fn resolve_once(
     .resolve(request)
 }
 
+/// 入库后预检: 逐个解析 request code, 返回 (成功数, 失败数). 最多查 32 个 depot.
+pub(super) fn preflight_request_codes(
+    steam_root: &Path,
+    state: &ConfigState,
+    app_id: stt_core::AppId,
+    targets: &[(stt_core::DepotId, u64)],
+) -> (usize, usize) {
+    let mut ok = 0usize;
+    let mut fail = 0usize;
+    for &(depot_id, manifest_gid) in targets.iter().take(32) {
+        let request = ManifestCodeRequest {
+            app_id: Some(app_id),
+            depot_id: Some(depot_id),
+            manifest_gid,
+        };
+        match resolve_once(steam_root, state, request) {
+            Ok(_) => ok += 1,
+            Err(_) => fail += 1,
+        }
+    }
+    (ok, fail)
+}
+
 fn load_lua_executor(
     steam_root: &Path,
     config: &ManifestSection,

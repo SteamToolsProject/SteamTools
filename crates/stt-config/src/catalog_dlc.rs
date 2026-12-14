@@ -423,6 +423,8 @@ mod tests {
                 trace: Vec::new(),
                 manifest_blobs: Vec::new(),
                 related_dlc_ids: self.ids.clone(),
+                evidence: stt_catalog::CatalogEvidence::SingleSource,
+                verified_depots: Vec::new(),
             })
         }
     }

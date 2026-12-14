@@ -127,13 +127,20 @@ impl CommunityCatalogProvider {
             Vec::with_capacity(self.metadata_sources.len() + self.archive_sources.len() + 4);
         let mut manifest_blobs = Vec::new();
         // 先试 metadata, 失败再试 archive.
-        let (mut bundle, source, related_dlc_ids) =
-            if let Some((bundle, source, dlc_ids)) = self.fetch_metadata(app_id, &mut trace) {
-                (bundle, source, dlc_ids)
+        let (mut bundle, source, related_dlc_ids, mut evidence) =
+            if let Some((bundle, source, dlc_ids, evidence)) =
+                self.fetch_metadata(app_id, &mut trace)
+            {
+                (bundle, source, dlc_ids, evidence)
             } else if let Some((bundle, source)) =
                 self.fetch_archive_metadata(app_id, &mut trace, &mut manifest_blobs)
             {
-                (bundle, source, Vec::new())
+                (
+                    bundle,
+                    source,
+                    Vec::new(),
+                    crate::CatalogEvidence::SingleSource,
+                )
             } else {
                 return Err(CatalogError::ChainExhausted { trace });
             };
@@ -173,6 +180,17 @@ impl CommunityCatalogProvider {
             }
         }
 
+        // 有 blob 时用 depot key 真验证 gid/key/size, 并以 blob 的压缩大小为准.
+        let verified_depots = verify_manifest_blobs(&mut bundle, &mut manifest_blobs, &mut trace);
+        if !verified_depots.is_empty()
+            && bundle
+                .manifests
+                .keys()
+                .all(|depot| verified_depots.contains(depot))
+        {
+            evidence = crate::CatalogEvidence::Verified;
+        }
+
         let bundle = validate_bundle(app_id, bundle)?;
         Ok(CatalogFetchOutcome {
             bundle,
@@ -180,6 +198,8 @@ impl CommunityCatalogProvider {
             trace,
             manifest_blobs,
             related_dlc_ids,
+            evidence,
+            verified_depots,
         })
     }
 
@@ -187,17 +207,58 @@ impl CommunityCatalogProvider {
         &self,
         app_id: AppId,
         trace: &mut Vec<CatalogTraceEntry>,
-    ) -> Option<(CatalogBundle, &'static str, Vec<AppId>)> {
+    ) -> Option<(
+        CatalogBundle,
+        &'static str,
+        Vec<AppId>,
+        crate::CatalogEvidence,
+    )> {
+        // 全源拉取后对账, 不再首个成功即停.
+        let mut successes: Vec<(&'static str, CatalogBundle, Vec<AppId>)> = Vec::new();
         for source in &self.metadata_sources {
             match fetch_http_metadata(source, app_id, self.options) {
                 Ok((bundle, dlc_ids)) => {
                     trace.push(hit_trace(source.id));
-                    return Some((bundle, source.id, dlc_ids));
+                    successes.push((source.id, bundle, dlc_ids));
                 }
                 Err(error) => trace.push(failed_trace(source.id, &error)),
             }
         }
-        None
+        match successes.len() {
+            0 => None,
+            1 => {
+                let (id, bundle, dlc_ids) = successes.pop().unwrap();
+                Some((bundle, id, dlc_ids, crate::CatalogEvidence::SingleSource))
+            }
+            _ => {
+                let source_id = successes[0].0;
+                let mut dlc_union: Vec<AppId> = Vec::new();
+                for (_, _, dlc_ids) in &successes {
+                    for id in dlc_ids {
+                        if !dlc_union.contains(id) {
+                            dlc_union.push(*id);
+                        }
+                    }
+                }
+                let bundles: Vec<CatalogBundle> =
+                    successes.into_iter().map(|(_, bundle, _)| bundle).collect();
+                let (bundle, conflicted) = reconcile_metadata_bundles(app_id, bundles);
+                trace.push(CatalogTraceEntry {
+                    provider: "community:consensus".to_owned(),
+                    outcome: if conflicted {
+                        CatalogTraceOutcome::Failed(ProviderErrorKind::Rejected)
+                    } else {
+                        CatalogTraceOutcome::Hit
+                    },
+                });
+                let evidence = if conflicted {
+                    crate::CatalogEvidence::Conflicted
+                } else {
+                    crate::CatalogEvidence::Consensus
+                };
+                Some((bundle, source_id, dlc_union, evidence))
+            }
+        }
     }
 
     fn fetch_archive_metadata(
@@ -652,6 +713,149 @@ fn parse_u64(value: &str, field: String) -> CatalogResult<u64> {
     value
         .parse()
         .map_err(|_| CatalogError::InvalidDecimalU64 { field })
+}
+
+/// 多源 metadata 对账: gid 多数票 (平票取首源), size 不一致降级为 0.
+fn reconcile_metadata_bundles(app_id: AppId, bundles: Vec<CatalogBundle>) -> (CatalogBundle, bool) {
+    let mut conflicted = false;
+    let mut depot_order: Vec<DepotId> = Vec::new();
+    // depot -> 按源顺序的 (gid, size).
+    let mut votes: HashMap<DepotId, Vec<(u64, u64)>> = HashMap::new();
+    for bundle in &bundles {
+        for (&depot_id, over) in &bundle.manifests {
+            if !depot_order.contains(&depot_id) {
+                depot_order.push(depot_id);
+            }
+            votes
+                .entry(depot_id)
+                .or_default()
+                .push((over.manifest_gid, over.size));
+        }
+    }
+
+    let mut merged = CatalogBundle {
+        apps: vec![app_id],
+        ..CatalogBundle::default()
+    };
+    let mut depot_ids: Vec<DepotId> = Vec::new();
+    for depot_id in depot_order {
+        let depot_votes = &votes[&depot_id];
+        let gid = majority_gid(depot_votes);
+        if depot_votes.iter().any(|(g, _)| *g != gid) {
+            conflicted = true;
+        }
+        let mut sizes: Vec<u64> = depot_votes
+            .iter()
+            .map(|(_, size)| *size)
+            .filter(|size| *size != 0)
+            .collect();
+        sizes.sort_unstable();
+        sizes.dedup();
+        let size = match sizes.len() {
+            0 => 0,
+            1 => sizes[0],
+            _ => {
+                conflicted = true;
+                0
+            }
+        };
+        depot_ids.push(depot_id);
+        merged.manifests.insert(
+            depot_id,
+            ManifestOverride {
+                manifest_gid: gid,
+                size,
+            },
+        );
+    }
+    merged.app_depots.insert(app_id, depot_ids);
+
+    // 其余字段首源优先补缺; requires_token 有冲突时按需要处理.
+    let mut token_flags: Vec<bool> = Vec::new();
+    for bundle in &bundles {
+        for (k, v) in &bundle.depot_keys {
+            merged.depot_keys.entry(*k).or_insert_with(|| v.clone());
+        }
+        for (k, v) in &bundle.access_tokens {
+            merged.access_tokens.entry(*k).or_insert(*v);
+        }
+        for (k, v) in &bundle.purchase_times {
+            merged.purchase_times.entry(*k).or_insert(*v);
+        }
+        for (k, v) in &bundle.app_tickets {
+            merged.app_tickets.entry(*k).or_insert_with(|| v.clone());
+        }
+        for (k, v) in &bundle.etickets {
+            merged.etickets.entry(*k).or_insert_with(|| v.clone());
+        }
+        for (k, v) in &bundle.steam_ids {
+            merged.steam_ids.entry(*k).or_insert_with(|| v.clone());
+        }
+        if let Some(flag) = bundle.requires_token {
+            token_flags.push(flag);
+        }
+    }
+    if token_flags.contains(&true) && token_flags.contains(&false) {
+        conflicted = true;
+    } else {
+        merged.requires_token = token_flags.first().copied();
+    }
+    (merged, conflicted)
+}
+
+fn majority_gid(votes: &[(u64, u64)]) -> u64 {
+    let mut best_gid = votes[0].0;
+    let mut best_count = 0usize;
+    for (gid, _) in votes {
+        let count = votes.iter().filter(|(g, _)| g == gid).count();
+        if count > best_count {
+            best_count = count;
+            best_gid = *gid;
+        }
+    }
+    best_gid
+}
+
+/// 逐个验证 blob: 元数据对不上就丢弃, key 解密通过记为已验证, size 以 blob 为准.
+fn verify_manifest_blobs(
+    bundle: &mut CatalogBundle,
+    manifest_blobs: &mut Vec<crate::ManifestBlob>,
+    trace: &mut Vec<CatalogTraceEntry>,
+) -> Vec<DepotId> {
+    let mut verified_depots: Vec<DepotId> = Vec::new();
+    let mut kept: Vec<crate::ManifestBlob> = Vec::with_capacity(manifest_blobs.len());
+    let mut any_failed = false;
+    for blob in manifest_blobs.drain(..) {
+        let key = bundle.depot_keys.get(&blob.depot_id).map(String::as_str);
+        match crate::verify_manifest_blob(blob.depot_id, blob.manifest_gid, key, &blob.bytes) {
+            Ok(info) => {
+                if info.cb_disk_compressed != 0 {
+                    if let Some(over) = bundle.manifests.get_mut(&blob.depot_id) {
+                        over.size = info.cb_disk_compressed;
+                    }
+                }
+                if info.key_verified && !verified_depots.contains(&blob.depot_id) {
+                    verified_depots.push(blob.depot_id);
+                }
+                kept.push(blob);
+            }
+            Err(_) => {
+                any_failed = true;
+            }
+        }
+    }
+    *manifest_blobs = kept;
+    if !verified_depots.is_empty() {
+        trace.push(hit_trace("community:blob_verify"));
+    }
+    if any_failed {
+        trace.push(CatalogTraceEntry {
+            provider: "community:blob_verify".to_owned(),
+            outcome: CatalogTraceOutcome::Failed(ProviderErrorKind::Rejected),
+        });
+    }
+    verified_depots.sort_unstable();
+    verified_depots
 }
 
 fn declared_depot_ids(bundle: &CatalogBundle) -> HashSet<DepotId> {
@@ -1527,6 +1731,85 @@ mod tests {
         assert_eq!(outcome.bundle.depot_keys[&43], key);
         assert_eq!(outcome.bundle.manifests[&43].manifest_gid, 99);
         assert_eq!(outcome.source, "community:test_archive");
+    }
+
+    #[test]
+    fn community_fetch_consensus_when_sources_agree() {
+        let _guard = crate::http_test_guard();
+        let dir = TestDir::new();
+        std::fs::write(dir.0.join(DEPOT_KEYS_FILE), "{}").unwrap();
+        std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
+        let first = FakeHttpServer::spawn(valid_body());
+        let second = FakeHttpServer::spawn(valid_body());
+        let provider = CommunityCatalogProvider::with_test_sources(
+            dir.0.clone(),
+            options(1024),
+            vec![first.source(), second.source()],
+            Vec::new(),
+            1024,
+            1024,
+        );
+
+        let outcome = provider.fetch_with_trace(42).unwrap();
+
+        assert_eq!(outcome.evidence, crate::CatalogEvidence::Consensus);
+        assert_eq!(outcome.bundle.manifests[&43].manifest_gid, 99);
+        assert_eq!(outcome.bundle.manifests[&43].size, 100);
+    }
+
+    #[test]
+    fn community_fetch_conflict_when_sources_disagree() {
+        let _guard = crate::http_test_guard();
+        let dir = TestDir::new();
+        std::fs::write(dir.0.join(DEPOT_KEYS_FILE), "{}").unwrap();
+        std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
+        let first = FakeHttpServer::spawn(valid_body());
+        let other_body: Vec<u8> = br#"{"status":"success","data":{"42":{"depots":{"43":{"manifests":{"public":{"gid":"100","download":"200"}}}}}}}"#.to_vec();
+        let second = FakeHttpServer::spawn(other_body);
+        let provider = CommunityCatalogProvider::with_test_sources(
+            dir.0.clone(),
+            options(1024),
+            vec![first.source(), second.source()],
+            Vec::new(),
+            1024,
+            1024,
+        );
+
+        let outcome = provider.fetch_with_trace(42).unwrap();
+
+        assert_eq!(outcome.evidence, crate::CatalogEvidence::Conflicted);
+        // 平票取首源 gid; size 不一致降级为 0.
+        assert_eq!(outcome.bundle.manifests[&43].manifest_gid, 99);
+        assert_eq!(outcome.bundle.manifests[&43].size, 0);
+    }
+
+    #[test]
+    fn community_fetch_verifies_key_against_archive_blob() {
+        let _guard = crate::http_test_guard();
+        let dir = TestDir::new();
+        std::fs::write(dir.0.join(DEPOT_KEYS_FILE), "{}").unwrap();
+        std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
+        let key_bytes = [0x2au8; 32];
+        let key_hex: String = key_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let blob = crate::manifest_verify::tests::build_manifest(&key_bytes, 43, 99, true);
+        let vdf = format!("\"depots\"\n{{\n\"43\"\n{{\n\"DecryptionKey\" \"{key_hex}\"\n}}\n}}");
+        let archive = zip_bytes(&[("config.vdf", vdf.as_bytes()), ("43_99.manifest", &blob)]);
+        let server = FakeHttpServer::spawn(archive);
+        let provider = CommunityCatalogProvider::with_test_sources(
+            dir.0.clone(),
+            options(1024),
+            Vec::new(),
+            vec![server.archive_source()],
+            1024,
+            1024 * 1024,
+        );
+
+        let outcome = provider.fetch_with_trace(42).unwrap();
+
+        assert_eq!(outcome.evidence, crate::CatalogEvidence::Verified);
+        assert_eq!(outcome.verified_depots, vec![43]);
+        // size 以 blob 元数据为准 (合成 blob 写死 999).
+        assert_eq!(outcome.bundle.manifests[&43].size, 999);
     }
 
     /// 快照缺 token 时从 caigamer 补.

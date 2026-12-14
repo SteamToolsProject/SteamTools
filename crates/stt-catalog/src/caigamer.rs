@@ -86,6 +86,8 @@ impl CaigamerCatalogProvider {
             }],
             manifest_blobs: Vec::new(),
             related_dlc_ids: Vec::new(),
+            evidence: crate::CatalogEvidence::SingleSource,
+            verified_depots: Vec::new(),
         })
     }
 
