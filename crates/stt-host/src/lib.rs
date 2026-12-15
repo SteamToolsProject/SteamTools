@@ -239,13 +239,19 @@ fn catalog_job_note(
     dlc_suffix: &str,
     detail: &str,
 ) -> String {
-    format!("{}: 入库 {app_id}{dlc_suffix}: {detail}", result.label())
+    format!("{}: 添加入库 {app_id}{dlc_suffix}: {detail}", result.label())
 }
 
-fn catalog_button_label(result: CatalogJobResult, app_id: AppId, _dlc_total: usize) -> String {
+fn catalog_button_label(
+    result: CatalogJobResult,
+    app_id: AppId,
+    has_all_download_data: bool,
+) -> String {
     match result {
-        CatalogJobResult::Success | CatalogJobResult::Partial => "已入库".to_owned(),
-        CatalogJobResult::Failure => format!("入库失败 {app_id}"),
+        CatalogJobResult::Success if has_all_download_data => "已添加入库".to_owned(),
+        CatalogJobResult::Success => "已添加·缺下载数据".to_owned(),
+        CatalogJobResult::Partial => "已添加·未同步".to_owned(),
+        CatalogJobResult::Failure => format!("添加失败 {app_id}"),
     }
 }
 
@@ -1012,7 +1018,6 @@ fn spawn_catalog_worker(
                         let applied =
                             on_library_added(&root, &state, job.app_id, &out.owned_apps);
                         let missing_log = missing_log_suffix(&out.missing);
-                        let dlc_total = out.dlc.total_added();
                         let dlc_suffix = out.dlc.summary_suffix();
                         append_host_log(
                             &root,
@@ -1052,31 +1057,32 @@ fn spawn_catalog_worker(
                         );
                         // 后台预检 request code, 只记日志不阻断入库结果.
                         spawn_request_code_preflight(&root, &state, job.app_id, &out.owned_apps);
+                        let mut note_detail = "已写入 SteamTools 管理".to_owned();
+                        if applied.result == CatalogJobResult::Partial {
+                            note_detail.push_str(
+                                "; 清单已落盘, Steam 客户端尚未同步显示, 稍后在库中即可看到",
+                            );
+                        }
+                        if !out.missing.is_empty() {
+                            note_detail.push_str(&format!(
+                                "; 缺 {}, 暂时无法下载, 可右键「刷新清单」重试",
+                                out.missing.describe()
+                            ));
+                        }
+                        note_detail.push_str(evidence_note_suffix(out.evidence));
                         set_shared_note(
                             &note,
-                            catalog_job_note(
-                                applied.result,
-                                job.app_id,
-                                &dlc_suffix,
-                                &format!(
-                                    "已落盘; provider={}; owned={}; {}{}{}",
-                                    out.provider_id,
-                                    out.owned_count,
-                                    applied.detail,
-                                    evidence_note_suffix(out.evidence),
-                                    if out.missing.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!("; 缺 {}", out.missing.describe())
-                                    }
-                                ),
-                            ),
+                            catalog_job_note(applied.result, job.app_id, &dlc_suffix, &note_detail),
                         );
                         if matches!(job.source, CatalogJobSource::StoreCdp) {
                             let _ = feedback_tx.send(stt_steamui::store_button_result_js(
                                 job.app_id,
                                 true,
-                                &catalog_button_label(applied.result, job.app_id, dlc_total),
+                                &catalog_button_label(
+                                    applied.result,
+                                    job.app_id,
+                                    out.missing.is_empty(),
+                                ),
                             ));
                             // 有清单但缺下载数据 (key/token): 商店页弹窗提示,
                             // 免得用户以为能直接下载.
@@ -1113,7 +1119,7 @@ fn spawn_catalog_worker(
                             let _ = feedback_tx.send(stt_steamui::store_button_result_js(
                                 job.app_id,
                                 false,
-                                &catalog_button_label(CatalogJobResult::Failure, job.app_id, 0),
+                                &catalog_button_label(CatalogJobResult::Failure, job.app_id, true),
                             ));
                         }
                     }
@@ -1778,7 +1784,7 @@ fn spawn_store_cdp_bridge(
                     };
                     match queue_catalog_job(&catalog_jobs, job) {
                         Ok(()) => Some(stt_steamui::store_button_result_js(
-                            app_id, false, "正在拉取",
+                            app_id, false, "正在添加",
                         )),
                         Err(error) => {
                             append_host_log(
@@ -1787,7 +1793,7 @@ fn spawn_store_cdp_bridge(
                                     "catalog_add=queue_err source=store_cdp app_id={app_id} {error}"
                                 ),
                             );
-                            set_shared_note(&note, format!("失败: 入库 {app_id}: {error}"));
+                            set_shared_note(&note, format!("失败: 添加入库 {app_id}: {error}"));
                             Some(stt_steamui::store_button_result_js(
                                 app_id, false, "队列不可用",
                             ))
@@ -2486,17 +2492,17 @@ fn tool_details(context: ToolDetailsContext<'_>) -> stt_config::ToolDetails {
     } = context;
     let tools = state.tools();
     let catalog = match state.host().catalog.mode {
-        CatalogMode::Disabled => "Catalog 已禁用",
-        CatalogMode::CustomHttp => "Catalog: CustomHttp",
-        CatalogMode::Lua => "Catalog: Lua (config/lua/catalog.lua)",
-        CatalogMode::Community => "Catalog: Community 多源聚合",
-        CatalogMode::Mock => "Catalog: Mock 开发模式",
+        CatalogMode::Disabled => "数据来源已禁用",
+        CatalogMode::CustomHttp => "数据来源: 自定义接口",
+        CatalogMode::Lua => "数据来源: 本地脚本",
+        CatalogMode::Community => "数据来源: 社区多源",
+        CatalogMode::Mock => "数据来源: 开发模式",
     };
     let mut d = stt_config::ToolDetails::new();
     d.insert(
         ToolId::CatalogAdd.as_str(),
         if !tools.is_enabled(ToolId::CatalogAdd) {
-            "已关闭, 商店页不挂入库按钮".to_owned()
+            "已关闭, 商店页不挂添加入库按钮".to_owned()
         } else if caught {
             format!(
                 "{catalog}; 经 {} 注入商店页; {}",
@@ -4263,7 +4269,7 @@ end
         .unwrap();
 
         let feedback = feedback.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(feedback.contains("已入库"), "{feedback}");
+        assert!(feedback.contains("已添加·未同步"), "{feedback}");
         let lua_path = stt_config::catalog_lua_path(root.path(), 42);
         let lua = fs::read_to_string(&lua_path).unwrap();
         assert!(lua.contains("addappid(43, 0,"), "{lua}");
@@ -4292,7 +4298,7 @@ end
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        assert!(note.starts_with("部分成功: 入库 42"), "{note}");
+        assert!(note.starts_with("部分成功: 添加入库 42"), "{note}");
         let panel = ConfigSnapshot::from_state(&state, root.path(), "test", &note);
         assert_eq!(panel.note, note);
         let log = fs::read_to_string(stt_platform::host_log_path(root.path())).unwrap();
@@ -4367,7 +4373,7 @@ end
 
         // 按钮回写后还要弹缺 key 提示: depot 已被 prune, 用户得知道下不了.
         let first = feedback.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(first.contains("已入库"), "{first}");
+        assert!(first.contains("已添加·未同步"), "{first}");
         let second = feedback.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(second.contains("stt-missing-key"), "{second}");
         assert!(second.contains("Depot 43"), "{second}");
@@ -4376,7 +4382,7 @@ end
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        assert!(note.contains("已落盘"), "{note}");
+        assert!(note.contains("已写入 SteamTools 管理"), "{note}");
         assert!(note.contains("缺 下载密钥 (Depot 43)"), "{note}");
 
         // 落盘 lua 只有 app 行, 没有无 key 的 depot.
@@ -4409,13 +4415,19 @@ end
 
     #[test]
     fn catalog_feedback_uses_the_same_three_outcome_labels() {
-        for (result, note_label, button_part) in [
-            (CatalogJobResult::Success, "成功", "已入库"),
-            (CatalogJobResult::Partial, "部分成功", "已入库"),
-            (CatalogJobResult::Failure, "失败", "失败"),
+        for (result, note_label, button_part, has_all) in [
+            (CatalogJobResult::Success, "成功", "已添加入库", true),
+            (
+                CatalogJobResult::Success,
+                "成功",
+                "已添加·缺下载数据",
+                false,
+            ),
+            (CatalogJobResult::Partial, "部分成功", "已添加·未同步", true),
+            (CatalogJobResult::Failure, "失败", "添加失败", true),
         ] {
             assert!(catalog_job_note(result, 42, "", "detail").starts_with(note_label));
-            assert!(catalog_button_label(result, 42, 0).contains(button_part));
+            assert!(catalog_button_label(result, 42, has_all).contains(button_part));
             assert!(!result.as_str().is_empty());
         }
     }
