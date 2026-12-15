@@ -99,7 +99,7 @@ pub const CDP_STORE_INJECT_JS: &str = r##"
     if(withChev){
       var chev=document.createElement("span");
       chev.setAttribute("data-stt-chev","1");
-      chev.setAttribute("aria-label","更多入库选项");
+      chev.setAttribute("aria-label","更多添加选项");
       // 小三角, 跟主文案同一行; 左边一条淡分隔, 不另起一块底色.
       chev.innerHTML="&#9662;";
       chev.style.cssText="margin-left:7px;padding-left:7px;border-left:1px solid rgba(255,255,255,.22);font-size:11px;line-height:1;opacity:.92;";
@@ -139,7 +139,7 @@ pub const CDP_STORE_INJECT_JS: &str = r##"
       row.onclick=function(ev){try{ev.preventDefault();ev.stopPropagation();}catch(e){} closeMenu(); fn();};
       menu.appendChild(row);
     }
-    addItem("全入库", function(){ enqueue("full",null,null,"store_menu"); setBusy(wrap,"已排队"); });
+    addItem("全部添加 (含 DLC)", function(){ enqueue("full",null,null,"store_menu"); setBusy(wrap,"已排队"); });
     addItem("仅游戏", function(){ enqueue("game_only",null,null,"store_menu"); setBusy(wrap,"已排队"); });
     addItem("选择 DLC…", function(){ enqueue("select_dlc","list",null,"store_dlc"); setBusy(wrap,"加载 DLC…"); });
     var rect=wrap.getBoundingClientRect();
@@ -163,7 +163,7 @@ pub const CDP_STORE_INJECT_JS: &str = r##"
     wrap.style.alignItems="";
     wrap.removeAttribute("data-stt-busy");
     wrap.onclick=null;
-    setLabel(wrap, "已入库", false);
+    setLabel(wrap, "已添加入库", false);
   }
   function paintActive(wrap){
     wrap.className="btn_blue_steamui btn_medium";
@@ -171,8 +171,8 @@ pub const CDP_STORE_INJECT_JS: &str = r##"
     wrap.style.display="";
     wrap.style.alignItems="";
     wrap.removeAttribute("data-stt-busy");
-    // 一体式: 外层仍是单颗 Steam 蓝钮; 内层「入库 + ▾」共享同一渐变.
-    var parts=setLabel(wrap, "入库", true);
+    // 一体式: 外层仍是单颗 Steam 蓝钮; 内层「添加入库 + ▾」共享同一渐变.
+    var parts=setLabel(wrap, "添加入库", true);
     parts.main.style.cursor="pointer";
     if(parts.chev) parts.chev.style.cursor="pointer";
     parts.main.onclick=function(ev){
@@ -260,7 +260,7 @@ pub fn store_missing_key_warn_js(app_id: u32, missing_text: &str) -> String {
     format!(
         r##"(function(){{
   var d=document,wrap=d.getElementById("stt-missing-key");
-  var text="入库成功, 但 AppID {app_id} 缺少{safe}, 可能无法下载。可在 Steam 库中右键该游戏「刷新清单」重试。";
+  var text="已添加入库, 但 AppID {app_id} 缺少{safe}, 暂时无法下载。可在 Steam 库中右键该游戏「刷新清单」重试, 数据齐全后可在库中下载。";
   if(wrap){{ var old=wrap.querySelector(".stt-mk-body"); if(old) old.textContent=text; wrap.style.display=""; return "update"; }}
   wrap=d.createElement("div");
   wrap.id="stt-missing-key";
@@ -310,7 +310,7 @@ pub fn store_button_result_js(app_id: u32, ok: bool, label: &str) -> String {
     b.setAttribute('data-stt-app', id);\n    \
     b.className='btn_grey_steamui btn_medium';\n    \
     b.style.cursor='default';\n    \
-    if('{safe}'==='已入库'){{ b.removeAttribute('data-stt-busy'); }}\n    \
+    if('{safe}'.indexOf('已添加')===0){{ b.removeAttribute('data-stt-busy'); }}\n    \
     else {{ b.setAttribute('data-stt-busy','1'); }}\n    \
     b.innerHTML='';\n    \
     var sp=document.createElement('span');\n    \
@@ -339,7 +339,7 @@ pub fn store_dlc_picker_js(app_id: u32, items_json: &str, truncated: bool) -> St
   var box=d.createElement("div");
   box.style.cssText="width:min(440px,92vw);max-height:80vh;display:flex;flex-direction:column;background:#1b2838;border:1px solid #4b6b80;border-radius:6px;padding:14px 16px;color:#c7d5e0;font:13px/1.45 Arial,sans-serif;box-shadow:0 8px 32px rgba(0,0,0,.5);";
   var title=d.createElement("div");
-  title.textContent="选择要入库的 DLC";
+  title.textContent="选择要添加的 DLC";
   title.style.cssText="font-size:15px;font-weight:bold;color:#dbe9f4;margin-bottom:8px;";
   var sub=d.createElement("div");
   sub.textContent="AppID "+appId+(items.length?(" · "+items.length+" 项"):" · 未找到 DLC");
@@ -368,7 +368,7 @@ pub fn store_dlc_picker_js(app_id: u32, items_json: &str, truncated: bool) -> St
       var tx=d.createElement("span"); tx.textContent=name+"  ("+it.id+")";
       row.appendChild(cb); row.appendChild(tx); list.appendChild(row); checks.push(cb);
     }}
-    if(!checks.length){{ var empty=d.createElement("div"); empty.textContent=items.length?"无匹配项":"未找到 DLC, 确认将仅入库主游戏"; empty.style.cssText="padding:16px;color:#8f98a0;"; list.appendChild(empty); }}
+    if(!checks.length){{ var empty=d.createElement("div"); empty.textContent=items.length?"无匹配项":"未找到 DLC, 确认将仅添加主游戏"; empty.style.cssText="padding:16px;color:#8f98a0;"; list.appendChild(empty); }}
   }}
   render("");
   all.onclick=function(){{ for(var i=0;i<checks.length;i++) checks[i].checked=true; }};
@@ -379,7 +379,7 @@ pub fn store_dlc_picker_js(app_id: u32, items_json: &str, truncated: bool) -> St
   foot.style.cssText="color:#8f98a0;font-size:11px;margin-top:6px;min-height:14px;";
   var actions=d.createElement("div");
   actions.style.cssText="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;";
-  var cancel=mkBtn("取消"); var ok=mkBtn("确认入库");
+  var cancel=mkBtn("取消"); var ok=mkBtn("确认添加");
   ok.style.background="#66c0f4"; ok.style.color="#1b2838"; ok.style.border="none";
   function close(){{ if(wrap.parentNode) wrap.parentNode.removeChild(wrap); }}
   function restoreBtn(){{
@@ -1860,21 +1860,24 @@ mod tests {
         assert!(s.contains("demo_above_purchase"));
         assert!(s.contains("data-ds-bundleid"));
         assert!(s.contains("margin-left:2px"));
-        // 已入库, 分体按钮, 年龄确认和 DLC 菜单都要有.
+        // 已添加入库, 分体按钮, 年龄确认和 DLC 菜单都要有.
         assert!(s.contains("__SteamToolsManaged"));
         assert!(s.contains("data-stt-chev"));
         assert!(s.contains("select_dlc"));
         assert!(s.contains("agecheck"));
-        assert!(s.contains("已入库"));
+        assert!(s.contains("已添加入库"));
+        assert!(s.contains("添加入库"));
     }
 
     #[test]
     fn feedback_js_targets_our_button_and_escapes_label() {
-        let js = store_button_result_js(570, true, "已入库 570");
+        let js = store_button_result_js(570, true, "已添加入库 570");
         assert!(js.contains("data-stt-store-btn"));
         assert!(js.contains("data-stt-app"));
         assert!(js.contains("570"));
-        assert!(js.contains("已入库 570"));
+        assert!(js.contains("已添加入库 570"));
+        // 最终文案以已添加开头就清 busy (含缺数据/未同步).
+        assert!(js.contains("indexOf('已添加')===0"));
         // 危险字符不能原样进脚本.
         let bad = store_button_result_js(1, false, "失败: \"x\ny';pwn");
         assert!(bad.contains("失败:  x y  pwn"));

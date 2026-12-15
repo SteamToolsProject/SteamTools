@@ -40,7 +40,7 @@ pub const STORE_INJECT_JS: &str = r##"
     el.setAttribute("data-stt-store-btn", "1");
     el.style.cssText = "cursor:" + (owned ? "default" : "pointer") + ";margin-left:2px;";
     var label = document.createElement("span");
-    label.textContent = owned ? "已在库中" : "入库";
+    label.textContent = owned ? "已在库中" : "添加入库";
     el.appendChild(label);
     return label;
   }

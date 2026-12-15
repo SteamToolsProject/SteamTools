@@ -60,10 +60,10 @@ impl ToolId {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            ToolId::CatalogAdd => "入库 / 清单",
-            ToolId::LibraryUx => "库 UX",
-            ToolId::ConfigUi => "配置页",
-            ToolId::DownloadKit => "下载清单",
+            ToolId::CatalogAdd => "添加入库",
+            ToolId::LibraryUx => "库右键菜单",
+            ToolId::ConfigUi => "设置面板",
+            ToolId::DownloadKit => "下载数据",
             ToolId::StoreAccel => "商店加速",
             ToolId::LuaDrop => "拖放导入",
         }
