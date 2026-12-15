@@ -1385,6 +1385,7 @@ struct HostPanel {
     /// 受管缓存, 算一次要扫目录别每轮来.
     managed: Vec<u32>,
     managed_names: std::collections::BTreeMap<u32, String>,
+    managed_capsules: std::collections::BTreeMap<u32, String>,
     managed_epoch: Option<u64>,
     dlc_audits: Arc<Mutex<DlcAuditState>>,
     dlc_audit_tx: Sender<DlcAuditRequest>,
@@ -1418,6 +1419,8 @@ impl HostPanel {
         if self.managed_epoch != Some(epoch) {
             self.managed = stt_config::managed_apps(&self.state, &self.steam_root);
             self.managed_names = stt_config::app_names(&self.steam_root, &self.managed);
+            self.managed_capsules =
+                stt_config::app_capsule_data_uris(&self.steam_root, &self.managed);
             self.managed_epoch = Some(epoch);
         }
         &self.managed
@@ -1594,6 +1597,7 @@ impl stt_steamui::PanelBridge for HostPanel {
             update_status: update_status(),
             managed,
             managed_names: self.managed_names.clone(),
+            managed_capsules: self.managed_capsules.clone(),
             managed_missing_dlc: missing_dlc,
         };
         let note = shared_note(&self.note);
@@ -1712,6 +1716,7 @@ fn spawn_store_cdp_bridge(
                 catalog_jobs: catalog_jobs.clone(),
                 managed: Vec::new(),
                 managed_names: std::collections::BTreeMap::new(),
+                managed_capsules: std::collections::BTreeMap::new(),
                 managed_epoch: None,
                 dlc_audits,
                 dlc_audit_tx,
@@ -3591,6 +3596,7 @@ mod tests {
             catalog_jobs,
             managed: Vec::new(),
             managed_names: std::collections::BTreeMap::new(),
+            managed_capsules: std::collections::BTreeMap::new(),
             managed_epoch: None,
             dlc_audits: Arc::new(Mutex::new(DlcAuditState::default())),
             dlc_audit_tx,
