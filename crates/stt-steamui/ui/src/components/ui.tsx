@@ -57,12 +57,18 @@ export function FormRow({ title, detail, mono = false, control }: {
   );
 }
 
+function channelText(channel: string): string {
+  if (channel === "pipe") return "高速通道";
+  if (channel.startsWith("127.")) return "兼容通道";
+  return channel;
+}
+
 export function Lead({ title, description, channel }: { title: string; description: string; channel?: string }) {
+  void title;
   return (
     <div className="stt-lead">
-      <div className="stt-kicker">{title}</div>
       <div className="stt-description">{description}</div>
-      {channel !== undefined ? <div className="stt-channel"><span className="stt-channel-dot" /><span>{channel ? `通道已连接 · ${channel}` : "等待通道"}</span></div> : null}
+      {channel !== undefined ? <div className="stt-channel"><span className="stt-channel-dot" /><span>{channel ? `通道已连接 · ${channelText(channel)}` : "等待通道"}</span></div> : null}
     </div>
   );
 }
@@ -73,7 +79,7 @@ export function Notice({ message }: { message: string }) {
 }
 
 export function EmptyState({ title, detail }: { title: string; detail: string }) {
-  return <div className="stt-empty-state"><div className="stt-empty-mark" aria-hidden="true">—</div><div className="stt-empty-title">{title}</div><div className="stt-empty-detail">{detail}</div></div>;
+  return <div className="stt-empty-state"><div className="stt-empty-title">{title}</div><div className="stt-empty-detail">{detail}</div></div>;
 }
 
 export function LoadingState() {

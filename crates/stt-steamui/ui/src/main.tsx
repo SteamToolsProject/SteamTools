@@ -17,24 +17,26 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
   return (
     <div className="stt-dialog" role="dialog" aria-modal="true" aria-label="SteamTools 设置">
       <aside className="stt-sidebar">
-        <div className="stt-brand">
-          <div className="stt-brand-mark" aria-hidden="true">ST</div>
-          <div>
-            <div className="stt-brand-name">STEAMTOOLS</div>
-            <div className="stt-brand-sub">控制中心</div>
-          </div>
+        <div className="stt-brand" title="SteamTools">
+          <svg className="stt-brand-logo" viewBox="0 0 256 256" aria-hidden="true">
+            <rect width="256" height="256" rx="56" fill="#171a21" />
+            <g transform="translate(64,64) scale(5.3333)" fill="none" stroke="#66c0f4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </g>
+          </svg>
         </div>
-        <div className="stt-sidebar-label">配置</div>
         <SideNav page={page} onSelect={setPage} />
-        <div className="stt-sidebar-footer">版本 v{snapshot.version || "?"} · 本地运行</div>
+        <div className="stt-sidebar-footer" title={`版本 v${snapshot.version || "?"}`}>v{snapshot.version || "?"}</div>
       </aside>
       <section className="stt-pane">
         <header className="stt-header">
-          <div>
-            <div className="stt-eyebrow">SteamTools / 配置</div>
-            <div className="stt-title">{pageTitle(page)}<span className={`stt-connection${snapshot.channel ? " stt-connection-on" : ""}`}><span className="stt-connection-dot" />{snapshot.channel ? "已连接" : "等待连接"}</span></div>
+          <h1 className="stt-title">{pageTitle(page)}</h1>
+          <div className="stt-header-actions">
+            <span className={`stt-connection${snapshot.channel ? " stt-connection-on" : ""}`}><span className="stt-connection-dot" />{snapshot.channel ? "已连接" : "等待连接"}</span>
+            <button ref={closeRef} type="button" className="stt-close" aria-label="关闭设置" onClick={onClose}><span aria-hidden="true">×</span></button>
           </div>
-          <button ref={closeRef} type="button" className="stt-close" aria-label="关闭设置" onClick={onClose}><span aria-hidden="true">×</span></button>
         </header>
         <main className="stt-body">{snapshot.tools.length ? <PageBody page={page} snapshot={snapshot} /> : <LoadingState />}</main>
         <PageNotice snapshot={snapshot} />

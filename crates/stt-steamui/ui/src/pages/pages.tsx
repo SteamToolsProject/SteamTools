@@ -3,14 +3,22 @@ import { useEffect, useMemo, useState } from "preact/hooks";
 import { ConfigSnapshot, emitIntent } from "../bridge";
 import { Button, EmptyState, FormRow, Lead, Notice, Segmented, Toggle } from "../components/ui";
 
-const CATALOG_LABELS: Record<string, string> = { disabled: "关闭", custom_http: "CustomHttp", lua: "Lua", community: "Community", mock: "Mock" };
+const CATALOG_LABELS: Record<string, string> = { disabled: "关闭", custom_http: "自定义接口", lua: "本地脚本", community: "社区多源", mock: "开发模式" };
+
+const MANIFEST_LABELS: Record<string, string> = { manifestdex: "ManifestDeX", opensteamtool: "OpenSteamTool", steamrun: "SteamRun", wudrm: "WuDRM" };
+
+function channelLabel(channel: string): string {
+  if (channel === "pipe") return "高速通道";
+  if (channel.startsWith("127.")) return "兼容通道";
+  return channel;
+}
 
 const TOOL_DESCRIPTIONS: Record<string, string> = {
-  catalog_add: "在商店页面添加入库按钮",
-  library_ux: "增强库内操作",
-  config_ui: "打开 SteamTools 配置面板",
-  download_kit: "为 Steam 下载提供清单、密钥与令牌数据, 不加速也不代下载",
-  store_accel: "优化商店访问",
+  catalog_add: "在商店页面显示「添加入库」按钮",
+  library_ux: "在库中右键已添加的游戏时追加「刷新清单 / 移除」",
+  config_ui: "打开 SteamTools 设置面板",
+  download_kit: "为 Steam 下载补齐清单、密钥与令牌；数据齐全后可在库中下载，它本身不加速也不代下载",
+  store_accel: "优化商店页面访问",
   lua_drop: "在「脚本目录」页拖入 .lua 文件即可导入",
 };
 
@@ -98,12 +106,21 @@ export function SourcesPage({ snapshot }: { snapshot: ConfigSnapshot }) {
     setCatalogPending(value);
     emitIntent({ kind: "set_catalog_url_template", value });
   };
-  return <><Lead title="数据源" description="选择目录、清单和日志使用的来源" /><div className="stt-group-label">数据源</div><FormRow title="Catalog 源" detail={snapshot.catalog_status} control={<Segmented label="Catalog 源" values={snapshot.catalog_modes} current={snapshot.catalog_mode} labels={CATALOG_LABELS} onChange={(value) => emitIntent({ kind: "set_catalog_mode", value })} />} /><FormRow title="自动添加 DLC" detail="默认影响刷新清单与 Inbox: 开=全量 DLC, 关=仅游戏. 商店主击仍是全入库, 可用 ▾ 选仅游戏或勾选 DLC" control={<Toggle checked={snapshot.catalog_auto_dlc} label="切换自动添加 DLC" onChange={() => emitIntent({ kind: "set_catalog_auto_dlc", on: !snapshot.catalog_auto_dlc })} />} /><div className="stt-row"><div className="stt-row-main"><div className="stt-row-title">Catalog URL 模板</div><div className="stt-row-detail">填一个带 {"{app_id}"} 占位符的 http(s) 地址, 保存时校验</div>{snapshot.catalog_mode !== "custom_http" ? <div className="stt-row-detail">仅在 CustomHttp 模式下生效</div> : null}{catalogError ? <div className="stt-field-error" id="catalog-url-error">{catalogError}</div> : null}</div><div className="stt-actions"><input className={`stt-input${catalogError ? " stt-input-error" : ""}`} aria-invalid={catalogError ? "true" : undefined} aria-describedby={catalogError ? "catalog-url-error" : undefined} placeholder="https://catalog.example/v1/{app_id}" value={catalogDraftValue} onInput={(event) => { setCatalogBusy(false); setCatalogPending(null); setCatalogError(""); setCatalogDraft((event.currentTarget as HTMLInputElement).value); }} onKeyDown={(event) => { if (event.key === "Enter") saveCatalog(); }} /><Button disabled={catalogBusy} onClick={saveCatalog}>{catalogBusy ? "保存中" : "保存 URL"}</Button></div></div><div className="stt-group-label">清单请求码</div><FormRow title="Manifest 请求码源" detail="下载时向所选服务请求清单码" control={<Segmented label="Manifest 请求码源" values={snapshot.manifest_sources} current={snapshot.manifest_url} onChange={(value) => emitIntent({ kind: "set_manifest_url", value })} />} /><div className="stt-group-label">日志</div><FormRow title="日志级别" detail="控制日志记录的详细程度" control={<Segmented label="日志级别" values={snapshot.log_levels} current={snapshot.log_level} onChange={(value) => emitIntent({ kind: "set_log_level", value })} />} /></>;
+  return <><Lead title="数据源" description="选择目录、清单和日志使用的来源" /><div className="stt-group-label">数据源</div><FormRow title="入库数据来源" detail={snapshot.catalog_status} control={<Segmented label="入库数据来源" values={snapshot.catalog_modes} current={snapshot.catalog_mode} labels={CATALOG_LABELS} onChange={(value) => emitIntent({ kind: "set_catalog_mode", value })} />} /><FormRow title="自动添加 DLC" detail="影响刷新清单与收件箱导入: 开=全量 DLC, 关=仅游戏. 商店按钮默认全添加, 可用 ▾ 选仅游戏或勾选 DLC" control={<Toggle checked={snapshot.catalog_auto_dlc} label="切换自动添加 DLC" onChange={() => emitIntent({ kind: "set_catalog_auto_dlc", on: !snapshot.catalog_auto_dlc })} />} />{snapshot.catalog_mode === "custom_http" ? <div className="stt-row"><div className="stt-row-main"><div className="stt-row-title">自定义接口地址</div><div className="stt-row-detail">填一个带 {"{app_id}"} 的 http(s) 地址, 保存时校验</div>{catalogError ? <div className="stt-field-error" id="catalog-url-error">{catalogError}</div> : null}</div><div className="stt-actions"><input className={`stt-input${catalogError ? " stt-input-error" : ""}`} aria-invalid={catalogError ? "true" : undefined} aria-describedby={catalogError ? "catalog-url-error" : undefined} placeholder="https://catalog.example/v1/{app_id}" value={catalogDraftValue} onInput={(event) => { setCatalogBusy(false); setCatalogPending(null); setCatalogError(""); setCatalogDraft((event.currentTarget as HTMLInputElement).value); }} onKeyDown={(event) => { if (event.key === "Enter") saveCatalog(); }} /><Button disabled={catalogBusy} onClick={saveCatalog}>{catalogBusy ? "保存中" : "保存 URL"}</Button></div></div> : null}<div className="stt-group-label">清单请求码</div><FormRow title="清单请求码来源" detail="下载时向所选服务请求清单码" control={<Segmented label="清单请求码来源" values={snapshot.manifest_sources} current={snapshot.manifest_url} labels={MANIFEST_LABELS} onChange={(value) => emitIntent({ kind: "set_manifest_url", value })} />} /><div className="stt-group-label">日志</div><FormRow title="日志级别" detail="控制日志记录的详细程度" control={<Segmented label="日志级别" values={snapshot.log_levels} current={snapshot.log_level} onChange={(value) => emitIntent({ kind: "set_log_level", value })} />} /></>;
 }
+
+function capsuleUrl(appId: number): string {
+  // 本地没有缓存时的回退: Steam 商店页已经在用的官方素材地址.
+  return `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${appId}/capsule_616x353.jpg`;
+}
+
+const REFRESH_ICON = "M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6";
+const TRASH_ICON = "M3 6h18M8 6V4h8v2m1 0-1 14H8L7 6m4 4v6m4-6v6";
 
 export function AppsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   const [busy, setBusy] = useState<Record<string, string>>({});
   const [confirming, setConfirming] = useState<number | null>(null);
+  const [artStage, setArtStage] = useState<Record<string, number>>({});
   const managedKey = snapshot.managed.join(",");
   const nameKey = snapshot.managed.map((id) => `${id}:${snapshot.managed_names[String(id)] || ""}`).join(",");
   const names = useMemo(() => new Map(snapshot.managed.map((id) => [id, snapshot.managed_names[String(id)] || appNameFromSteamDom(id)])), [managedKey, nameKey, snapshot.note]);
@@ -112,8 +129,8 @@ export function AppsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
     setBusy({});
     setConfirming(null);
   }, [managedKey, snapshot.note]);
-  if (!snapshot.managed.length) return <><Lead title="管理列表" description="从商店详情页入库的应用会出现在这里" /><EmptyState title="还没有入库的应用" detail="打开 Steam 商店详情页, 使用入库按钮添加应用" /></>;
-  return <><Lead title="管理列表" description={`${snapshot.managed.length} 个应用由 SteamTools 管理`} />{snapshot.managed.map((id) => { const missingDlc = snapshot.managed_missing_dlc[String(id)] || 0; return <FormRow key={id} title={names.get(id) || `Steam 应用 ${id}`} detail={`AppID ${id} · 已入库${missingDlc > 0 ? ` · 缺 ${missingDlc} 个 DLC` : ""}`} control={<div className="stt-actions">{confirming === id ? <><Button onClick={() => setConfirming(null)}>取消</Button><Button danger disabled={busy[id] === "remove"} onClick={() => { setBusy((old) => ({ ...old, [id]: "remove" })); emitIntent({ kind: "remove_app", app_id: id }); }}>{busy[id] === "remove" ? "移除中" : "确认移除"}</Button></> : <>{missingDlc > 0 ? <Button disabled={busy[id] === "dlc"} onClick={() => { setBusy((old) => ({ ...old, [id]: "dlc" })); emitIntent({ kind: "complete_dlc", app_id: id }); }}>{busy[id] === "dlc" ? "补全中" : `补全 DLC(${missingDlc})`}</Button> : null}<Button disabled={busy[id] === "refresh"} onClick={() => { setBusy((old) => ({ ...old, [id]: "refresh" })); emitIntent({ kind: "refresh_app", app_id: id }); }}>{busy[id] === "refresh" ? "刷新中" : "刷新清单"}</Button><Button onClick={() => setConfirming(id)}>移除</Button></>}</div>} />; })}</>;
+  if (!snapshot.managed.length) return <><Lead title="管理列表" description="从商店详情页「添加入库」的游戏会出现在这里" /><EmptyState title="还没有添加入库的游戏" detail="打开 Steam 商店详情页, 使用「添加入库」按钮添加游戏" /></>;
+  return <><Lead title="管理列表" description="" /><div className="stt-card-grid">{snapshot.managed.map((id) => { const missingDlc = snapshot.managed_missing_dlc[String(id)] || 0; const name = names.get(id) || `Steam 应用 ${id}`; const localArt = snapshot.managed_capsules[String(id)] || ""; const stage = artStage[String(id)] || 0; const artSrc = localArt || (stage === 0 ? capsuleUrl(id) : ""); const failArt = () => setArtStage((old) => ({ ...old, [String(id)]: 1 })); return <div key={id} className="stt-card">{artSrc ? <img className="stt-card-art" src={artSrc} alt="" onError={failArt} /> : <div className="stt-card-art stt-card-art-empty" aria-hidden="true" />}<div className="stt-card-body"><div className="stt-card-title" title={name}>{name}</div><div className="stt-card-meta">AppID {id}{missingDlc > 0 ? ` · 缺 ${missingDlc} 个 DLC` : ""}</div><div className="stt-card-actions">{confirming === id ? <><Button onClick={() => setConfirming(null)}>取消</Button><Button danger disabled={busy[id] === "remove"} onClick={() => { setBusy((old) => ({ ...old, [id]: "remove" })); emitIntent({ kind: "remove_app", app_id: id }); }}>{busy[id] === "remove" ? "移除中" : "确认移除"}</Button></> : <>{missingDlc > 0 ? <Button disabled={busy[id] === "dlc"} onClick={() => { setBusy((old) => ({ ...old, [id]: "dlc" })); emitIntent({ kind: "complete_dlc", app_id: id }); }}>{busy[id] === "dlc" ? "补全中" : `补全 DLC(${missingDlc})`}</Button> : null}<button type="button" className={`stt-icon-button${busy[id] === "refresh" ? " stt-icon-busy" : ""}`} title="刷新清单" aria-label={`刷新 ${name} 的清单`} disabled={busy[id] === "refresh"} onClick={() => { setBusy((old) => ({ ...old, [id]: "refresh" })); emitIntent({ kind: "refresh_app", app_id: id }); }}><svg className="stt-icon-button-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={REFRESH_ICON} /></svg>{busy[id] === "refresh" ? <span>刷新中</span> : null}</button><button type="button" className="stt-icon-button stt-icon-button-danger" title="移除" aria-label={`移除 ${name}`} onClick={() => setConfirming(id)}><svg className="stt-icon-button-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={TRASH_ICON} /></svg></button></>}</div></div></div>; })}</div></>;
 }
 
 async function readLuaFiles(fileList: FileList | File[]): Promise<Array<{ name: string; body: string }>> {
@@ -383,7 +400,7 @@ export function LuaPage({ snapshot }: { snapshot: ConfigSnapshot }) {
 
 export function StatusPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   const enabled = snapshot.tools.filter((tool) => tool.enabled).length;
-  const rows: Array<[string, string, string]> = [["连接方式", snapshot.channel || "等待连接", "SteamTools 与客户端界面之间的连接"], ["已加载应用", String(snapshot.owned_count), "当前配置中可识别的应用数量"], ["已启用工具", `${enabled} / ${snapshot.tools.length}`, "当前打开的功能数量"], ["版本", `v${snapshot.version || "?"}`, ""], ["自动更新", snapshot.update_status || "检查中", "新版本就绪后重启 Steam 生效"]];
+  const rows: Array<[string, string, string]> = [["连接方式", snapshot.channel ? channelLabel(snapshot.channel) : "等待连接", "SteamTools 与客户端界面之间的连接"], ["已管理应用", String(snapshot.owned_count), "已添加入库的游戏数量"], ["已启用工具", `${enabled} / ${snapshot.tools.length}`, "当前打开的功能数量"], ["版本", `v${snapshot.version || "?"}`, ""], ["自动更新", snapshot.update_status || "检查中", "新版本就绪后重启 Steam 生效"]];
   return <><Lead title="运行状态" description="当前会话的运行信息" />{rows.map(([title, value, detail]) => <FormRow key={title} title={title} detail={detail} control={<span className="stt-value-mono stt-spacer-value">{value}</span>} />)}</>;
 }
 

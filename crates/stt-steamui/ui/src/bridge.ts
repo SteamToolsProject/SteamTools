@@ -27,6 +27,7 @@ export interface ConfigSnapshot {
   update_status: string;
   managed: number[];
   managed_names: Record<string, string>;
+  managed_capsules: Record<string, string>;
   managed_missing_dlc: Record<string, number>;
 }
 
@@ -81,5 +82,6 @@ export const EMPTY_SNAPSHOT: ConfigSnapshot = {
   update_status: "",
   managed: [],
   managed_names: {},
+  managed_capsules: {},
   managed_missing_dlc: {}
 };
