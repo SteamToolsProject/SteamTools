@@ -32,6 +32,8 @@ pub struct HostFacts {
     pub managed: Vec<u32>,
     /// 找不到显示名时页面回退到 AppId.
     pub managed_names: BTreeMap<u32, String>,
+    /// 本地已下载封面的绝对路径, 页面优先复用, 没有就不给条目.
+    pub managed_capsules: BTreeMap<u32, String>,
     /// 没有条目表示还没审过.
     pub managed_missing_dlc: BTreeMap<u32, u32>,
 }
@@ -60,6 +62,8 @@ pub struct ConfigSnapshot {
     pub managed: Vec<u32>,
     /// 只来自本机 appinfo 缓存.
     pub managed_names: BTreeMap<u32, String>,
+    /// 本地已下载封面的绝对路径, 页面优先复用, 没有就不给条目.
+    pub managed_capsules: BTreeMap<u32, String>,
     /// 只含已审过且确实缺 DLC 的, 页面据此显示补全入口.
     pub managed_missing_dlc: BTreeMap<u32, u32>,
 }
@@ -73,6 +77,7 @@ impl ConfigSnapshot {
         };
         let mut facts = facts;
         facts.managed_names = crate::app_names(steam_root, &facts.managed);
+        facts.managed_capsules = crate::app_capsule_data_uris(steam_root, &facts.managed);
         Self::new(state, steam_root, channel, note, &facts)
     }
 
@@ -128,6 +133,7 @@ impl ConfigSnapshot {
             update_status: facts.update_status.clone(),
             managed: facts.managed.clone(),
             managed_names: facts.managed_names.clone(),
+            managed_capsules: facts.managed_capsules.clone(),
             managed_missing_dlc: facts.managed_missing_dlc.clone(),
         }
     }
