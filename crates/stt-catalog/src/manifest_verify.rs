@@ -216,7 +216,7 @@ fn cbc_decrypt(cipher: &Aes256, iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(data.len());
     let mut prev = *iv;
-    for chunk in data.chunks_exact(16) {
+    for chunk in data.as_chunks::<16>().0 {
         let mut block = aes_block(chunk);
         cipher.decrypt_block(&mut block);
         for (i, b) in block.iter().enumerate() {
@@ -272,7 +272,7 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let pad = chunk.iter().filter(|&&b| b == b'=').count();
         if pad > 2 || (pad > 0 && chunk[..4 - pad].contains(&b'=')) {
             return None;
@@ -405,7 +405,7 @@ pub(crate) mod tests {
         let cipher = Aes256::new_from_slice(key).unwrap();
         let mut out = Vec::with_capacity(data.len());
         let mut prev = *iv;
-        for chunk in data.chunks_exact(16) {
+        for chunk in data.as_chunks::<16>().0 {
             let mut block = aes_block(chunk);
             for (i, b) in block.iter_mut().enumerate() {
                 *b ^= prev[i];

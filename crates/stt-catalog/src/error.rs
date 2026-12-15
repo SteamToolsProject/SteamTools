@@ -34,17 +34,11 @@ pub enum CatalogError {
     #[error("catalog provider chain exhausted")]
     ChainExhausted { trace: Vec<CatalogTraceEntry> },
     #[error("catalog payload too large: {actual} bytes, limit {limit}")]
-    PayloadTooLarge {
-        actual: usize,
-        limit: usize,
-    },
+    PayloadTooLarge { actual: usize, limit: usize },
     #[error("invalid catalog JSON: {0}")]
     Json(#[from] serde_json::Error),
     #[error("unsupported catalog schema version {found}, expected {expected}")]
-    UnsupportedSchema {
-        found: u32,
-        expected: u32,
-    },
+    UnsupportedSchema { found: u32, expected: u32 },
     #[error("catalog bundle has no apps")]
     EmptyBundle,
     #[error("catalog bundle does not contain requested app {0}")]
@@ -56,10 +50,7 @@ pub enum CatalogError {
     #[error("catalog contains duplicate app {0}")]
     DuplicateApp(AppId),
     #[error("catalog app {app_id} contains duplicate depot {depot_id}")]
-    DuplicateDepot {
-        app_id: AppId,
-        depot_id: DepotId,
-    },
+    DuplicateDepot { app_id: AppId, depot_id: DepotId },
     #[error("catalog metadata references undeclared app {0}")]
     UndeclaredApp(AppId),
     #[error("catalog metadata references undeclared depot {0}")]
@@ -67,9 +58,7 @@ pub enum CatalogError {
     #[error("catalog has conflicting metadata for depot {0}")]
     ConflictingDepot(DepotId),
     #[error("catalog depot {depot_id} has invalid key")]
-    InvalidDepotKey {
-        depot_id: DepotId,
-    },
+    InvalidDepotKey { depot_id: DepotId },
     #[error("catalog field {field} has invalid decimal u64")]
     InvalidDecimalU64 {
         // 只记字段路径, 不记原始值.

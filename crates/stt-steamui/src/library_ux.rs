@@ -9,7 +9,9 @@ use stt_core::{AppId, AppRules};
 pub enum RemovalDrainAction {
     SkipSteamOwned,
     /// 清 OwnershipFlags, 已卸载时记 removed.
-    ClearOwnership { mark_removed_if_uninstalled: bool },
+    ClearOwnership {
+        mark_removed_if_uninstalled: bool,
+    },
 }
 
 #[derive(Debug, Default)]

@@ -56,10 +56,7 @@ pub fn app_capsule_path(steam_root: &Path, app_id: u32) -> Option<PathBuf> {
 }
 
 /// 只收页面要用的图: 本地缓存优先, 没有就让面板自己回退.
-pub fn app_capsule_paths(
-    steam_root: &Path,
-    app_ids: &[u32],
-) -> BTreeMap<u32, String> {
+pub fn app_capsule_paths(steam_root: &Path, app_ids: &[u32]) -> BTreeMap<u32, String> {
     let mut paths = BTreeMap::new();
     for app_id in app_ids {
         if let Some(path) = app_capsule_path(steam_root, *app_id) {
@@ -71,10 +68,7 @@ pub fn app_capsule_paths(
 
 /// 把本地已下载的封面读成 data URI. 页面 CSP 会拦 file://, 只能把字节带进快照.
 /// 读取失败或文件过大直接跳过, 让面板走回退.
-pub fn app_capsule_data_uris(
-    steam_root: &Path,
-    app_ids: &[u32],
-) -> BTreeMap<u32, String> {
+pub fn app_capsule_data_uris(steam_root: &Path, app_ids: &[u32]) -> BTreeMap<u32, String> {
     const MAX_CAPSULE_BYTES: u64 = 256 * 1024;
     let mut uris = BTreeMap::new();
     for app_id in app_ids {
@@ -90,7 +84,10 @@ pub fn app_capsule_data_uris(
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        uris.insert(*app_id, format!("data:image/jpeg;base64,{}", base64_encode(&bytes)));
+        uris.insert(
+            *app_id,
+            format!("data:image/jpeg;base64,{}", base64_encode(&bytes)),
+        );
     }
     uris
 }

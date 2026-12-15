@@ -239,7 +239,10 @@ fn catalog_job_note(
     dlc_suffix: &str,
     detail: &str,
 ) -> String {
-    format!("{}: 添加入库 {app_id}{dlc_suffix}: {detail}", result.label())
+    format!(
+        "{}: 添加入库 {app_id}{dlc_suffix}: {detail}",
+        result.label()
+    )
 }
 
 fn catalog_button_label(
