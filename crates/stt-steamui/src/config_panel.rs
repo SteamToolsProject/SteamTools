@@ -61,12 +61,14 @@ pub const NAV_TICK_JS: &str = r##"
   //
   // 菜单栏 (Steam/查看/好友/游戏/帮助) 与标签行 (商店/库/社区/用户名) 长得一样,
   // 光取文档顺序第一个会挂进菜单栏. 标签行的字明显更大、位置更靠下, 按这个打分.
+  // 设置弹窗里也有横排的短标签 (自动/小/中/大), 它们离顶边远, 只认贴顶那一行.
   function findTabs(){
     var els=d.querySelectorAll("div,nav,ul"),lim=Math.min(els.length,4000);
     var best=null,bestScore=-1;
     for(var i=0;i<lim;i++){
       var e=els[i],r=e.getBoundingClientRect();
       if(r.top>180||r.height<16||r.height>72||r.width<160) continue;
+      if(r.top>110) continue;
       var kids=e.children;
       if(kids.length<3||kids.length>10) continue;
       var top=null,ok=true,n=0,h=0;
@@ -124,50 +126,31 @@ pub const NAV_TICK_JS: &str = r##"
     return a.join(" | ");
   }
 
-  var mine=d.querySelector("[data-stt-nav]");
-  // 网页视图 (商店/社区) 里没有那一行导航, 也就不该有入口 —— 早先在这儿挂兜底,
-  // 结果商店页角上多出一个按钮. 顺手把旧版本留下的清掉.
+  // 入口只认用户名旁那一个真 tab: 同一文档多重复制时只留第一个, 多余的删掉.
+  // 导航行认不出来宁可没有入口, 不再挂右下角悬浮按钮 (多个窗口各挂一个就是无处不在的来源).
+  var mines=d.querySelectorAll("[data-stt-nav]");
+  var mine=mines.length?mines[0]:null;
+  for(var k=1;k<mines.length;k++){ if(mines[k].remove) mines[k].remove(); }
   if(!window.__SteamToolsMountEntry){
     if(mine && mine.remove) mine.remove();
     out.s="guest";
     return out;
   }
-  if(mine && !mine.getAttribute("data-stt-fallback")){ out.s="already"; return out; }
-  if(mine){
-    // 还在兜底: 每 8 轮找一次导航行, 别每轮都扫全文档.
-    var n=(window.__SteamToolsRescan||0)+1;
-    window.__SteamToolsRescan=n;
-    if(n%8){ out.s="already"; return out; }
-  }
+  if(mine){ out.s="already"; return out; }
+  // 界面还没渲染完先等着, 别在空文档上找导航行.
+  if(d.getElementsByTagName("*").length<30){ out.s="sparse"; return out; }
   var tabs=findTabs();
   if(tabs && mountTab(tabs)){
-    if(mine && mine.remove) mine.remove();
-    out.s = mine ? "moved" : "nav";
+    out.s="nav";
     return out;
   }
-  if(mine){
-    // 导航行还没出来, 兜底先留着; 再给一次勘察样本 (这时界面多半渲染完了).
-    if(window.__SteamToolsRescan>=24 && window.__SteamToolsRecon!==2){
-      window.__SteamToolsRecon=2; out.recon=recon();
-    }
-    out.s="already"; return out;
+  // 找不到就只回报勘察样本, 不显示兜底入口; 界面稳定后再给一次样本供排查.
+  if(window.__SteamToolsRescan===undefined) window.__SteamToolsRescan=0;
+  window.__SteamToolsRescan++;
+  if(window.__SteamToolsRescan>=24 && window.__SteamToolsRecon!==2){
+    window.__SteamToolsRecon=2; out.recon=recon();
   }
-  // 界面还没渲染出来就别急着挂兜底, 否则一挂上就错过了真正的导航行.
-  if(d.getElementsByTagName("*").length<30){ out.s="sparse"; return out; }
-  // 小窗口 (好友列表这类) 不挂兜底入口, 否则每个窗口角上都多一块.
-  if(window.innerWidth<900||window.innerHeight<500){ out.s="small"; return out; }
-  var f=d.createElement("div");
-  f.setAttribute("data-stt-nav","1");
-  f.setAttribute("data-stt-fallback","1");
-  f.textContent="SteamTools";
-  f.style.cssText="position:fixed;right:16px;bottom:56px;z-index:2147483646;padding:6px 12px;"
-    +"background:#1b2838;color:#c7d5e0;border:1px solid #66c0f4;border-radius:2px;cursor:pointer;"
-    +"font:12px/16px Arial,sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.5)";
-  f.addEventListener("click",open,true);
-  b.appendChild(f);
-  out.s="float";
-  window.__SteamToolsRecon=1;
-  out.recon=recon();
+  out.s="norow";
   return out;
 })()
 "##;
@@ -696,12 +679,12 @@ pub struct PanelTick {
 impl PanelTick {
     /// 入口挂上了没有 (already 也算挂着).
     pub fn mounted(&self) -> bool {
-        matches!(self.state.as_str(), "nav" | "float" | "moved" | "already")
+        matches!(self.state.as_str(), "nav" | "already")
     }
 
-    /// 刚挂上或搬过, already 不算.
+    /// 刚挂上, already 不算.
     pub fn just_mounted(&self) -> bool {
-        matches!(self.state.as_str(), "nav" | "float" | "moved")
+        matches!(self.state.as_str(), "nav")
     }
 }
 
@@ -997,13 +980,15 @@ mod tests {
         assert!(NAV_TICK_JS.contains("getElementsByTagName"));
     }
 
-    /// 导航行后来渲染出来, 兜底要换成真 tab, 并且值得记一行.
+    /// 入口只认用户名旁那一个真 tab, 认不到就不显示, 不挂右下角悬浮按钮.
     #[test]
-    fn the_fallback_is_upgraded_when_the_row_shows_up() {
-        let tick = parse_panel_tick(&json!({"s":"moved"}));
+    fn the_entry_is_only_the_real_tab_next_to_the_username() {
+        let tick = parse_panel_tick(&json!({"s":"nav"}));
         assert!(tick.mounted());
         assert!(tick.just_mounted());
-        assert!(NAV_TICK_JS.contains("data-stt-fallback"));
+        let norow = parse_panel_tick(&json!({"s":"norow"}));
+        assert!(!norow.mounted());
+        assert!(!NAV_TICK_JS.contains("data-stt-fallback"));
         assert!(NAV_TICK_JS.contains("__SteamToolsRescan"));
     }
 
@@ -1037,14 +1022,13 @@ mod tests {
         assert!(PANEL_JS.contains("stt-dropzone"));
     }
 
-    /// 内嵌包保留 SteamTools 自己的视觉基线, 不依赖 Steam 私有模块.
+    /// 内嵌包保留 Steam 原生设置页的中性视觉基线, 不依赖 Steam 私有模块.
     #[test]
     fn panel_bundle_keeps_visual_baseline() {
-        assert!(PANEL_JS.contains("#172333"));
-        assert!(PANEL_JS.contains("#121c28"));
-        assert!(PANEL_JS.contains("rgba(103, 193, 245, .13)"));
-        assert!(PANEL_JS.contains("#67c1f5"));
-        assert!(PANEL_JS.contains("#dceeff"));
+        assert!(PANEL_JS.contains("#1a1a1a"));
+        assert!(PANEL_JS.contains("#141414"));
+        assert!(PANEL_JS.contains("#66c0f4"));
+        assert!(PANEL_JS.contains("#0072c6"));
     }
 
     #[test]
@@ -1092,8 +1076,8 @@ mod tests {
 
     #[test]
     fn the_dialog_is_shaped_like_steam_settings() {
-        assert!(PANEL_JS.contains("STEAMTOOLS"));
-        assert!(PANEL_JS.contains("stt-brand-sub"));
+        assert!(PANEL_JS.contains("SteamTools"));
+        assert!(PANEL_JS.contains("stt-brand"));
         for page in ["tools", "source", "apps", "lua", "status"] {
             assert!(PANEL_JS.contains(page), "缺分区 {page}");
         }
@@ -1600,7 +1584,7 @@ mod tests {
     #[test]
     fn intents_and_recon_reach_the_host() {
         let mut page = FakePage::new(json!({
-            "s":"float","recon":"DIV.foo kids=4",
+            "s":"norow","recon":"DIV.foo kids=4",
             "q":[{"kind":"set_tool","id":"catalog_add","on":false}]
         }));
         let mut host = FakeHost::default();
