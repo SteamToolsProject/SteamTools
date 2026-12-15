@@ -28,7 +28,7 @@ Main flow: click "Add to Library" on a store page → fetch metadata through the
 ### Catalog Import `catalog_add` (default on)
 
 - "Add to Library" button on store detail pages: AppId → catalog provider chain (CustomHttp / Lua / community multi-source) → centralized validation → metadata **atomically persisted** to `config/lua/stt_{id}.lua`
-- Retryable / degradable failures with consistent feedback across button text, config panel note, and host.log
+- Retryable / degradable failures with consistent feedback across button text, config panel note, and host.log; results distinguish added-to-library / missing download data / unsynced / failed
 - Library management: refresh manifest / remove managed apps with one click
 
 ### Config Panel `config_ui` (default on)
@@ -157,7 +157,7 @@ Companion crates: `stt-metadata` (pattern parsing) · `stt-hook` (detachable det
 
 ## Boundaries
 
-- **"Import" means metadata persistence**, not download completion; download-data capabilities live in the separate `download_kit`, on by default and disableable from the config panel
+- **"Add to Library" writes the manifest and per-depot download data into SteamTools management.** Whether Steam can download depends on complete download data (depot keys, access token, manifest request code): with complete data you can download from the Library; with missing data it stays unavailable until a manifest refresh fills the gaps. The separate `download_kit` (on by default) supplies that data; it does not accelerate downloads or download for you
 - `store_accel` only handles store / community / workshop web traffic; it never proxies downloads, game traffic, P2P, or tickets
 - Capabilities drift with Steam versions: a stale pattern degrades that capability alone
 
