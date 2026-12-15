@@ -1,9 +1,10 @@
-//! 只从本地 appinfo 缓存读名称, `common/name` 的键编号是 4.
+//! 只从本地缓存读名称和封面, `common/name` 的键编号是 4.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const APPINFO_PATH: &str = "appcache/appinfo.vdf";
+const LIBRARY_CACHE_PATH: &str = "appcache/librarycache";
 const COMMON_NAME_SUFFIX: [u8; 10] = [0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00];
 const MAX_NAME_LEN: usize = 256;
 
@@ -40,6 +41,82 @@ pub fn app_names(steam_root: &Path, app_ids: &[u32]) -> BTreeMap<u32, String> {
         }
     }
     names
+}
+
+/// 复用 Steam 本地已下载的封面缓存, 按横幅优先、竖版兜底的顺序找.
+pub fn app_capsule_path(steam_root: &Path, app_id: u32) -> Option<PathBuf> {
+    let dir = steam_root.join(LIBRARY_CACHE_PATH).join(app_id.to_string());
+    for name in ["header.jpg", "library_600x900.jpg", "capsule_616x353.jpg"] {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 只收页面要用的图: 本地缓存优先, 没有就让面板自己回退.
+pub fn app_capsule_paths(
+    steam_root: &Path,
+    app_ids: &[u32],
+) -> BTreeMap<u32, String> {
+    let mut paths = BTreeMap::new();
+    for app_id in app_ids {
+        if let Some(path) = app_capsule_path(steam_root, *app_id) {
+            paths.insert(*app_id, path.display().to_string());
+        }
+    }
+    paths
+}
+
+/// 把本地已下载的封面读成 data URI. 页面 CSP 会拦 file://, 只能把字节带进快照.
+/// 读取失败或文件过大直接跳过, 让面板走回退.
+pub fn app_capsule_data_uris(
+    steam_root: &Path,
+    app_ids: &[u32],
+) -> BTreeMap<u32, String> {
+    const MAX_CAPSULE_BYTES: u64 = 256 * 1024;
+    let mut uris = BTreeMap::new();
+    for app_id in app_ids {
+        let Some(path) = app_capsule_path(steam_root, *app_id) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > MAX_CAPSULE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        uris.insert(*app_id, format!("data:image/jpeg;base64,{}", base64_encode(&bytes)));
+    }
+    uris
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(n >> 6) as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[n as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -87,6 +164,30 @@ mod tests {
         bytes.extend_from_slice(b"\xff\0");
         assert!(find_name(&bytes, 42).is_none());
         assert!(find_name(&bytes, 43).is_none());
+    }
+
+    #[test]
+    fn finds_local_capsule_and_prefers_header() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(LIBRARY_CACHE_PATH).join("730");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("library_600x900.jpg"), b"x").unwrap();
+
+        assert_eq!(
+            app_capsule_path(root.path(), 730),
+            Some(dir.join("library_600x900.jpg"))
+        );
+        std::fs::write(dir.join("header.jpg"), b"x").unwrap();
+        assert_eq!(
+            app_capsule_path(root.path(), 730),
+            Some(dir.join("header.jpg"))
+        );
+        assert!(app_capsule_path(root.path(), 731).is_none());
+
+        let uris = app_capsule_data_uris(root.path(), &[730, 731]);
+        let uri = uris.get(&730).expect("local capsule becomes a data uri");
+        assert!(uri.starts_with("data:image/jpeg;base64,"));
+        assert!(!uris.contains_key(&731));
     }
 
     #[test]

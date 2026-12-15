@@ -25,7 +25,7 @@ mod lua_manifest_code;
 #[cfg(feature = "lua")]
 mod lua_vm;
 
-pub use appinfo::app_names;
+pub use appinfo::{app_capsule_data_uris, app_capsule_path, app_capsule_paths, app_names};
 #[cfg(feature = "lua")]
 pub use catalog_add::remove_from_library;
 pub use catalog_add::{
