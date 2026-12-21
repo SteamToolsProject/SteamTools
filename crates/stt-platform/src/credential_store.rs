@@ -3,8 +3,9 @@
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_SET_VALUE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY,
+    RegCloseKey, RegCreateKeyExW, RegEnumKeyW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_ENUMERATE_SUB_KEYS, KEY_READ, KEY_SET_VALUE, REG_BINARY,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY,
 };
 
 const VALUE_APP_TICKET: &str = "AppTicket";
@@ -218,6 +219,62 @@ pub fn read_app_ticket(app_id: u32) -> Result<Vec<u8>, CredentialStatus> {
 
 pub fn read_eticket(app_id: u32) -> Result<Vec<u8>, CredentialStatus> {
     read_binary(app_id, VALUE_E_TICKET)
+}
+
+/// 枚举 HKCU\Software\Valve\Steam\Apps 下所有有 AppTicket 的 app.
+///
+/// 只读; 上限 `max_apps` 防超大注册表拖慢调用方. 返回 (app_id, ticket bytes).
+pub fn enumerate_app_tickets(max_apps: usize) -> Vec<(u32, Vec<u8>)> {
+    const APPTICKETS_KEY: &str = r"Software\Valve\Steam\Apps";
+    let path_w = to_wide(APPTICKETS_KEY);
+    let mut out = Vec::new();
+
+    // SAFETY: path_w 是 NUL 结尾宽字符; key 用完关闭.
+    unsafe {
+        let mut root = HKEY::default();
+        let status = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(path_w.as_ptr()),
+            0,
+            KEY_ENUMERATE_SUB_KEYS | KEY_READ,
+            &mut root,
+        );
+        if status != windows::Win32::Foundation::ERROR_SUCCESS {
+            return out;
+        }
+
+        let mut index = 0u32;
+        loop {
+            if out.len() >= max_apps {
+                break;
+            }
+            let mut name_buf = [0u16; 64];
+            let err = RegEnumKeyW(root, index, Some(&mut name_buf));
+            if err != windows::Win32::Foundation::ERROR_SUCCESS {
+                break;
+            }
+            index += 1;
+            // RegEnumKeyW 不返回实际长度, 取到第一个 NUL 为止.
+            let end = name_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(name_buf.len());
+            let name = String::from_utf16_lossy(&name_buf[..end]);
+            let Ok(app_id) = name.parse::<u32>() else {
+                continue;
+            };
+            if app_id == 0 {
+                continue;
+            }
+            if let Ok(ticket) = read_binary(app_id, VALUE_APP_TICKET) {
+                if !ticket.is_empty() {
+                    out.push((app_id, ticket));
+                }
+            }
+        }
+        let _ = RegCloseKey(root);
+    }
+    out
 }
 
 pub fn write_steam_id(app_id: u32, steam_id: u64) -> Result<(), CredentialError> {

@@ -19,8 +19,9 @@ pub use child_pipe::{
     CHILD_WRITE_FD, EXTENDED_STARTUPINFO_PRESENT, STARTUPINFOW_SIZE,
 };
 pub use credential_store::{
-    decode_ticket_hex, read_app_ticket, read_eticket, write_app_ticket, write_app_ticket_hex,
-    write_eticket, write_eticket_hex, write_steam_id, CredentialError, CredentialStatus,
+    decode_ticket_hex, enumerate_app_tickets, read_app_ticket, read_eticket, write_app_ticket,
+    write_app_ticket_hex, write_eticket, write_eticket_hex, write_steam_id, CredentialError,
+    CredentialStatus,
 };
 pub use hash::{sha256_bytes, sha256_file};
 pub use http::{
