@@ -1022,10 +1022,22 @@ fn spawn_catalog_worker(
                             on_library_added(&root, &state, job.app_id, &out.owned_apps);
                         let missing_log = missing_log_suffix(&out.missing);
                         let dlc_suffix = out.dlc.summary_suffix();
+                        let ticket_log = if out.ticket_backfill.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " local_ticket={} source={}",
+                                out.ticket_backfill.filled,
+                                out.ticket_backfill
+                                    .source
+                                    .map(|s| s.as_str())
+                                    .unwrap_or("none")
+                            )
+                        };
                         append_host_log(
                             &root,
                             &format!(
-                                "catalog_add={} result={} source={} app_id={} provider={} trace={} lua={} epoch={} owned={} manifest_files={} pruned={} evidence={} verified={} dlc_unlock={} dlc_full={} dlc_skip={} dlc_list={} detail={}{missing_log}",
+                                "catalog_add={} result={} source={} app_id={} provider={} trace={} lua={} epoch={} owned={} manifest_files={} pruned={} evidence={} verified={} dlc_unlock={} dlc_full={} dlc_skip={} dlc_list={} detail={}{missing_log}{ticket_log}",
                                 if applied.result == CatalogJobResult::Success {
                                     "ok"
                                 } else {

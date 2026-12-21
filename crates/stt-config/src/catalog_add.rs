@@ -36,6 +36,8 @@ pub struct AddToLibraryOutcome {
     pub dlc: DlcExpandReport,
     /// 最终 bundle 里全部 owned app (主 + DLC), 供 package0 注入.
     pub owned_apps: Vec<AppId>,
+    /// 本机真票补全结果 (0 = 没补).
+    pub ticket_backfill: crate::local_ticket::BackfillReport,
 }
 
 /// 下载数据缺失情况 (Steam 拿不到就下不了, 应该提示用户).
@@ -368,6 +370,10 @@ pub fn add_to_library_with_mode(
         http,
         filter,
     );
+    // 先补本机真票再算缺失, 免得社区源没票就误报缺访问令牌.
+    let account = crate::local_ticket::active_account_id(steam_root);
+    let ticket_backfill =
+        crate::local_ticket::backfill_local_tickets(steam_root, app_id, &mut bundle, account);
     // 先算缺失再摘无 key 的仓, 顺序反了主 app 缺 key 会被摘除掩盖.
     let missing = missing_download_data(app_id, &bundle);
     // 无 key 的 depot 不进下载面, 免得整包被判加密.
@@ -419,6 +425,7 @@ pub fn add_to_library_with_mode(
         manifest_files_written,
         dlc,
         owned_apps,
+        ticket_backfill,
     })
 }
 

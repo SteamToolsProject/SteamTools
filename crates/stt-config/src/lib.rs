@@ -8,6 +8,7 @@ mod host_toml;
 #[cfg(feature = "lua")]
 mod import_local;
 mod intent;
+mod local_ticket;
 mod snapshot;
 mod tools;
 mod watch;
@@ -49,6 +50,11 @@ pub use import_local::{
 pub use intent::{
     apply_intent, host_toml_write_path, save_host_change, ConfigIntent, CATALOG_MODES, LOG_LEVELS,
     MANIFEST_SOURCES,
+};
+pub use local_ticket::{
+    active_account_id, backfill_local_tickets, hkcu_app_ticket, local_ticket_candidates,
+    local_ticket_map, parse_localconfig_apptickets, registry_ticket_map, BackfillReport,
+    LocalTicket, TicketSource,
 };
 pub use snapshot::{managed_apps, ConfigSnapshot, HostFacts, ToolDetails, ToolView};
 pub use tools::{builtin_manifests, ToolId, ToolManifest, ToolRegistry};
