@@ -15,6 +15,9 @@ pub const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
 /// 允许的 manifest 源名字.
 pub const MANIFEST_SOURCES: &[&str] = &["manifestdex", "opensteamtool", "steamrun", "wudrm"];
 
+/// 允许的 IPC 票据 forge 模式.
+pub const IPC_FORGE_MODES: &[&str] = &["off", "record", "forge"];
+
 pub const CATALOG_MODES: &[&str] = &["disabled", "custom_http", "lua", "community", "mock"];
 
 const MAX_LUA_PATHS: usize = 8;
@@ -33,6 +36,7 @@ pub enum ConfigIntent {
     SetCatalogUrlTemplate(String),
     SetCatalogAutoDlc(bool),
     SetManifestUrl(String),
+    SetIpcForgeMode(String),
     AddLuaPath(String),
     RemoveLuaPath(String),
     /// 重新拉一次清单并覆盖那个 app 的 lua.
@@ -62,6 +66,12 @@ impl ConfigIntent {
         MANIFEST_SOURCES
             .contains(&source)
             .then(|| Self::SetManifestUrl(source.to_owned()))
+    }
+
+    pub fn set_ipc_forge_mode(mode: &str) -> Option<Self> {
+        IPC_FORGE_MODES
+            .contains(&mode)
+            .then(|| Self::SetIpcForgeMode(mode.to_owned()))
     }
 
     pub fn set_catalog_mode(mode: &str) -> Option<Self> {
@@ -157,6 +167,10 @@ impl ConfigIntent {
             Self::SetManifestUrl(source) => {
                 host.manifest.url = source.clone();
                 Ok(format!("manifest.url={source}"))
+            }
+            Self::SetIpcForgeMode(mode) => {
+                host.ticket.ipc_forge_mode = mode.clone();
+                Ok(format!("ticket.ipc_forge_mode={mode}"))
             }
             Self::AddLuaPath(path) => {
                 if !Path::new(path).is_dir() {
@@ -262,6 +276,10 @@ pub fn save_host_change(
             let table = table_at(&mut doc, &["manifest"])?;
             table["url"] = toml_edit::value(source.as_str());
         }
+        ConfigIntent::SetIpcForgeMode(mode) => {
+            let table = table_at(&mut doc, &["ticket"])?;
+            table["ipc_forge_mode"] = toml_edit::value(mode.as_str());
+        }
         // 这些意图不会走到这里.
         ConfigIntent::RefreshApp(_)
         | ConfigIntent::CompleteDlc(_)
@@ -338,6 +356,28 @@ mod tests {
     fn set_manifest_url_refuses_arbitrary_urls() {
         assert!(ConfigIntent::set_manifest_url("wudrm").is_some());
         assert!(ConfigIntent::set_manifest_url("http://evil.test/x").is_none());
+    }
+
+    #[test]
+    fn ipc_forge_mode_takes_known_modes_only() {
+        assert_eq!(
+            ConfigIntent::set_ipc_forge_mode("forge"),
+            Some(ConfigIntent::SetIpcForgeMode("forge".into()))
+        );
+        assert!(ConfigIntent::set_ipc_forge_mode("record").is_some());
+        assert!(ConfigIntent::set_ipc_forge_mode("off").is_some());
+        assert!(ConfigIntent::set_ipc_forge_mode("exploit").is_none());
+    }
+
+    #[test]
+    fn ipc_forge_mode_defaults_to_forge_and_persists() {
+        assert_eq!(HostConfig::default().ticket.ipc_forge_mode, "forge");
+        let root = tempfile::tempdir().unwrap();
+        let state = ConfigState::new();
+        let intent = ConfigIntent::set_ipc_forge_mode("record").unwrap();
+        apply_intent(&state, root.path(), &intent).unwrap();
+        let fresh = HostConfig::load_from_steam_root(root.path()).unwrap();
+        assert_eq!(fresh.ticket.ipc_forge_mode, "record");
     }
 
     #[test]

@@ -771,6 +771,7 @@ fn parse_one(item: &Value) -> Option<ConfigIntent> {
             Some(ConfigIntent::set_catalog_auto_dlc(on))
         }
         "set_manifest_url" => ConfigIntent::set_manifest_url(value),
+        "set_ipc_forge_mode" => ConfigIntent::set_ipc_forge_mode(value),
         "add_lua_path" => ConfigIntent::add_lua_path(value),
         "remove_lua_path" => ConfigIntent::remove_lua_path(value),
         "refresh_app" => ConfigIntent::refresh_app(app_id(item)?),
@@ -941,6 +942,20 @@ mod tests {
         ]}));
         assert!(tick.intents.is_empty());
         assert_eq!(tick.dropped, 4);
+    }
+
+    #[test]
+    fn ipc_forge_mode_intent_is_parsed() {
+        let tick = parse_panel_tick(&json!({"q":[
+            {"kind":"set_ipc_forge_mode","value":"record"}
+        ]}));
+        assert_eq!(
+            tick.intents,
+            vec![ConfigIntent::SetIpcForgeMode("record".into())]
+        );
+        let bad = parse_panel_tick(&json!({"q":[{"kind":"set_ipc_forge_mode","value":"exploit"}]}));
+        assert!(bad.intents.is_empty());
+        assert_eq!(bad.dropped, 1);
     }
 
     #[test]

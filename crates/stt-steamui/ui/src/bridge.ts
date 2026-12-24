@@ -18,6 +18,8 @@ export interface ConfigSnapshot {
   catalog_auto_dlc: boolean;
   manifest_url: string;
   manifest_sources: string[];
+  ipc_forge_mode: string;
+  ipc_forge_modes: string[];
   lua_paths: string[];
   lua_dir: string;
   owned_count: number;
@@ -38,6 +40,7 @@ export type ConfigIntent =
   | { kind: "set_catalog_url_template"; value: string }
   | { kind: "set_catalog_auto_dlc"; on: boolean }
   | { kind: "set_manifest_url"; value: string }
+  | { kind: "set_ipc_forge_mode"; value: string }
   | { kind: "add_lua_path"; value: string }
   | { kind: "remove_lua_path"; value: string }
   | { kind: "refresh_app"; app_id: number }
@@ -73,6 +76,8 @@ export const EMPTY_SNAPSHOT: ConfigSnapshot = {
   catalog_auto_dlc: true,
   manifest_url: "opensteamtool",
   manifest_sources: [],
+  ipc_forge_mode: "forge",
+  ipc_forge_modes: [],
   lua_paths: [],
   lua_dir: "",
   owned_count: 0,

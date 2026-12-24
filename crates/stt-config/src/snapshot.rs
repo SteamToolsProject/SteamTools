@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::intent::{CATALOG_MODES, LOG_LEVELS, MANIFEST_SOURCES};
+use crate::intent::{CATALOG_MODES, IPC_FORGE_MODES, LOG_LEVELS, MANIFEST_SOURCES};
 use crate::tools::ToolId;
 use crate::ConfigState;
 
@@ -50,6 +50,9 @@ pub struct ConfigSnapshot {
     pub catalog_auto_dlc: bool,
     pub manifest_url: String,
     pub manifest_sources: &'static [&'static str],
+    /// IPC 票据 forge 模式: off / record / forge.
+    pub ipc_forge_mode: String,
+    pub ipc_forge_modes: &'static [&'static str],
     /// 额外目录, 默认目录单独放在 lua_dir.
     pub lua_paths: Vec<String>,
     pub lua_dir: String,
@@ -122,6 +125,8 @@ impl ConfigSnapshot {
             catalog_auto_dlc: host.catalog.auto_dlc,
             manifest_url: host.manifest.url,
             manifest_sources: MANIFEST_SOURCES,
+            ipc_forge_mode: host.ticket.ipc_forge_mode,
+            ipc_forge_modes: IPC_FORGE_MODES,
             lua_paths: host.lua.paths,
             lua_dir: ConfigState::default_lua_dir(steam_root)
                 .display()
@@ -272,6 +277,18 @@ mod tests {
         );
         let snap = ConfigSnapshot::from_state(&state, Path::new("C:/steam"), "pipe", "");
         assert!(!snap.catalog_auto_dlc);
+    }
+
+    #[test]
+    fn snapshot_reflects_ipc_forge_mode() {
+        let state = ConfigState::new();
+        let snap = ConfigSnapshot::from_state(&state, Path::new("C:/steam"), "pipe", "");
+        assert_eq!(snap.ipc_forge_mode, "forge");
+        assert_eq!(snap.ipc_forge_modes, ["off", "record", "forge"]);
+
+        state.apply_host(HostConfig::parse_str("[ticket]\nipc_forge_mode = \"record\"\n").unwrap());
+        let snap = ConfigSnapshot::from_state(&state, Path::new("C:/steam"), "pipe", "");
+        assert_eq!(snap.ipc_forge_mode, "record");
     }
 
     #[test]

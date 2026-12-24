@@ -35,7 +35,7 @@ pub struct HostConfig {
 /// 票据 forge 配置.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketSection {
-    /// IPC 票据 forge 模式: off / record / forge. 默认 off.
+    /// IPC 票据 forge 模式: off / record / forge. 默认 forge.
     #[serde(default = "default_ticket_ipc_forge_mode")]
     pub ipc_forge_mode: String,
 }
@@ -49,7 +49,7 @@ impl Default for TicketSection {
 }
 
 fn default_ticket_ipc_forge_mode() -> String {
-    "off".to_owned()
+    "forge".to_owned()
 }
 
 /// 商店网页访问 helper 的受限网络配置.

@@ -49,8 +49,8 @@ pub use import_local::{
     import_local_paths, import_local_texts, managed_lua_paths_for_app, ImportLocalReport,
 };
 pub use intent::{
-    apply_intent, host_toml_write_path, save_host_change, ConfigIntent, CATALOG_MODES, LOG_LEVELS,
-    MANIFEST_SOURCES,
+    apply_intent, host_toml_write_path, save_host_change, ConfigIntent, CATALOG_MODES,
+    IPC_FORGE_MODES, LOG_LEVELS, MANIFEST_SOURCES,
 };
 pub use local_ticket::{
     active_account_id, backfill_local_tickets, hkcu_app_ticket, local_ticket_candidates,
