@@ -2274,24 +2274,16 @@ fn setup_ipc_layer(steam_root: &Path, state: &ConfigState, patterns: &stt_metada
         return;
     }
 
-    // record dump 写 host.log; 字节去敏感由 sink 负责 (这里只透传).
+    // record 摘要 / forge 事件写 host.log; 票字节已在 steamclient 侧脱敏.
     let root = steam_root.to_path_buf();
-    stt_steamclient::ipc_hooks::set_dump_sink(Box::new(move |label, bytes| {
-        let hex: String = bytes
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<Vec<_>>()
-            .join("");
-        append_host_log(
-            &root,
-            &format!("ipc_dump {label} len={} hex={hex}", bytes.len()),
-        );
+    stt_steamclient::ipc_hooks::set_log_sink(Box::new(move |line| {
+        append_host_log(&root, &format!("ipc {line}"));
     }));
 
     // forge 模式喂 donor 票池 + 当前账号; record/off 不喂 (forge 才用).
     if mode == stt_steamclient::ipc_hooks::IpcForgeMode::Forge {
-        let pool = build_donor_pool(steam_root);
         let account = stt_config::active_account_id(steam_root);
+        let pool = build_donor_pool(steam_root, account);
         append_host_log(
             steam_root,
             &format!(
@@ -2308,13 +2300,19 @@ fn setup_ipc_layer(steam_root: &Path, state: &ConfigState, patterns: &stt_metada
 
 /// 构建 donor 票池: localconfig 真票 + HKCU 注册表枚举, 解码成字节.
 ///
-/// 只收够长 (>128 签名区) 的票; 账号过滤在 forge 时做, 这里全收.
-fn build_donor_pool(steam_root: &Path) -> Vec<(stt_core::AppId, Vec<u8>)> {
+/// 只收够长 (>128 签名区) 且票内账号等于当前账号的票. 多账号共用同一 appid
+/// (如 228980) 时, 必须先按账号过滤, 否则 HashMap 会留住别的账号的票.
+fn build_donor_pool(steam_root: &Path, account: Option<u32>) -> Vec<(stt_core::AppId, Vec<u8>)> {
     use std::collections::HashMap;
     let mut pool: HashMap<stt_core::AppId, Vec<u8>> = HashMap::new();
 
     // localconfig 真票优先 (Steam 自存, 最可信).
     for t in stt_config::local_ticket_candidates(steam_root) {
+        if let Some(acc) = account {
+            if t.account_id != acc {
+                continue;
+            }
+        }
         if let Ok(bytes) = stt_platform::decode_ticket_hex(&t.hex) {
             if bytes.len() > 128 {
                 pool.entry(t.app_id).or_insert(bytes);
@@ -2323,9 +2321,20 @@ fn build_donor_pool(steam_root: &Path) -> Vec<(stt_core::AppId, Vec<u8>)> {
     }
     // HKCU 注册表枚举兜底.
     for (app_id, bytes) in stt_platform::enumerate_app_tickets(512) {
-        if bytes.len() > 128 {
-            pool.entry(app_id).or_insert(bytes);
+        if bytes.len() <= 128 {
+            continue;
         }
+        if let Some(acc) = account {
+            // 票内 SteamID 在偏移 8, 低 32 位即账号.
+            if bytes.len() < 16 {
+                continue;
+            }
+            let lo = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+            if lo != acc {
+                continue;
+            }
+        }
+        pool.entry(app_id).or_insert(bytes);
     }
     pool.into_iter().collect()
 }
@@ -3724,6 +3733,55 @@ mod tests {
     fn placeholder_init_empty() {
         let rules = init_placeholder();
         assert_eq!(rules.epoch(), 0);
+    }
+
+    fn fake_ticket_hex(account: u32, fill: u8) -> String {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&u64::from(account).to_le_bytes());
+        bytes.extend_from_slice(&[fill; 34]);
+        bytes.extend_from_slice(&[0xBB; 128]);
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn donor_pool_filters_by_active_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for (acc, entries) in [
+            (
+                999u32,
+                vec![
+                    ("1001", fake_ticket_hex(999, 0x11)),
+                    ("228980", fake_ticket_hex(999, 0x11)),
+                ],
+            ),
+            (
+                555u32,
+                vec![
+                    ("2002", fake_ticket_hex(555, 0x22)),
+                    ("228980", fake_ticket_hex(555, 0x22)),
+                ],
+            ),
+        ] {
+            let dir = root.join("userdata").join(acc.to_string()).join("config");
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut vdf = String::from("\"UserLocalConfigStore\"\n{\n\t\"apptickets\"\n\t{\n");
+            for (app, hex) in entries {
+                vdf.push_str(&format!("\t\t\"{app}\"\t\t\"{hex}\"\n"));
+            }
+            vdf.push_str("\t}\n}\n");
+            std::fs::write(dir.join("localconfig.vdf"), vdf).unwrap();
+        }
+
+        let ids: std::collections::HashMap<_, _> =
+            build_donor_pool(root, Some(555)).into_iter().collect();
+        assert!(ids.contains_key(&2002));
+        assert!(!ids.contains_key(&1001));
+        let t = ids.get(&228980).expect("当前账号的 228980 donor 应保留");
+        let lo = u32::from_le_bytes([t[8], t[9], t[10], t[11]]);
+        assert_eq!(lo, 555, "重复 appid 必须留当前账号的票");
     }
 
     fn test_panel(root: &Path) -> (HostPanel, Receiver<CatalogJob>, Receiver<DlcAuditRequest>) {

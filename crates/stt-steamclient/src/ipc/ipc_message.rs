@@ -8,6 +8,7 @@
 //! 响应:                u8 result (0x0B=OK), <body>
 
 use crate::ipc::ipc_buffer::{ReadView, WriteView};
+use crate::ipc::ipc_table::{INTERFACE_CLIENT_USER, M_GET_APP_OWNERSHIP_TICKET};
 
 pub const COMMAND_INTERFACE_CALL: u8 = 1;
 pub const COMMAND_HANDSHAKE: u8 = 9;
@@ -63,6 +64,67 @@ pub fn parse_ownership_ticket_request(view: &mut ReadView<'_>) -> Option<Ownersh
     })
 }
 
+/// record 模式请求摘要: 只输出长度与协议头字段, 不输出票字节.
+pub fn summarize_record_request(bytes: &[u8]) -> String {
+    let mut line = format!("record_req len={}", bytes.len());
+    let Some(&command) = bytes.first() else {
+        return line;
+    };
+    line.push_str(&format!(" cmd={command}"));
+    if command != COMMAND_INTERFACE_CALL || bytes.len() < 10 {
+        return line;
+    }
+    let interface = bytes[1];
+    let Some(func_hash) = le_u32(bytes, 6) else {
+        return line;
+    };
+    line.push_str(&format!(" iface={interface} func=0x{func_hash:08x}"));
+    if interface == INTERFACE_CLIENT_USER && func_hash == M_GET_APP_OWNERSHIP_TICKET.func_hash {
+        if let (Some(app_id), Some(cb_max)) = (le_u32(bytes, 10), le_i32(bytes, 14)) {
+            line.push_str(&format!(" app={app_id} cbmax={cb_max}"));
+        }
+    }
+    line
+}
+
+/// record 模式响应摘要: 只输出长度/结果/尾部偏移候选, 不输出票字节.
+///
+/// `ret_cand` 取偏移 1 的 u32; `cap_hint` = `len - 21` (result 1 + ret 4 +
+/// pTicket 定长 + 尾部 16); `tail_off` 取末尾 16 字节四个 u32.
+/// 真机空票响应的 `cap_hint` 应等于请求的 cbMaxTicket.
+pub fn summarize_record_response(bytes: &[u8]) -> String {
+    let mut line = format!("record_resp len={}", bytes.len());
+    let Some(&result) = bytes.first() else {
+        return line;
+    };
+    line.push_str(&format!(" result=0x{result:02x}"));
+    let Some(ret) = le_u32(bytes, 1) else {
+        return line;
+    };
+    line.push_str(&format!(" ret_cand={ret}"));
+    if bytes.len() >= 21 {
+        let tail = bytes.len() - 16;
+        let app_off = le_u32(bytes, tail).unwrap_or(0);
+        let steam_off = le_u32(bytes, tail + 4).unwrap_or(0);
+        let sig_off = le_u32(bytes, tail + 8).unwrap_or(0);
+        let sig_size = le_u32(bytes, tail + 12).unwrap_or(0);
+        line.push_str(&format!(
+            " cap_hint={} tail_off=app:{app_off},steam:{steam_off},sig:{sig_off},sigsize:{sig_size}",
+            bytes.len() - 21
+        ));
+    }
+    line
+}
+
+fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn le_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+    le_u32(bytes, offset).map(|v| v as i32)
+}
+
 /// 响应改写结果.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponseRewrite {
@@ -79,45 +141,50 @@ pub enum ResponseRewrite {
 
 /// 把 forge 好的票写进所有权票响应.
 ///
-/// 响应体布局 (OST 语义推得, S3-d 真机取证后定稿):
-///   u32 returnValue (totalSize)
-///   <pTicket 字节>
-///   u32 piAppId, u32 piSteamId, u32 piSignature, u32 pcbSignature
+/// 真机 record 实测 (1903340, cbMaxTicket=1024):
+///   resp len = 1 (result) + 4 (returnValue) + cbMaxTicket (pTicket 定长) + 16 (4 个偏移)
+///   即 1 + 4 + 1024 + 16 = 1045.
+/// 所以 pTicket 在 body 偏移 4 处占 `cb_max_ticket` 字节, 四个偏移字段在
+/// `body_offset + 4 + cb_max_ticket` 的固定尾部, 不是紧跟实际票长.
 ///
-/// `body_offset` 是 pWrite 里响应体起始 (result 字节之后). 只改票区与偏移字段,
-/// 不动 buffer 总长.
+/// `return_value` 是方法返回值 (OST totalSize), forge 票为 `bytes.len() - 4`.
+/// 只改已分配字节, 不增长 buffer.
+#[allow(clippy::too_many_arguments)]
 pub fn write_ownership_ticket_response(
     view: &mut WriteView,
     body_offset: usize,
+    cb_max_ticket: usize,
+    return_value: u32,
     ticket: &[u8],
     app_id_offset: u32,
     steam_id_offset: u32,
     signature_offset: u32,
     signature_size: u32,
 ) -> ResponseRewrite {
-    let mut cur = body_offset;
-    if !view.patch_u32(cur, ticket.len() as u32) {
+    if ticket.len() > cb_max_ticket {
         return ResponseRewrite::Passthrough;
     }
-    cur += 4;
-    let ticket_offset = cur;
-    if !view.patch_bytes(cur, ticket) {
+    let ticket_offset = body_offset + 4;
+    let tail = ticket_offset + cb_max_ticket;
+    if tail + 16 > view.buffer_end() {
         return ResponseRewrite::Passthrough;
     }
-    cur += ticket.len();
-    if !view.patch_u32(cur, app_id_offset) {
+    if !view.patch_u32(body_offset, return_value) {
         return ResponseRewrite::Passthrough;
     }
-    cur += 4;
-    if !view.patch_u32(cur, steam_id_offset) {
+    if !ticket.is_empty() && !view.patch_bytes(ticket_offset, ticket) {
         return ResponseRewrite::Passthrough;
     }
-    cur += 4;
-    if !view.patch_u32(cur, signature_offset) {
+    if !view.patch_u32(tail, app_id_offset) {
         return ResponseRewrite::Passthrough;
     }
-    cur += 4;
-    if !view.patch_u32(cur, signature_size) {
+    if !view.patch_u32(tail + 4, steam_id_offset) {
+        return ResponseRewrite::Passthrough;
+    }
+    if !view.patch_u32(tail + 8, signature_offset) {
+        return ResponseRewrite::Passthrough;
+    }
+    if !view.patch_u32(tail + 12, signature_size) {
         return ResponseRewrite::Passthrough;
     }
     ResponseRewrite::RewrittenTicket {
@@ -206,34 +273,93 @@ mod tests {
 
     #[test]
     fn write_ownership_ticket_response_patches_fields() {
-        let mut buf = FakeBuffer::new(512);
+        // 真机布局: result(1) + ret(4) + pTicket(cbMax=64) + 4 个偏移(16).
+        let mut buf = FakeBuffer::new(128);
         let base = buf.base();
-        let mut view = unsafe { WriteView::from_buffer(base, 512) }.unwrap();
-        let ticket = [0xAAu8; 200];
+        let mut view = unsafe { WriteView::from_buffer(base, 128) }.unwrap();
+        let ticket = [0xAAu8; 40];
         let result = write_ownership_ticket_response(
             &mut view,
-            0, // body 从偏移 0 起
+            0,  // body 从偏移 0 起
+            64, // cbMaxTicket
+            44, // returnValue = totalSize (forge 语义 = bytes.len() - 4)
             &ticket,
-            16,       // app_id_offset
-            8,        // steam_id_offset
-            16 + 200, // signature_offset
-            128,      // signature_size
+            16,      // app_id_offset
+            8,       // steam_id_offset
+            16 + 40, // signature_offset
+            128,     // signature_size
         );
         match result {
             ResponseRewrite::RewrittenTicket {
                 ticket_len,
                 ticket_offset,
             } => {
-                assert_eq!(ticket_len, 200);
+                assert_eq!(ticket_len, 40);
                 assert_eq!(ticket_offset, 4);
             }
             ResponseRewrite::Passthrough => panic!("expected rewritten"),
         }
-        // 校验写入的字节.
-        assert_eq!(buf.read_u32_at(0), 200); // returnValue = ticket len
-        assert_eq!(buf.read_u32_at(4 + 200), 16); // piAppId
-        assert_eq!(buf.read_u32_at(4 + 200 + 4), 8); // piSteamId
-        assert_eq!(buf.read_u32_at(4 + 200 + 8), 16 + 200); // piSignature
-        assert_eq!(buf.read_u32_at(4 + 200 + 12), 128); // pcbSignature
+        assert_eq!(buf.read_u32_at(0), 44);
+        // ticket 区从偏移 4 起只写前 40 字节; 固定尾部偏移在 4 + cbMax.
+        assert_eq!(buf.read_u32_at(4), 0xAAAA_AAAA);
+        assert_eq!(buf.read_u32_at(4 + 40), 0);
+        assert_eq!(buf.read_u32_at(4 + 64), 16);
+        assert_eq!(buf.read_u32_at(4 + 64 + 4), 8);
+        assert_eq!(buf.read_u32_at(4 + 64 + 8), 16 + 40);
+        assert_eq!(buf.read_u32_at(4 + 64 + 12), 128);
+        // 票长超过 cbMaxTicket 拒绝.
+        let big = [0u8; 65];
+        assert_eq!(
+            write_ownership_ticket_response(&mut view, 0, 64, 1, &big, 1, 2, 3, 4),
+            ResponseRewrite::Passthrough
+        );
+    }
+
+    #[test]
+    fn summarize_record_request_reports_ownership_fields() {
+        let mut bytes = vec![COMMAND_INTERFACE_CALL, INTERFACE_CLIENT_USER];
+        bytes.extend_from_slice(&0x11223344u32.to_le_bytes());
+        bytes.extend_from_slice(&M_GET_APP_OWNERSHIP_TICKET.func_hash.to_le_bytes());
+        bytes.extend_from_slice(&1903340u32.to_le_bytes());
+        bytes.extend_from_slice(&(-1i32).to_le_bytes());
+        let line = summarize_record_request(&bytes);
+        assert!(line.contains("len=18"));
+        assert!(line.contains("iface=1"));
+        assert!(line.contains("app=1903340"));
+        assert!(line.contains("cbmax=-1"));
+    }
+
+    #[test]
+    fn summarize_record_response_masks_ticket_bytes() {
+        let ticket = vec![0xAAu8; 32];
+        let mut bytes = vec![0x0Bu8];
+        bytes.extend_from_slice(&(ticket.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&ticket);
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(&128u32.to_le_bytes());
+
+        let line = summarize_record_response(&bytes);
+        assert!(line.contains("len=53"));
+        assert!(line.contains("ret_cand=32"));
+        assert!(line.contains("cap_hint=32"));
+        // 票体全是 0xAA, 摘要里不能出现其 hex.
+        assert!(!line.to_ascii_lowercase().contains("aaaa"));
+        assert!(summarize_record_response(&[]).contains("len=0"));
+        assert!(summarize_record_response(&[0x0B]).contains("len=1"));
+    }
+
+    #[test]
+    fn empty_ticket_response_summary_matches_real_layout() {
+        // 真机空票响应: len = 1 + 4 + cbMax(64) + 16, result=0x0b, 其余全 0.
+        let mut bytes = vec![0u8; 1 + 4 + 64 + 16];
+        bytes[0] = RESULT_OK;
+        let line = summarize_record_response(&bytes);
+        assert!(line.contains("len=85"));
+        assert!(line.contains("result=0x0b"));
+        assert!(line.contains("ret_cand=0"));
+        assert!(line.contains("cap_hint=64"));
+        assert!(line.contains("tail_off=app:0,steam:0,sig:0,sigsize:0"));
     }
 }

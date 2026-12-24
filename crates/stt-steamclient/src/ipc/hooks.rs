@@ -1,7 +1,7 @@
 //! IPCProcessMessage detour: 拦截游戏 IPC, forge 所有权票 + spoof SteamID.
 //!
 //! 三级模式 (配置 `[ticket] ipc_forge_mode`):
-//!   off    — 不装 hook (默认).
+//!   off    — 不装 hook (配置默认 forge, 手动可切 off).
 //!   record — 装 hook, 命中 funcHash 表只记日志不改写, 用于取证响应布局.
 //!   forge  — 装 hook, 命中表后 forge 票写响应 + spoof SteamID.
 //!
@@ -66,13 +66,13 @@ fn mode() -> IpcForgeMode {
     MODE.get().copied().unwrap_or(IpcForgeMode::Off)
 }
 
-/// record dump 接收器: host 注册闭包把字节写进 host.log.
-type DumpSink = Box<dyn Fn(&str, &[u8]) + Send + Sync>;
-static DUMP_SINK: OnceLock<DumpSink> = OnceLock::new();
+/// record/forge 日志行接收器: host 注册闭包把文本写进 host.log.
+type LogSink = Box<dyn Fn(&str) + Send + Sync>;
+static LOG_SINK: OnceLock<LogSink> = OnceLock::new();
 
-/// 注册 dump 接收器; 重复注册忽略.
-pub fn set_dump_sink(sink: DumpSink) {
-    let _ = DUMP_SINK.set(sink);
+/// 注册日志接收器; 重复注册忽略.
+pub fn set_log_sink(sink: LogSink) {
+    let _ = LOG_SINK.set(sink);
 }
 
 /// donor 票池: (app_id, 票字节). host 启动时喂一次.
@@ -97,9 +97,9 @@ fn current_account() -> Option<u32> {
     ACCOUNT.get().copied()
 }
 
-fn emit_dump(label: &str, bytes: &[u8]) {
-    if let Some(sink) = DUMP_SINK.get() {
-        sink(label, bytes);
+fn emit_log(line: &str) {
+    if let Some(sink) = LOG_SINK.get() {
+        sink(line);
     }
 }
 
@@ -280,22 +280,24 @@ unsafe extern "C" fn hk_ipc_process_message(
         return result;
     }
 
-    // record: dump p_read/p_write 原始字节供取证, 不改任何字节.
-    // 上限 512 字节防超大 dump; 偏移游标语义未钉, 只 dump 不解析.
+    // record: 只记长度/头部/尾部偏移候选, 票字节一律不落盘.
     if mode == IpcForgeMode::Record {
-        const DUMP_MAX: usize = 512;
-        let read_bytes = unsafe { crate::ipc::ipc_buffer::dump_buffer_bytes(p_read, DUMP_MAX) };
-        let write_bytes = unsafe { crate::ipc::ipc_buffer::dump_buffer_bytes(p_write, DUMP_MAX) };
-        if !read_bytes.is_empty() || !write_bytes.is_empty() {
-            emit_dump("ipc_record", &read_bytes);
-            emit_dump("ipc_record_w", &write_bytes);
+        const RECORD_MAX: usize = 4096;
+        let read_bytes = unsafe { crate::ipc::ipc_buffer::read_buffer_written(p_read, RECORD_MAX) };
+        let write_bytes =
+            unsafe { crate::ipc::ipc_buffer::read_buffer_written(p_write, RECORD_MAX) };
+        if !read_bytes.is_empty() {
+            emit_log(&ipc_message::summarize_record_request(&read_bytes));
+        }
+        if !write_bytes.is_empty() {
+            emit_log(&ipc_message::summarize_record_response(&write_bytes));
         }
         return result;
     }
 
     // forge 模式: 命中表后改写响应.
     if mode == IpcForgeMode::Forge {
-        unsafe { forge_response(p_read, p_write, result) };
+        unsafe { forge_response(p_read, p_write) };
     }
     result
 }
@@ -304,17 +306,26 @@ unsafe extern "C" fn hk_ipc_process_message(
 ///
 /// 原函数已处理消息, p_read 游标在末尾, p_write 已含原生响应. 这里从头部
 /// 重读请求 (不消费), 命中 GetAppOwnershipTicketExtendedData / GetSteamID 才改.
+/// 注意 `IPCProcessMessage` 返回值是 bool, IPC 结果码在 p_write 首字节.
 ///
 /// # Safety
 /// p_read/p_write 须指向有效 CUtlBuffer; 只改已分配字节, 不增长.
-unsafe fn forge_response(p_read: *mut u8, p_write: *mut u8, result: u8) {
-    if result != RESULT_OK {
-        return; // 原生就失败, 不救.
-    }
+unsafe fn forge_response(p_read: *mut u8, p_write: *mut u8) {
     let methods = match ipc_table::active_methods() {
         Some(m) => m,
         None => return,
     };
+    let write_end = match unsafe { buffer_capacity(p_write) } {
+        Some(n) => n,
+        None => return,
+    };
+    let mut resp_head = match unsafe { ReadView::from_buffer_head(p_write, write_end) } {
+        Some(v) => v,
+        None => return,
+    };
+    if resp_head.read_u8() != Some(RESULT_OK) {
+        return; // 原生 IPC 结果失败, 不救.
+    }
 
     // p_read 数据区总长 = 请求字节数; 从头部重读.
     let read_end = match unsafe { buffer_capacity(p_read) } {
@@ -350,33 +361,99 @@ unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8) {
         Some(r) => r,
         None => return,
     };
-    // cbMaxTicket < 0 表示不限制 (OST 语义); >=0 是 buffer 上限.
-    if req.cb_max_ticket == 0 {
+    emit_log(&format!("ipc_forge_try app={}", req.app_id));
+    // 原生许可透传: Steam 自己会签真票, 不覆盖.
+    if crate::hooks::is_native_owned(req.app_id) {
+        emit_log(&format!(
+            "ipc_forge_skip app={} reason=native_owned",
+            req.app_id
+        ));
+        return;
+    }
+    // 只服务配置内 app, 避免碰无关游戏的票.
+    if !crate::hooks::is_configured(req.app_id) {
+        emit_log(&format!(
+            "ipc_forge_skip app={} reason=unconfigured",
+            req.app_id
+        ));
+        return;
+    }
+    // OST 语义: cbMaxTicket < 0 不处理; 0 没有写入空间.
+    let Ok(cb_max) = usize::try_from(req.cb_max_ticket) else {
+        emit_log(&format!(
+            "ipc_forge_skip app={} reason=cbmax_neg",
+            req.app_id
+        ));
+        return;
+    };
+    if cb_max == 0 {
+        emit_log(&format!(
+            "ipc_forge_skip app={} reason=cbmax_zero",
+            req.app_id
+        ));
         return;
     }
     // 从票池 forge; 账号过滤.
     let forged = match ticket_forge::forge_from_pool(req.app_id, donor_pool(), current_account()) {
         Some(f) => f,
-        None => return,
+        None => {
+            let account = current_account();
+            let pool = donor_pool();
+            let usable = pool
+                .iter()
+                .filter(|(_, b)| ticket_forge::is_usable_donor(b))
+                .count();
+            let same = pool
+                .iter()
+                .filter(|(_, b)| account.is_none_or(|acc| ticket_forge::account_id(b) == Some(acc)))
+                .count();
+            emit_log(&format!(
+                "ipc_forge_skip app={} reason=no_donor pool={} usable={} same={} has_account={}",
+                req.app_id,
+                pool.len(),
+                usable,
+                same,
+                account.is_some()
+            ));
+            return;
+        }
     };
-    // 票超过 cbMaxTicket 上限就放弃 (OST 语义).
-    if req.cb_max_ticket > 0 && forged.bytes.len() as i32 > req.cb_max_ticket {
+    // 票全长 (含 4B AppID) 须放得进 pTicket 定长区.
+    if forged.bytes.len() > cb_max {
+        emit_log(&format!(
+            "ipc_forge_skip app={} reason=too_large",
+            req.app_id
+        ));
         return;
     }
 
     let write_end = match unsafe { buffer_capacity(p_write) } {
         Some(n) => n,
-        None => return,
+        None => {
+            emit_log(&format!(
+                "ipc_forge_skip app={} reason=no_write_capacity",
+                req.app_id
+            ));
+            return;
+        }
     };
     let mut write = match unsafe { WriteView::from_buffer(p_write, write_end) } {
         Some(v) => v,
-        None => return,
+        None => {
+            emit_log(&format!(
+                "ipc_forge_skip app={} reason=no_write_view",
+                req.app_id
+            ));
+            return;
+        }
     };
     // 响应体从 result 字节 (偏移 0) 之后起; result 已是 0x0B, body_offset=1.
     let body_offset = 1;
     let rewrite = ipc_message::write_ownership_ticket_response(
         &mut write,
         body_offset,
+        cb_max,
+        forged.total_size,
         &forged.bytes,
         forged.app_id_offset,
         forged.steam_id_offset,
@@ -386,10 +463,17 @@ unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8) {
     match rewrite {
         ipc_message::ResponseRewrite::RewrittenTicket { ticket_len, .. } => {
             TICKET_REWRITES.fetch_add(1, Ordering::Relaxed);
-            let msg = format!("app={} ticket_len={}", req.app_id, ticket_len);
-            emit_dump("ipc_forge", msg.as_bytes());
+            emit_log(&format!(
+                "ipc_forge app={} ticket_len={}",
+                req.app_id, ticket_len
+            ));
         }
-        ipc_message::ResponseRewrite::Passthrough => {}
+        ipc_message::ResponseRewrite::Passthrough => {
+            emit_log(&format!(
+                "ipc_forge_skip app={} reason=write_passthrough",
+                req.app_id
+            ));
+        }
     }
 }
 
@@ -400,11 +484,15 @@ unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8) {
 /// # Safety
 /// 见 forge_response.
 unsafe fn forge_steamid_response(p_write: *mut u8) {
-    // donor 票里的 SteamID 即当前账号应显示的 SteamID.
-    let (_, bytes) = match donor_pool()
-        .iter()
-        .find(|(_, b)| ticket_forge::is_usable_donor(b))
-    {
+    // donor 票里的 SteamID 即当前账号应显示的 SteamID; 必须同账号.
+    let account = current_account();
+    let (_, bytes) = match donor_pool().iter().find(|(_, b)| {
+        ticket_forge::is_usable_donor(b)
+            && match account {
+                Some(acc) => ticket_forge::account_id(b) == Some(acc),
+                None => true,
+            }
+    }) {
         Some(pair) => pair,
         None => return,
     };
@@ -420,12 +508,23 @@ unsafe fn forge_steamid_response(p_write: *mut u8) {
     if write_end < 9 {
         return;
     }
+    let Some(view) = (unsafe { WriteView::from_buffer(p_write, write_end) }) else {
+        return;
+    };
+    // 原生响应已是同一 SteamID 就透传, 不重复写.
+    let mut cur = [0u8; 8];
+    // # Safety
+    // write_end >= 9, data 指针非空, 读 [1, 9) 合法.
     unsafe {
-        std::ptr::copy_nonoverlapping(
-            steam_id.to_le_bytes().as_ptr(),
-            (*p_write as *const *mut u8).read().add(1),
-            8,
-        );
+        std::ptr::copy_nonoverlapping(view.data_ptr().add(1), cur.as_mut_ptr(), 8);
+    }
+    let original = u64::from_le_bytes(cur);
+    // 原生响应已是同一 SteamID, 或当前 pipe 未登录 (0) 就透传, 不重复写.
+    if original == 0 || original == steam_id {
+        return;
+    }
+    if !view.patch_bytes(1, &steam_id.to_le_bytes()) {
+        return;
     }
     TICKET_REWRITES.fetch_add(1, Ordering::Relaxed);
 }

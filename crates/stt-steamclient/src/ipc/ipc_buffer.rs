@@ -240,13 +240,14 @@ impl WriteView {
     }
 }
 
-/// 从 CUtlBuffer 提取 [0, put) 字节的副本 (record dump 用).
+/// 从 CUtlBuffer 提取 [0, put) 字节的副本 (record 摘要用).
 ///
-/// put 是 m_Put (写偏移); 读 buffer 用 m_Get. 上限 `max` 防超大 dump.
+/// 只给 `ipc_message::summarize_record_*` 做派生统计, 调用方不得把原始字节
+/// 落日志 (票区是敏感数据). 上限 `max` 防超大拷贝.
 ///
 /// # Safety
 /// `buffer` 须指向有效 CUtlBuffer.
-pub unsafe fn dump_buffer_bytes(buffer: *const u8, max: usize) -> Vec<u8> {
+pub unsafe fn read_buffer_written(buffer: *const u8, max: usize) -> Vec<u8> {
     if buffer.is_null() {
         return Vec::new();
     }
@@ -254,7 +255,7 @@ pub unsafe fn dump_buffer_bytes(buffer: *const u8, max: usize) -> Vec<u8> {
     if data.is_null() {
         return Vec::new();
     }
-    // 读 m_Get (请求 buffer 的消费偏移) 和 m_Put (写偏移); dump 取 [0, put).
+    // 读 m_Put (写偏移); dump 取 [0, put).
     let put = unsafe { read_i32(buffer, PUT_OFFSET) }.unwrap_or(0);
     let len = usize::try_from(put).unwrap_or(0).min(max);
     if len == 0 {

@@ -176,7 +176,7 @@ pub fn package_info_stats() -> (u64, Option<u32>) {
     )
 }
 
-fn is_configured(app_id: AppId) -> bool {
+pub(crate) fn is_configured(app_id: AppId) -> bool {
     // 空集合时不取读锁, 热路径快一点.
     if !CONFIGURED_NONEMPTY.load(Ordering::Relaxed) {
         return false;
@@ -190,6 +190,30 @@ fn is_configured(app_id: AppId) -> bool {
                 .contains(&app_id)
         })
         .unwrap_or(false)
+}
+
+/// 原生许可 app 集合: CheckAppOwnership 原始结果 owned 且包数 > 1.
+static NATIVE_OWNED: OnceLock<RwLock<HashSet<AppId>>> = OnceLock::new();
+
+fn native_owned_set() -> &'static RwLock<HashSet<AppId>> {
+    NATIVE_OWNED.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+/// 记一个原生许可 app; IPC forge 对它透传 Steam 原生签票.
+pub fn mark_native_owned(app_id: AppId) {
+    native_owned_set()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(app_id);
+}
+
+/// 该 app 是否有原生许可.
+pub fn is_native_owned(app_id: AppId) -> bool {
+    NATIVE_OWNED.get().is_some_and(|set| {
+        set.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&app_id)
+    })
 }
 
 fn emit_ui(action: UiLicenseAction) {
@@ -422,6 +446,7 @@ unsafe extern "C" fn hk_check_app_ownership(this: *mut c_void, app_id: u32, p_ow
     match decide_ownership_rewrite(true, result != 0, exist) {
         OwnershipRewrite::LeaveOriginal => result,
         OwnershipRewrite::MarkSteamOwned => {
+            mark_native_owned(app_id);
             unsafe {
                 write_u32(
                     p_own,
@@ -786,6 +811,14 @@ mod tests {
             assert!(is_configured(42));
             assert!(!is_configured(99));
         }
+    }
+
+    #[test]
+    fn native_owned_marker_roundtrip() {
+        assert!(!is_native_owned(0x5EED_0001));
+        mark_native_owned(0x5EED_0001);
+        assert!(is_native_owned(0x5EED_0001));
+        assert!(!is_native_owned(0x5EED_0002));
     }
 
     /// 模拟 grow 失败, 返回空指针.

@@ -76,10 +76,10 @@ pub fn forge_ticket(
     if !is_usable_donor(&donor.bytes) {
         return None;
     }
-    // 账号过滤: donor 票内账号须等于当前账号 (若指定).
+    // 账号过滤: donor 票内账号须等于当前账号 (若指定); 0 账号票也拒.
     if let Some(account) = want_account {
         let donor_account = account_id(&donor.bytes)?;
-        if donor_account != 0 && donor_account != account {
+        if donor_account != account {
             return None;
         }
     }
