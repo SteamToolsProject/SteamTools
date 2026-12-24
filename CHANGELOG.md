@@ -5,6 +5,36 @@
 
 ## [Unreleased]
 
+## [v0.2.6] - 2026-12-24
+
+本机真票补全与 IPC 票据 forge: 假入库游戏启动不再 error 54, 配置页可控.
+
+### Added
+
+- **IPC 票据 forge**: hook `steamclient!IPCProcessMessage`, 拦截
+  `IClientUser::GetAppOwnershipTicketExtendedData` 响应, 用本机已登录账号的
+  真票 (localconfig / HKCU) 拼目标 AppID 写回响应, 让 Steam DRM 验签通过;
+  原生许可、配置外 app、无同账号 donor 均透传降级, 默认开启
+  (`[ticket] ipc_forge_mode = "forge"`)
+- **配置页票据模式**: 「数据源 → 票据」三选一 (关闭 / 仅记录 / 启用), 写回
+  `[ticket] ipc_forge_mode` 并注明重启 Steam 生效; 快照新增
+  `ipc_forge_mode` / `ipc_forge_modes`
+- **入库本机真票补全**: 社区源缺票时从本机 `localconfig.vdf` 与 HKCU
+  已有 AppTicket 补主 app 票 (按当前账号过滤, 拒收家庭共享/别账号票)
+- **HKCU 全量票枚举**: `enumerate_app_tickets` 枚举 HKCU 所有带 AppTicket 的
+  app, 供 donor 池与真票补全复用
+
+### Fixed
+
+- **IPC forge 响应布局**: 真机 record 实测 `pTicket` 按 `cbMaxTicket` 定长
+  占位, 四个偏移字段在固定尾部 (`1045 = 1+4+1024+16`), 修正响应写入器
+- **IPC 结果码**: `IPCProcessMessage` 返回值是 bool, 改读 `p_write[0]` 的
+  IPC 结果码, 不再永远跳过 forge
+- **donor 池多账号**: 同 appid (如 228980) 多账号重复时会留住别的账号票;
+  donor 池先按当前账号过滤, GetSteamID spoof 同样限定同账号
+- **record 日志脱敏**: record 模式只写长度/头字段/偏移候选摘要, 不再把票
+  字节 hex 写入 `host.log`
+
 ## [v0.2.5] - 2026-12-15
 
 「添加入库」语义纠正与配置面板改版: 商店按钮先说清数据齐不齐, 已添加页改卡片,
