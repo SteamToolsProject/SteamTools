@@ -3,6 +3,7 @@
 mod download;
 mod hooks;
 mod install;
+mod ipc;
 #[cfg(feature = "download-key")]
 mod key;
 mod layout;
@@ -42,6 +43,7 @@ pub use install::{
     plan_package_install, PackageInstallReport, PackageInstallStatus, PACKAGE_HOOK_SYMBOLS,
     PACKAGE_OPTIONAL_SYMBOLS, PACKAGE_P0_SYMBOLS,
 };
+pub use ipc::{hooks as ipc_hooks, ipc_buffer, ipc_message, ipc_table, ticket_forge};
 #[cfg(feature = "download-key")]
 pub use key::{
     depot_key_hook_stats, is_depot_key_hook_attached, replace_depot_keys,

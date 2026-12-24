@@ -25,9 +25,31 @@ pub struct HostConfig {
     pub store_accel: StoreAccelSection,
     #[serde(default)]
     pub update: UpdateSection,
+    #[serde(default)]
+    pub ticket: TicketSection,
     /// 工具 id 对应是否启用, 缺省走工具默认值.
     #[serde(default)]
     pub tools: ToolsSection,
+}
+
+/// 票据 forge 配置.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketSection {
+    /// IPC 票据 forge 模式: off / record / forge. 默认 off.
+    #[serde(default = "default_ticket_ipc_forge_mode")]
+    pub ipc_forge_mode: String,
+}
+
+impl Default for TicketSection {
+    fn default() -> Self {
+        Self {
+            ipc_forge_mode: default_ticket_ipc_forge_mode(),
+        }
+    }
+}
+
+fn default_ticket_ipc_forge_mode() -> String {
+    "off".to_owned()
 }
 
 /// 商店网页访问 helper 的受限网络配置.

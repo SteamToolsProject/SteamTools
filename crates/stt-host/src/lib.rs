@@ -873,6 +873,7 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
     append_host_log(steam_root, "package=setup begin");
     let package = setup_package_layer(steam_root, &state, &patterns);
     append_host_log(steam_root, "package=setup end");
+    setup_ipc_layer(steam_root, &state, &patterns);
     #[cfg(feature = "download-request-code")]
     manifest_code::spawn_resolver_worker(steam_root, &state);
     let download = plan_download_layer(steam_root, &state, &patterns);
@@ -2260,6 +2261,111 @@ fn setup_package_layer(
     report
 }
 
+/// IPC 票据 forge 层: 读配置定模式, 注册 dump sink, 装 IPCProcessMessage detour.
+///
+/// 模式 off 时不装任何 hook. record 只 dump 不改写; forge 待布局确认后启用.
+fn setup_ipc_layer(steam_root: &Path, state: &ConfigState, patterns: &stt_metadata::PatternStore) {
+    let mode_str = state.host().ticket.ipc_forge_mode.clone();
+    let mode = stt_steamclient::ipc_hooks::IpcForgeMode::parse(&mode_str);
+    stt_steamclient::ipc_hooks::set_ipc_forge_mode(mode);
+
+    if mode == stt_steamclient::ipc_hooks::IpcForgeMode::Off {
+        append_host_log(steam_root, "ipc=off");
+        return;
+    }
+
+    // record dump 写 host.log; 字节去敏感由 sink 负责 (这里只透传).
+    let root = steam_root.to_path_buf();
+    stt_steamclient::ipc_hooks::set_dump_sink(Box::new(move |label, bytes| {
+        let hex: String = bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join("");
+        append_host_log(
+            &root,
+            &format!("ipc_dump {label} len={} hex={hex}", bytes.len()),
+        );
+    }));
+
+    // forge 模式喂 donor 票池 + 当前账号; record/off 不喂 (forge 才用).
+    if mode == stt_steamclient::ipc_hooks::IpcForgeMode::Forge {
+        let pool = build_donor_pool(steam_root);
+        let account = stt_config::active_account_id(steam_root);
+        append_host_log(
+            steam_root,
+            &format!(
+                "ipc=donor pool={} account={}",
+                pool.len(),
+                account.unwrap_or(0)
+            ),
+        );
+        stt_steamclient::ipc_hooks::set_donor_pool(pool, account);
+    }
+
+    try_install_ipc(steam_root, patterns, "begin");
+}
+
+/// 构建 donor 票池: localconfig 真票 + HKCU 注册表枚举, 解码成字节.
+///
+/// 只收够长 (>128 签名区) 的票; 账号过滤在 forge 时做, 这里全收.
+fn build_donor_pool(steam_root: &Path) -> Vec<(stt_core::AppId, Vec<u8>)> {
+    use std::collections::HashMap;
+    let mut pool: HashMap<stt_core::AppId, Vec<u8>> = HashMap::new();
+
+    // localconfig 真票优先 (Steam 自存, 最可信).
+    for t in stt_config::local_ticket_candidates(steam_root) {
+        if let Ok(bytes) = stt_platform::decode_ticket_hex(&t.hex) {
+            if bytes.len() > 128 {
+                pool.entry(t.app_id).or_insert(bytes);
+            }
+        }
+    }
+    // HKCU 注册表枚举兜底.
+    for (app_id, bytes) in stt_platform::enumerate_app_tickets(512) {
+        if bytes.len() > 128 {
+            pool.entry(app_id).or_insert(bytes);
+        }
+    }
+    pool.into_iter().collect()
+}
+
+/// 装 IPCProcessMessage detour (init 与 watch rearm 共用).
+///
+/// steamclient64 晚加载时 init 会 ModuleNotLoaded, watch 周期重试补挂.
+fn try_install_ipc(steam_root: &Path, patterns: &stt_metadata::PatternStore, phase: &str) -> bool {
+    // steamclient SHA 用于查方法表门禁.
+    let sha = match stt_platform::sha256_file(&steam_root.join("steamclient64.dll")) {
+        Ok(h) => h,
+        Err(e) => {
+            append_host_log(steam_root, &format!("ipc=sha err {e}"));
+            return false;
+        }
+    };
+
+    append_host_log(steam_root, &format!("ipc=try_install {phase}"));
+    let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        stt_steamclient::ipc_hooks::try_install_ipc_hooks(patterns, &sha)
+    }));
+    match report {
+        Ok(r) => {
+            append_host_log(steam_root, &r.summary_line());
+            stt_steamclient::ipc_hooks::is_ipc_hook_attached()
+        }
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_owned()
+            };
+            append_host_log(steam_root, &format!("ipc=try_install PANIC {msg}"));
+            false
+        }
+    }
+}
+
 fn download_env_enabled(name: &str) -> bool {
     match std::env::var(name) {
         Ok(value) => {
@@ -3012,6 +3118,9 @@ fn run_watch_loop(
     // steamclient64 常比 host 晚加载; init 时没挂上就在 watch 里补.
     let mut package_rearm_ticks: u32 = 0;
     let mut package_attached_logged = stt_steamclient::is_attached();
+    // IPC hook 同样等 steamclient64 晚加载; record/forge 模式下周期重试.
+    let mut ipc_rearm_ticks: u32 = 0;
+    let mut ipc_attached_logged = stt_steamclient::ipc_hooks::is_ipc_hook_attached();
     let mut last_package_hook_stats = ((0, 0), (0, None));
     let mut last_library_stats = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut library_rearm_ticks: u32 = 0;
@@ -3111,6 +3220,25 @@ fn run_watch_loop(
                         "package=rearm still waiting ({})",
                         report.attach_detail().unwrap_or("not attached")
                     ),
+                );
+            }
+        }
+        // IPC hook 同样等 steamclient64 晚加载; record/forge 模式下周期重试.
+        ipc_rearm_ticks = ipc_rearm_ticks.wrapping_add(1);
+        if !ipc_attached_logged
+            && ipc_rearm_ticks.is_multiple_of(8)
+            && state.host().ticket.ipc_forge_mode != "off"
+        {
+            if try_install_ipc(steam_root, &patterns, "rearm") {
+                ipc_attached_logged = true;
+                append_host_log(
+                    steam_root,
+                    "ipc=hook attached on rearm (steamclient64 became available)",
+                );
+            } else if ipc_rearm_ticks == 8 || ipc_rearm_ticks.is_multiple_of(80) {
+                append_host_log(
+                    steam_root,
+                    "ipc=rearm still waiting (steamclient64 not loaded)",
                 );
             }
         }
