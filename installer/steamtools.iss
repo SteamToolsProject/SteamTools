@@ -21,6 +21,8 @@ AppSupportURL={#APP_URL}
 DefaultDirName={code:GetSteamDir}
 ; 安装位置定死为注册表里的 Steam 根目录, 不让用户改.
 DisableDirPage=yes
+; 不沿用旧安装目录: 旧版可能装到了已废弃的 Steam 根, 必须按本次探测结果覆盖.
+UsePreviousAppDir=no
 ; 卸载器收敛进数据目录, 别污染 Steam 根目录.
 ; 不放 {app}\steamtools\update: 那是自更新工作区, 版本追平后会被整体清理.
 UninstallFilesDir={app}\steamtools
@@ -42,9 +44,10 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-Source: "..\target\release\stbase.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\dwmapi.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\xinput1_4.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\stbase.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
+Source: "..\target\release\dwmapi.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
+Source: "..\target\release\xinput1_4.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
+Source: "..\target\release\dwmapi.dll"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "..\README.md"; DestDir: "{app}\steamtools"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}\steamtools"; Flags: ignoreversion
 
@@ -61,6 +64,9 @@ Type: files; Name: "{app}\stbase.dll.old"
 // 和 W 版快照返回的 WCHAR 缓冲布局对不上, 且 char 数组不能直接转 string.
 var
   SteamFound: string;
+  BestDir: string;
+  BestTime: TFileTime;
+  HasBest: Boolean;
 
 const
   SteamPathKey = 'Software\Valve\Steam';
@@ -97,6 +103,54 @@ begin
   Result := (Dir <> '') and DirExists(Dir) and FileExists(AddBackslash(Dir) + 'steam.exe');
 end;
 
+function IsNewerFileTime(const A, B: TFileTime): Boolean;
+begin
+  if A.dwHighDateTime <> B.dwHighDateTime then
+    Result := A.dwHighDateTime > B.dwHighDateTime
+  else
+    Result := A.dwLowDateTime > B.dwLowDateTime;
+end;
+
+function SteamExeTime(const Dir: string; var T: TFileTime): Boolean;
+var
+  FindRec: TFindRec;
+begin
+  Result := False;
+  if FindFirst(AddBackslash(Dir) + 'steam.exe', FindRec) then
+  begin
+    T := FindRec.LastWriteTime;
+    FindClose(FindRec);
+    Result := True;
+  end;
+end;
+
+// 多个候选根并存时取 steam.exe 最新的那个: 重装 Steam 后旧根可能还在.
+procedure TryCandidate(const Dir: string);
+var
+  T: TFileTime;
+begin
+  if not IsSteamRoot(Dir) then Exit;
+  if not SteamExeTime(Dir, T) then Exit;
+  if (not HasBest) or IsNewerFileTime(T, BestTime) then
+  begin
+    BestDir := Dir;
+    BestTime := T;
+    HasBest := True;
+  end;
+end;
+
+function GetFileSize(const FileName: String): Int64;
+var
+  FindRec: TFindRec;
+begin
+  Result := -1;
+  if FindFirst(FileName, FindRec) then
+  begin
+    Result := (Int64(FindRec.SizeHigh) shl 32) or FindRec.SizeLow;
+    FindClose(FindRec);
+  end;
+end;
+
 // 从单个根键读 SteamPath / InstallPath.
 function ReadSteamPathFromRoot(RootKey: Integer): string;
 var
@@ -110,58 +164,31 @@ begin
 end;
 
 // 多源探测: HKCU → HKLM(32) → HKLM64 → 常见默认路径 (仅当该处确有 steam.exe).
+// 多个候选并存时取 steam.exe 最新的那个, 避免旧根残留把安装器带偏.
 // 未装 Steam / 注册表残留 / 路径损坏时返回空串, 由 InitializeSetup 明确拒绝.
 function ReadSteamPath(): string;
-var
-  Candidate: string;
 begin
-  Result := '';
+  BestDir := '';
+  HasBest := False;
 
-  Candidate := ReadSteamPathFromRoot(HKCU);
-  if IsSteamRoot(Candidate) then
-  begin
-    Result := Candidate;
-    Exit;
-  end;
-
-  Candidate := ReadSteamPathFromRoot(HKLM);
-  if IsSteamRoot(Candidate) then
-  begin
-    Result := Candidate;
-    Exit;
-  end;
-
+  TryCandidate(ReadSteamPathFromRoot(HKCU));
+  TryCandidate(ReadSteamPathFromRoot(HKLM));
   // 64 位系统上部分安装把路径写在非重定向视图.
   if IsWin64 then
-  begin
-    Candidate := ReadSteamPathFromRoot(HKLM64);
-    if IsSteamRoot(Candidate) then
-    begin
-      Result := Candidate;
-      Exit;
-    end;
-  end;
+    TryCandidate(ReadSteamPathFromRoot(HKLM64));
 
   // 注册表缺失但 Steam 装在常见位置时兜底; 仍要求 steam.exe 存在.
-  // (Inno Pascal 不支持函数内 typed const 数组, 逐个写.)
-  Candidate := 'C:\Program Files (x86)\Steam';
-  if IsSteamRoot(Candidate) then
-  begin
-    Result := Candidate;
-    Exit;
-  end;
-  Candidate := 'C:\Program Files\Steam';
-  if IsSteamRoot(Candidate) then
-  begin
-    Result := Candidate;
-    Exit;
-  end;
-  Candidate := 'D:\Steam';
-  if IsSteamRoot(Candidate) then
-  begin
-    Result := Candidate;
-    Exit;
-  end;
+  TryCandidate('C:\Program Files (x86)\Steam');
+  TryCandidate('C:\Program Files\Steam');
+  TryCandidate('D:\Program Files\Steam');
+  TryCandidate('D:\Program Files (x86)\Steam');
+  TryCandidate('E:\Program Files\Steam');
+  TryCandidate('E:\Program Files (x86)\Steam');
+  TryCandidate('C:\Steam');
+  TryCandidate('D:\Steam');
+  TryCandidate('E:\Steam');
+
+  Result := BestDir;
 end;
 
 // 只返回已验证的 Steam 根目录; 找不到时给空串, 绝不臆造路径.
@@ -277,4 +304,28 @@ end;
 function InitializeUninstall(): Boolean;
 begin
   Result := ConfirmSteamNotRunning(True);
+end;
+
+// 装完核对 dwmapi.dll 是否真的换成了安装包里的版本; 被占用时明确提示.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Installed, Bundled: string;
+  InstalledSize, BundledSize: Int64;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    Installed := ExpandConstant('{app}\dwmapi.dll');
+    ExtractTemporaryFile('dwmapi.dll');
+    Bundled := ExpandConstant('{tmp}\dwmapi.dll');
+    InstalledSize := GetFileSize(Installed);
+    BundledSize := GetFileSize(Bundled);
+    if (InstalledSize < 0) or (BundledSize < 0) or (InstalledSize <> BundledSize) then
+      MsgBox(
+        'dwmapi.dll 未能立即替换成功 (可能被占用):' + #13#10 +
+        '  目标: ' + Installed + #13#10 +
+        '  已安装大小: ' + IntToStr(InstalledSize) + #13#10 +
+        '  期望大小: ' + IntToStr(BundledSize) + #13#10#13#10 +
+        '请完全退出 Steam 后重新运行安装器; 若安装器提示重启, 请重启后再启动 Steam。',
+        mbError, MB_OK);
+  end;
 end;
