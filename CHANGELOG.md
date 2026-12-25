@@ -5,6 +5,55 @@
 
 ## [Unreleased]
 
+## [v0.3.0] - 2026-12-25
+
+解锁生态闭环: 成就统计、家庭共享过滤、在线修复、好友播报、云存档、进程注入与 legacy CD Key, 修冷启动配置同步.
+
+### Added
+
+- **成就与统计**: `[stats] enable_api` 决定是否从外部 stats API 解析成就 SteamID;
+  `setStat(appid, "steamid")` 写入规则并参与解析; 本地缓存并解析二进制
+  KeyValues schema, 出站 151 服务作业按 legacy/cloud/stats 分发, 818/819 响应改写
+- **好友 Rich Presence**: `[presence] display = "spacewar" | "none"`, 出站
+  GamesPlayed 广播真实游戏名, 入站 PersonaState 注入缓存条目并改写入站推送
+- **家庭共享**: `[family_share] enabled/appids` 从出站 GamesPlayed 摘除名单内
+  App, 入站停玩/共享占用通知清理条目
+- **在线修复**: 识别 `-onlinefix` / `-realappid` 与 480 伪装, 启动期 CGameID
+  回写真实 AppID (P2P 接口调用后保留 480), 所有权票请求按真实 AppID 分流
+- **云存档**: `[cloud] enabled / mode / library / root` 双模式, `external` 宿主
+  `cloud_redirect.dll`, `native` 内置协议层 (changelist / 上传批次 / 文件上传与
+  提交 / 下载 / 删除 / 配额), 本地 manifest + 内容寻址 blob 仓库与 `127.0.0.1`
+  回环 HTTP 传输
+- **游戏进程注入**: `[inject] enabled / library_x64 / library_x86`, 已配置游戏
+  进程按架构注入一次 (VirtualAllocEx + CreateRemoteThread)
+- **Legacy CD Key**: 新增 Lua 指令 `setlegacycdkey(appid, "KEY")`, 本地覆盖或
+  合成 legacy CD key 并应答 730/785 非 proto 帧
+- **SteamStub 补票与 Denuvo 授权**: `ConfigStoreGetBinary` 拦截 apptickets 读取,
+  缺票按 donor 补票并改写 appid; SteamStub 握手、Denuvo 保护扫描与授权状态
+  持久化闭环; 新增 Lua 指令 `forcedenuvo(appid)`
+- **清单源换源**: `[manifest] failover` (默认开启), 新增 20770407 模板源,
+  请求码失败按顺位换源, 失败源冷却 60s、单次总预算 15s; 配置页同步开关
+- **配置面板**: 新增 stats/cloud/inject 配置项, 云存档后端 `external`/`native`
+  切换与仓库目录输入, 清单源自动换源开关
+
+### Changed
+
+- **网络管线**: 新增共享入站待投递队列、proto 帧与 header 字段读写, 出站/入站
+  hook 统一挂接 consumer 管线
+- **配置兼容**: 兼容读取 fork 的 `opensteamtool.toml` 未知段, 保存时透传
+- **Steam 凭据**: 新增跨进程探测 (进程创建时间、镜像路径、模块列表、Wow64 环境
+  块) 与 HKCU 按 App 的 SteamID 读取
+
+### Fixed
+
+- **冷启动配置同步**: `run_init` 在 `setup_ipc_layer` 之后补调
+  `sync_configured_from_state`, 修复冷启动不应用 stats / legacy key / cloud /
+  inject 配置的问题
+- **云存档启动日志**: `sync_cloud_apps` 提前到 `configure_cloud` 之前,
+  `cloud_native=ready` 带上正确 app 数
+- **detour 测试告警**: 调整 `with_rwx` 与 `HookTransaction` 顺序, 消除新版
+  clippy `items_after_test_module`
+
 ## [v0.2.7] - 2026-12-25
 
 启动失败修复与日志可读性: 加载器不再拖垮 Steam, hook 挂接前验签, 日志降噪.
