@@ -49,6 +49,7 @@ pub struct ConfigSnapshot {
     pub catalog_status: String,
     pub catalog_auto_dlc: bool,
     pub manifest_url: String,
+    pub manifest_failover: bool,
     pub manifest_sources: &'static [&'static str],
     /// IPC 票据 forge 模式: off / record / forge.
     pub ipc_forge_mode: String,
@@ -124,6 +125,7 @@ impl ConfigSnapshot {
             },
             catalog_auto_dlc: host.catalog.auto_dlc,
             manifest_url: host.manifest.url,
+            manifest_failover: host.manifest.failover,
             manifest_sources: MANIFEST_SOURCES,
             ipc_forge_mode: host.ticket.ipc_forge_mode,
             ipc_forge_modes: IPC_FORGE_MODES,

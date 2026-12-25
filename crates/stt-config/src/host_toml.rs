@@ -408,6 +408,8 @@ impl Default for LogSection {
 pub struct ManifestSection {
     #[serde(default = "default_manifest_url")]
     pub url: String,
+    #[serde(default = "default_manifest_failover")]
+    pub failover: bool,
     #[serde(default = "default_timeout_5s")]
     pub timeout_resolve_ms: u32,
     #[serde(default = "default_timeout_5s")]
@@ -422,6 +424,9 @@ fn default_manifest_url() -> String {
     // 旧源已不可用, 用 manifestdex.
     "manifestdex".into()
 }
+fn default_manifest_failover() -> bool {
+    true
+}
 fn default_timeout_5s() -> u32 {
     5000
 }
@@ -433,6 +438,7 @@ impl Default for ManifestSection {
     fn default() -> Self {
         Self {
             url: default_manifest_url(),
+            failover: default_manifest_failover(),
             timeout_resolve_ms: default_timeout_5s(),
             timeout_connect_ms: default_timeout_5s(),
             timeout_send_ms: default_timeout_10s(),
@@ -446,10 +452,11 @@ impl ManifestSection {
         const MAX_TIMEOUT_MS: u32 = 60_000;
         if !matches!(
             self.url.as_str(),
-            "manifestdex" | "opensteamtool" | "steamrun" | "wudrm"
+            "20770407" | "manifestdex" | "opensteamtool" | "steamrun" | "wudrm"
         ) {
             return Err(ConfigError::Invalid(
-                "manifest.url must be manifestdex, opensteamtool, steamrun, or wudrm".into(),
+                "manifest.url must be 20770407, manifestdex, opensteamtool, steamrun, or wudrm"
+                    .into(),
             ));
         }
         let timeouts = [
@@ -583,6 +590,7 @@ mod tests {
         assert_eq!(c.log.level, "debug");
         assert_eq!(c.catalog.mode, CatalogMode::Community);
         assert_eq!(c.manifest.url, "manifestdex");
+        assert!(c.manifest.failover);
         assert_eq!(c.store_accel.egress, StoreAccelEgress::Disabled);
         assert!(c.update.enabled);
         assert_eq!(c.update.channel, "stable");
@@ -641,6 +649,47 @@ paths = ["D:/extra/lua"]
             "[manifest]\nurl = \"steamrun\"\ntimeout_connect_ms = 60001"
         )
         .is_err());
+        assert!(HostConfig::parse_str("[manifest]\nurl = \"20770407\"").is_ok());
+    }
+
+    #[test]
+    fn manifest_failover_toggle_parses() {
+        let off = HostConfig::parse_str("[manifest]\nfailover = false\n").unwrap();
+        assert!(!off.manifest.failover);
+        let on =
+            HostConfig::parse_str("[manifest]\nurl = \"20770407\"\nfailover = true\n").unwrap();
+        assert_eq!(on.manifest.url, "20770407");
+        assert!(on.manifest.failover);
+    }
+
+    /// fork 配置里我们尚未实现的段, 解析时应静默忽略且不改默认值.
+    #[test]
+    fn fork_unknown_sections_are_ignored() {
+        let baseline = HostConfig::parse_str("").unwrap();
+        let sections = [
+            "[stats]\nenable_api = true",
+            "[presence]\ndisplay = \"spacewar\"",
+            "[family_share]\nenabled = false",
+            "[inject]\nenabled = false",
+            "[cloud]\nenabled = false",
+            "[remote]\norder = \"gh-proxy-first\"",
+        ];
+        for section in sections {
+            let config = HostConfig::parse_str(section)
+                .unwrap_or_else(|error| panic!("fork section rejected: {section}: {error}"));
+            assert_eq!(config, baseline, "fork section changed defaults: {section}");
+        }
+    }
+
+    #[test]
+    fn fork_manifest_and_log_fields_parse() {
+        let config = HostConfig::parse_str(
+            "[log]\nlevel = \"info\"\n[manifest]\nurl = \"20770407\"\nfailover = false\n",
+        )
+        .unwrap();
+        assert_eq!(config.log.level, "info");
+        assert_eq!(config.manifest.url, "20770407");
+        assert!(!config.manifest.failover);
     }
 
     #[test]

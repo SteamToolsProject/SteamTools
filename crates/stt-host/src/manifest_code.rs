@@ -1,8 +1,10 @@
 //! request code 解析与有界后台 worker.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use stt_config::{
     ConfigState, LuaHttpClient, LuaHttpErrorKind, LuaHttpMethod, LuaHttpRequest, LuaHttpResponse,
@@ -17,6 +19,10 @@ use stt_steamclient::{
 const QUEUE_CAPACITY: usize = 16;
 const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_LUA_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
+/// 一次取码 (含全部回退) 的总时间预算.
+const RESOLVE_BUDGET_MS: u64 = 15_000;
+/// 失败上游的冷却时间.
+const PROVIDER_COOLDOWN_MS: u64 = 60_000;
 
 pub(super) fn spawn_resolver_worker(steam_root: &Path, state: &ConfigState) {
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
@@ -180,52 +186,68 @@ enum HttpResponseFormat {
     SteamRunJson,
 }
 
-/// 内置源, 末列为必填 User-Agent, 缺失会 403.
-const HTTP_SOURCES: &[(&str, &str, HttpResponseFormat, Option<&str>)] = &[
-    (
-        "manifestdex",
-        "https://manifest.manifestdex.com/{manifest_gid}",
-        HttpResponseFormat::PlainDecimal,
-        Some("ManifestDeX/1.0"),
-    ),
-    (
-        "opensteamtool",
-        "https://manifest.opensteamtool.com/{manifest_gid}",
-        HttpResponseFormat::PlainDecimal,
-        None,
-    ),
-    // 该站 HTTPS 证书不匹配, 只能用明文 HTTP.
-    (
-        "wudrm",
-        "http://gmrc.wudrm.com/manifest/{manifest_gid}",
-        HttpResponseFormat::PlainDecimal,
-        None,
-    ),
-    (
-        "steamrun",
-        "https://manifest.steam.run/api/manifest/{manifest_gid}",
-        HttpResponseFormat::SteamRunJson,
-        None,
-    ),
+/// 内置源, 顺序即回退顺位, 缺 user_agent 会 403.
+struct HttpSource {
+    name: &'static str,
+    url_template: &'static str,
+    format: HttpResponseFormat,
+    user_agent: Option<&'static str>,
+}
+
+const HTTP_SOURCES: &[HttpSource] = &[
+    HttpSource {
+        name: "20770407",
+        url_template: "https://20770407.xyz/manifest/{depot_id}/{manifest_gid}",
+        format: HttpResponseFormat::PlainDecimal,
+        user_agent: None,
+    },
+    HttpSource {
+        name: "manifestdex",
+        url_template: "https://manifest.manifestdex.com/{manifest_gid}",
+        format: HttpResponseFormat::PlainDecimal,
+        user_agent: Some("ManifestDeX/1.0"),
+    },
+    HttpSource {
+        name: "wudrm",
+        url_template: "http://gmrc.wudrm.com/manifest/{manifest_gid}",
+        format: HttpResponseFormat::PlainDecimal,
+        user_agent: None,
+    },
+    HttpSource {
+        name: "steamrun",
+        url_template: "https://manifest.steam.run/api/manifest/{manifest_gid}",
+        format: HttpResponseFormat::SteamRunJson,
+        user_agent: None,
+    },
+    HttpSource {
+        name: "opensteamtool",
+        url_template: "https://manifest.opensteamtool.com/{manifest_gid}",
+        format: HttpResponseFormat::PlainDecimal,
+        user_agent: None,
+    },
 ];
 
 struct HttpManifestProvider {
     id: String,
+    /// 冷却表键, 非内置源为空.
+    health_key: &'static str,
     url_template: String,
     format: HttpResponseFormat,
     user_agent: Option<String>,
+    needs_depot: bool,
     options: stt_platform::WinHttpGetOptions,
 }
 
 impl HttpManifestProvider {
     fn from_named(id: &str, config: &ManifestSection) -> Option<Self> {
-        let (name, template, format, user_agent) =
-            HTTP_SOURCES.iter().copied().find(|(n, _, _, _)| *n == id)?;
+        let source = HTTP_SOURCES.iter().find(|source| source.name == id)?;
         Some(Self {
-            id: name.to_owned(),
-            url_template: template.to_owned(),
-            format,
-            user_agent: user_agent.map(str::to_owned),
+            id: source.name.to_owned(),
+            health_key: source.name,
+            url_template: source.url_template.to_owned(),
+            format: source.format,
+            user_agent: source.user_agent.map(str::to_owned),
+            needs_depot: source.url_template.contains("{depot_id}"),
             options: stt_platform::WinHttpGetOptions {
                 timeouts: timeouts(config),
                 max_body_bytes: MAX_HTTP_RESPONSE_BYTES,
@@ -241,8 +263,14 @@ impl HttpManifestProvider {
         user_agent: Option<&str>,
         options: stt_platform::WinHttpGetOptions,
     ) -> Self {
+        let health_key = HTTP_SOURCES
+            .iter()
+            .find(|source| source.name == id)
+            .map_or("", |source| source.name);
         Self {
             id: id.to_owned(),
+            health_key,
+            needs_depot: url_template.contains("{depot_id}"),
             url_template,
             format,
             user_agent: user_agent.map(str::to_owned),
@@ -250,19 +278,41 @@ impl HttpManifestProvider {
         }
     }
 
-    fn try_fetch(&self, request: ManifestCodeRequest) -> ManifestCodeProviderResult {
-        if self.url_template.is_empty() {
-            return Err(ManifestCodeFailureKind::Unavailable);
+    fn build_url(&self, request: ManifestCodeRequest) -> Option<String> {
+        if self.needs_depot && request.depot_id.is_none() {
+            return None;
         }
-        let url = self
+        if self.url_template.is_empty() {
+            return None;
+        }
+        let mut url = self
             .url_template
             .replace("{manifest_gid}", &request.manifest_gid.to_string());
+        if let Some(depot_id) = request.depot_id {
+            url = url.replace("{depot_id}", &depot_id.to_string());
+        }
+        Some(url)
+    }
+
+    #[cfg(test)]
+    fn try_fetch(&self, request: ManifestCodeRequest) -> ManifestCodeProviderResult {
+        self.try_fetch_with_timeouts(request, self.options.timeouts)
+    }
+
+    fn try_fetch_with_timeouts(
+        &self,
+        request: ManifestCodeRequest,
+        timeouts: stt_platform::WinHttpTimeouts,
+    ) -> ManifestCodeProviderResult {
+        let Some(url) = self.build_url(request) else {
+            return Ok(None);
+        };
         let mut headers = Vec::with_capacity(usize::from(self.user_agent.is_some()));
         if let Some(user_agent) = &self.user_agent {
             headers.push(("User-Agent".to_owned(), user_agent.clone()));
         }
         let options = stt_platform::WinHttpRequestOptions {
-            timeouts: self.options.timeouts,
+            timeouts,
             max_request_body_bytes: 0,
             max_response_body_bytes: self.options.max_body_bytes,
         };
@@ -281,30 +331,151 @@ impl HttpManifestProvider {
     }
 }
 
-/// 配置源优先, 失败回退其余内置源. hit_index 记最近命中供日志显示.
+#[derive(Default)]
+struct ProviderHealth {
+    dead_until: Option<Instant>,
+    ok_seq: u64,
+}
+
+/// 跨请求共享的失败冷却表, 键是内置源名.
+#[derive(Default)]
+struct HealthTracker {
+    entries: HashMap<&'static str, ProviderHealth>,
+    last_preferred: Option<&'static str>,
+    last_failover: Option<bool>,
+}
+
+impl HealthTracker {
+    /// 配置变更时清掉不再可信的冷却结论.
+    fn sync(&mut self, preferred: Option<&'static str>, failover: bool) {
+        if self.last_failover != Some(failover) {
+            self.last_failover = Some(failover);
+            for entry in self.entries.values_mut() {
+                entry.dead_until = None;
+            }
+        }
+        if self.last_preferred != preferred {
+            self.last_preferred = preferred;
+            if let Some(name) = preferred {
+                let entry = self.entries.entry(name).or_default();
+                entry.dead_until = None;
+                entry.ok_seq += 1;
+            }
+        }
+    }
+
+    fn is_cooling_down(&self, name: &str, now: Instant) -> bool {
+        self.entries
+            .get(name)
+            .and_then(|entry| entry.dead_until)
+            .is_some_and(|dead| dead > now)
+    }
+
+    fn ok_seq(&self, name: &str) -> u64 {
+        self.entries.get(name).map_or(0, |entry| entry.ok_seq)
+    }
+
+    fn mark_failed(&mut self, name: &'static str, seq: u64, now: Instant) {
+        let entry = self.entries.entry(name).or_default();
+        // 采样后已有成功到达, 这次失败描述的是过期状态.
+        if entry.ok_seq != seq {
+            return;
+        }
+        entry.dead_until = Some(now + Duration::from_millis(PROVIDER_COOLDOWN_MS));
+    }
+
+    fn record_success(&mut self, name: &'static str) {
+        let entry = self.entries.entry(name).or_default();
+        entry.ok_seq += 1;
+        entry.dead_until = None;
+    }
+}
+
+fn global_health() -> Arc<Mutex<HealthTracker>> {
+    static HEALTH: OnceLock<Arc<Mutex<HealthTracker>>> = OnceLock::new();
+    Arc::clone(HEALTH.get_or_init(|| Arc::new(Mutex::new(HealthTracker::default()))))
+}
+
+fn lock_health(health: &Mutex<HealthTracker>) -> std::sync::MutexGuard<'_, HealthTracker> {
+    health
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn clamp_timeouts(
+    base: stt_platform::WinHttpTimeouts,
+    budget_ms: u128,
+) -> stt_platform::WinHttpTimeouts {
+    let cap = |value: u32| -> u32 {
+        let budget = u32::try_from(budget_ms).unwrap_or(u32::MAX);
+        value.min(budget).max(1)
+    };
+    stt_platform::WinHttpTimeouts {
+        resolve_ms: cap(base.resolve_ms),
+        connect_ms: cap(base.connect_ms),
+        send_ms: cap(base.send_ms),
+        receive_ms: cap(base.receive_ms),
+    }
+}
+
+/// 配置源优先, 失败按顺位回退; 冷却中的源跳过, 全程共享时间预算.
 struct HttpManifestChain {
     providers: Vec<HttpManifestProvider>,
-    hit_index: std::sync::atomic::AtomicUsize,
+    hit_index: AtomicUsize,
+    health: Arc<Mutex<HealthTracker>>,
 }
 
 impl HttpManifestChain {
     fn for_config(config: &ManifestSection) -> Self {
-        let preferred = config.url.as_str();
+        Self::for_config_with_health(config, global_health())
+    }
+
+    fn for_config_with_health(config: &ManifestSection, health: Arc<Mutex<HealthTracker>>) -> Self {
+        let preferred = HTTP_SOURCES
+            .iter()
+            .find(|source| source.name == config.url)
+            .map(|source| source.name);
         let mut providers = Vec::with_capacity(HTTP_SOURCES.len());
-        if let Some(first) = HttpManifestProvider::from_named(preferred, config) {
-            providers.push(first);
+        if let Some(source) =
+            preferred.and_then(|name| HttpManifestProvider::from_named(name, config))
+        {
+            providers.push(source);
         }
-        for (name, _, _, _) in HTTP_SOURCES {
-            if *name == preferred {
-                continue;
-            }
-            if let Some(provider) = HttpManifestProvider::from_named(name, config) {
-                providers.push(provider);
+        if config.failover {
+            for source in HTTP_SOURCES {
+                if Some(source.name) == preferred {
+                    continue;
+                }
+                if let Some(provider) = HttpManifestProvider::from_named(source.name, config) {
+                    providers.push(provider);
+                }
             }
         }
+        lock_health(&health).sync(preferred, config.failover);
         Self {
             providers,
-            hit_index: std::sync::atomic::AtomicUsize::new(0),
+            hit_index: AtomicUsize::new(0),
+            health,
+        }
+    }
+
+    #[cfg(test)]
+    fn provider_ids(&self) -> Vec<&str> {
+        self.providers
+            .iter()
+            .map(|provider| provider.id.as_str())
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn from_providers_for_test(
+        providers: Vec<HttpManifestProvider>,
+        health: Arc<Mutex<HealthTracker>>,
+    ) -> Self {
+        Self {
+            providers,
+            hit_index: AtomicUsize::new(0),
+            health,
         }
     }
 }
@@ -313,7 +484,7 @@ impl ManifestCodeProvider for HttpManifestChain {
     fn id(&self) -> &str {
         let index = self
             .hit_index
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .min(self.providers.len().saturating_sub(1));
         self.providers
             .get(index)
@@ -322,16 +493,42 @@ impl ManifestCodeProvider for HttpManifestChain {
     }
 
     fn resolve(&self, request: ManifestCodeRequest) -> ManifestCodeProviderResult {
+        if self.providers.is_empty() {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + Duration::from_millis(RESOLVE_BUDGET_MS);
         let mut last_error = ManifestCodeFailureKind::Unavailable;
         for (index, provider) in self.providers.iter().enumerate() {
-            match provider.try_fetch(request) {
+            if provider.needs_depot && request.depot_id.is_none() {
+                continue;
+            }
+            let now = Instant::now();
+            if lock_health(&self.health).is_cooling_down(provider.id.as_str(), now) {
+                continue;
+            }
+            let remaining_ms = deadline.saturating_duration_since(now).as_millis();
+            if remaining_ms == 0 {
+                break;
+            }
+            let seq = lock_health(&self.health).ok_seq(provider.health_key);
+            let timeouts = clamp_timeouts(provider.options.timeouts, remaining_ms);
+            match provider.try_fetch_with_timeouts(request, timeouts) {
                 Ok(Some(code)) => {
-                    self.hit_index
-                        .store(index, std::sync::atomic::Ordering::Relaxed);
+                    lock_health(&self.health).record_success(provider.health_key);
+                    self.hit_index.store(index, Ordering::Relaxed);
                     return Ok(Some(code));
                 }
                 Ok(None) => {}
-                Err(error) => last_error = error,
+                Err(error) => {
+                    if !provider.health_key.is_empty() {
+                        lock_health(&self.health).mark_failed(
+                            provider.health_key,
+                            seq,
+                            Instant::now(),
+                        );
+                    }
+                    last_error = error;
+                }
             }
         }
         Err(last_error)
@@ -560,7 +757,7 @@ mod tests {
 
         assert_eq!(provider.try_fetch(request()), Ok(Some(456)));
         server.join().unwrap();
-        assert_eq!(HTTP_SOURCES[0].0, "manifestdex");
+        assert_eq!(HTTP_SOURCES[0].name, "20770407");
     }
 
     #[test]
@@ -585,5 +782,168 @@ function fetch_manifest_code(gid) return "789" end
         assert_eq!(resolution.trace.len(), 2);
         assert_eq!(resolution.trace[0].stage, ManifestCodeStage::LuaExtended);
         assert_eq!(resolution.trace[1].stage, ManifestCodeStage::LuaBasic);
+    }
+
+    #[test]
+    fn builtin_sources_match_failover_order() {
+        let names: Vec<_> = HTTP_SOURCES.iter().map(|source| source.name).collect();
+        assert_eq!(
+            names,
+            [
+                "20770407",
+                "manifestdex",
+                "wudrm",
+                "steamrun",
+                "opensteamtool"
+            ]
+        );
+    }
+
+    #[test]
+    fn depot_source_builds_path_and_skips_without_depot() {
+        let provider = HttpManifestProvider::from_named("20770407", &ManifestSection::default())
+            .expect("20770407 source");
+        let with_depot = ManifestCodeRequest {
+            app_id: Some(10),
+            depot_id: Some(20),
+            manifest_gid: 30,
+        };
+        assert_eq!(
+            provider.build_url(with_depot).as_deref(),
+            Some("https://20770407.xyz/manifest/20/30")
+        );
+        let without_depot = ManifestCodeRequest {
+            app_id: Some(10),
+            depot_id: None,
+            manifest_gid: 30,
+        };
+        assert_eq!(provider.build_url(without_depot), None);
+    }
+
+    #[test]
+    fn failover_disabled_keeps_only_preferred_source() {
+        let config = ManifestSection {
+            url: "wudrm".into(),
+            failover: false,
+            ..ManifestSection::default()
+        };
+        let health = Arc::new(Mutex::new(HealthTracker::default()));
+        let chain = HttpManifestChain::for_config_with_health(&config, health);
+        assert_eq!(chain.provider_ids(), ["wudrm"]);
+    }
+
+    #[test]
+    fn failover_order_starts_at_preferred_then_table_order() {
+        let config = ManifestSection {
+            url: "wudrm".into(),
+            ..ManifestSection::default()
+        };
+        let health = Arc::new(Mutex::new(HealthTracker::default()));
+        let chain = HttpManifestChain::for_config_with_health(&config, health);
+        assert_eq!(
+            chain.provider_ids(),
+            [
+                "wudrm",
+                "20770407",
+                "manifestdex",
+                "steamrun",
+                "opensteamtool"
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_provider_cools_down_and_success_clears_it() {
+        let mut tracker = HealthTracker::default();
+        let now = Instant::now();
+        let seq = tracker.ok_seq("20770407");
+        tracker.mark_failed("20770407", seq, now);
+        assert!(tracker.is_cooling_down("20770407", now + Duration::from_secs(59)));
+        assert!(!tracker.is_cooling_down("20770407", now + Duration::from_secs(61)));
+        // 采样后已有成功, 过期失败不再写入冷却.
+        tracker.record_success("20770407");
+        tracker.mark_failed("20770407", seq, now);
+        assert!(!tracker.is_cooling_down("20770407", now));
+    }
+
+    #[test]
+    fn toggle_and_preferred_switch_clear_cooldown() {
+        let mut tracker = HealthTracker::default();
+        let now = Instant::now();
+        tracker.sync(Some("manifestdex"), true);
+        let seq = tracker.ok_seq("manifestdex");
+        tracker.mark_failed("manifestdex", seq, now);
+        assert!(tracker.is_cooling_down("manifestdex", now));
+        tracker.sync(Some("manifestdex"), false);
+        assert!(!tracker.is_cooling_down("manifestdex", now));
+
+        let seq = tracker.ok_seq("wudrm");
+        tracker.mark_failed("wudrm", seq, now);
+        tracker.sync(Some("wudrm"), false);
+        assert!(!tracker.is_cooling_down("wudrm", now));
+    }
+
+    #[test]
+    fn timeout_budget_is_clamped_to_remaining_ms() {
+        let base = stt_platform::WinHttpTimeouts::default();
+        let clamped = clamp_timeouts(base, 120);
+        assert_eq!(clamped.resolve_ms, 120);
+        assert_eq!(clamped.connect_ms, 120);
+        assert_eq!(clamped.send_ms, 120);
+        assert_eq!(clamped.receive_ms, 120);
+        let floor = clamp_timeouts(base, 0);
+        assert_eq!(floor.send_ms, 1);
+    }
+
+    #[test]
+    fn chain_fails_over_to_next_source_and_cools_failed_one() {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_port = first.local_addr().unwrap().port();
+        let first_server = std::thread::spawn(move || {
+            let (mut stream, _) = first.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_port = second.local_addr().unwrap().port();
+        let second_server = std::thread::spawn(move || {
+            let (mut stream, _) = second.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n456")
+                .unwrap();
+        });
+        let options = stt_platform::WinHttpGetOptions {
+            timeouts: stt_platform::WinHttpTimeouts::default(),
+            max_body_bytes: 16,
+        };
+        let providers = vec![
+            HttpManifestProvider::new_for_test(
+                "20770407",
+                format!("http://127.0.0.1:{first_port}/{{manifest_gid}}"),
+                HttpResponseFormat::PlainDecimal,
+                None,
+                options,
+            ),
+            HttpManifestProvider::new_for_test(
+                "manifestdex",
+                format!("http://127.0.0.1:{second_port}/{{manifest_gid}}"),
+                HttpResponseFormat::PlainDecimal,
+                None,
+                options,
+            ),
+        ];
+        let health = Arc::new(Mutex::new(HealthTracker::default()));
+        let chain = HttpManifestChain::from_providers_for_test(providers, Arc::clone(&health));
+
+        assert_eq!(chain.resolve(request()), Ok(Some(456)));
+        assert_eq!(chain.id(), "manifestdex");
+        assert!(lock_health(&health).is_cooling_down("20770407", Instant::now()));
+        first_server.join().unwrap();
+        second_server.join().unwrap();
     }
 }

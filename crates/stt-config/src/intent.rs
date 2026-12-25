@@ -13,7 +13,13 @@ use crate::ConfigState;
 pub const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
 
 /// 允许的 manifest 源名字.
-pub const MANIFEST_SOURCES: &[&str] = &["manifestdex", "opensteamtool", "steamrun", "wudrm"];
+pub const MANIFEST_SOURCES: &[&str] = &[
+    "20770407",
+    "manifestdex",
+    "opensteamtool",
+    "steamrun",
+    "wudrm",
+];
 
 /// 允许的 IPC 票据 forge 模式.
 pub const IPC_FORGE_MODES: &[&str] = &["off", "record", "forge"];
@@ -36,6 +42,7 @@ pub enum ConfigIntent {
     SetCatalogUrlTemplate(String),
     SetCatalogAutoDlc(bool),
     SetManifestUrl(String),
+    SetManifestFailover(bool),
     SetIpcForgeMode(String),
     AddLuaPath(String),
     RemoveLuaPath(String),
@@ -66,6 +73,10 @@ impl ConfigIntent {
         MANIFEST_SOURCES
             .contains(&source)
             .then(|| Self::SetManifestUrl(source.to_owned()))
+    }
+
+    pub fn set_manifest_failover(on: bool) -> Self {
+        Self::SetManifestFailover(on)
     }
 
     pub fn set_ipc_forge_mode(mode: &str) -> Option<Self> {
@@ -167,6 +178,10 @@ impl ConfigIntent {
             Self::SetManifestUrl(source) => {
                 host.manifest.url = source.clone();
                 Ok(format!("manifest.url={source}"))
+            }
+            Self::SetManifestFailover(on) => {
+                host.manifest.failover = *on;
+                Ok(format!("manifest.failover={on}"))
             }
             Self::SetIpcForgeMode(mode) => {
                 host.ticket.ipc_forge_mode = mode.clone();
@@ -276,6 +291,10 @@ pub fn save_host_change(
             let table = table_at(&mut doc, &["manifest"])?;
             table["url"] = toml_edit::value(source.as_str());
         }
+        ConfigIntent::SetManifestFailover(on) => {
+            let table = table_at(&mut doc, &["manifest"])?;
+            table["failover"] = toml_edit::value(*on);
+        }
         ConfigIntent::SetIpcForgeMode(mode) => {
             let table = table_at(&mut doc, &["ticket"])?;
             table["ipc_forge_mode"] = toml_edit::value(mode.as_str());
@@ -339,6 +358,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_toml::LEGACY_TOML_NAME;
 
     #[test]
     fn set_tool_takes_known_ids_only() {
@@ -355,7 +375,47 @@ mod tests {
     #[test]
     fn set_manifest_url_refuses_arbitrary_urls() {
         assert!(ConfigIntent::set_manifest_url("wudrm").is_some());
+        assert!(ConfigIntent::set_manifest_url("20770407").is_some());
         assert!(ConfigIntent::set_manifest_url("http://evil.test/x").is_none());
+    }
+
+    #[test]
+    fn manifest_failover_persists() {
+        let root = tempfile::tempdir().unwrap();
+        let state = ConfigState::new();
+        let intent = ConfigIntent::set_manifest_failover(false);
+        apply_intent(&state, root.path(), &intent).unwrap();
+        let fresh = HostConfig::load_from_steam_root(root.path()).unwrap();
+        assert!(!fresh.manifest.failover);
+        assert!(!state.host().manifest.failover);
+    }
+
+    /// 旧 opensteamtool.toml 里的 fork 键与未知段落在定点保存后仍保留.
+    #[test]
+    fn legacy_fork_config_keeps_unknown_sections() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(LEGACY_TOML_NAME);
+        std::fs::write(
+            &path,
+            "[manifest]\nurl = \"20770407\"\n\n[family_share]\nenabled = false\n\n[presence]\ndisplay = \"spacewar\"\n",
+        )
+        .unwrap();
+        let state = ConfigState::new();
+        state.load_host_from_steam_root(root.path()).unwrap();
+        assert_eq!(state.host().manifest.url, "20770407");
+
+        apply_intent(
+            &state,
+            root.path(),
+            &ConfigIntent::set_manifest_failover(true),
+        )
+        .unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[family_share]"), "{text}");
+        assert!(text.contains("[presence]"), "{text}");
+        assert!(text.contains("failover = true"), "{text}");
+        assert!(!root.path().join(HOST_TOML_NAME).exists());
     }
 
     #[test]
