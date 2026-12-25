@@ -776,6 +776,23 @@ fn parse_one(item: &Value) -> Option<ConfigIntent> {
             Some(ConfigIntent::set_manifest_failover(on))
         }
         "set_ipc_forge_mode" => ConfigIntent::set_ipc_forge_mode(value),
+        "set_stats_enable_api" => {
+            let on = item.get("on")?.as_bool()?;
+            Some(ConfigIntent::set_stats_enable_api(on))
+        }
+        "set_cloud_enabled" => {
+            let on = item.get("on")?.as_bool()?;
+            Some(ConfigIntent::set_cloud_enabled(on))
+        }
+        "set_cloud_mode" => ConfigIntent::set_cloud_mode(value),
+        "set_cloud_library" => ConfigIntent::set_cloud_library(value),
+        "set_cloud_root" => ConfigIntent::set_cloud_root(value),
+        "set_inject_enabled" => {
+            let on = item.get("on")?.as_bool()?;
+            Some(ConfigIntent::set_inject_enabled(on))
+        }
+        "set_inject_library_x64" => ConfigIntent::set_inject_library_x64(value),
+        "set_inject_library_x86" => ConfigIntent::set_inject_library_x86(value),
         "add_lua_path" => ConfigIntent::add_lua_path(value),
         "remove_lua_path" => ConfigIntent::remove_lua_path(value),
         "refresh_app" => ConfigIntent::refresh_app(app_id(item)?),
@@ -960,6 +977,45 @@ mod tests {
         let bad = parse_panel_tick(&json!({"q":[{"kind":"set_ipc_forge_mode","value":"exploit"}]}));
         assert!(bad.intents.is_empty());
         assert_eq!(bad.dropped, 1);
+    }
+
+    #[test]
+    fn ecosystem_intents_are_parsed() {
+        let tick = parse_panel_tick(&json!({"q":[
+            {"kind":"set_stats_enable_api","on":false},
+            {"kind":"set_cloud_enabled","on":true},
+            {"kind":"set_cloud_mode","value":"native"},
+            {"kind":"set_cloud_library","value":"cr/cloud_redirect.dll"},
+            {"kind":"set_cloud_root","value":"steamtools/saves"},
+            {"kind":"set_inject_enabled","on":true},
+            {"kind":"set_inject_library_x64","value":"mods/x64.dll"},
+            {"kind":"set_inject_library_x86","value":"mods/x86.dll"}
+        ]}));
+        assert_eq!(
+            tick.intents,
+            vec![
+                ConfigIntent::SetStatsEnableApi(false),
+                ConfigIntent::SetCloudEnabled(true),
+                ConfigIntent::SetCloudMode("native".into()),
+                ConfigIntent::SetCloudLibrary("cr/cloud_redirect.dll".into()),
+                ConfigIntent::SetCloudRoot("steamtools/saves".into()),
+                ConfigIntent::SetInjectEnabled(true),
+                ConfigIntent::SetInjectLibraryX64("mods/x64.dll".into()),
+                ConfigIntent::SetInjectLibraryX86("mods/x86.dll".into()),
+            ]
+        );
+        assert_eq!(tick.dropped, 0);
+        let bad = parse_panel_tick(&json!({"q":[{"kind":"set_cloud_library","value":""}]}));
+        assert!(bad.intents.is_empty());
+        assert_eq!(bad.dropped, 1);
+        let bad_mode = parse_panel_tick(&json!({"q":[{"kind":"set_cloud_mode","value":"ftp"}]}));
+        assert_eq!(bad_mode.dropped, 1);
+        // 空 root 表示恢复默认目录, 允许清空.
+        let cleared = parse_panel_tick(&json!({"q":[{"kind":"set_cloud_root","value":""}]}));
+        assert_eq!(
+            cleared.intents,
+            vec![ConfigIntent::SetCloudRoot(String::new())]
+        );
     }
 
     #[test]

@@ -21,6 +21,15 @@ export interface ConfigSnapshot {
   manifest_sources: string[];
   ipc_forge_mode: string;
   ipc_forge_modes: string[];
+  stats_enable_api: boolean;
+  cloud_enabled: boolean;
+  cloud_mode: string;
+  cloud_modes: string[];
+  cloud_library: string;
+  cloud_root: string;
+  inject_enabled: boolean;
+  inject_library_x64: string;
+  inject_library_x86: string;
   lua_paths: string[];
   lua_dir: string;
   owned_count: number;
@@ -43,6 +52,14 @@ export type ConfigIntent =
   | { kind: "set_manifest_url"; value: string }
   | { kind: "set_manifest_failover"; on: boolean }
   | { kind: "set_ipc_forge_mode"; value: string }
+  | { kind: "set_stats_enable_api"; on: boolean }
+  | { kind: "set_cloud_enabled"; on: boolean }
+  | { kind: "set_cloud_mode"; value: string }
+  | { kind: "set_cloud_library"; value: string }
+  | { kind: "set_cloud_root"; value: string }
+  | { kind: "set_inject_enabled"; on: boolean }
+  | { kind: "set_inject_library_x64"; value: string }
+  | { kind: "set_inject_library_x86"; value: string }
   | { kind: "add_lua_path"; value: string }
   | { kind: "remove_lua_path"; value: string }
   | { kind: "refresh_app"; app_id: number }
@@ -81,6 +98,15 @@ export const EMPTY_SNAPSHOT: ConfigSnapshot = {
   manifest_sources: [],
   ipc_forge_mode: "forge",
   ipc_forge_modes: [],
+  stats_enable_api: true,
+  cloud_enabled: false,
+  cloud_mode: "external",
+  cloud_modes: [],
+  cloud_library: "cloud_redirect.dll",
+  cloud_root: "",
+  inject_enabled: false,
+  inject_library_x64: "",
+  inject_library_x86: "",
   lua_paths: [],
   lua_dir: "",
   owned_count: 0,
