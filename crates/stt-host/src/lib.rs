@@ -2391,6 +2391,12 @@ fn setup_ipc_layer(steam_root: &Path, state: &ConfigState, patterns: &stt_metada
         }
     }
 
+    // onlinefix 启动 hook: 缺 pattern 时按符号跳过, 不阻挡 IPC 安装.
+    if mode == stt_steamclient::ipc_hooks::IpcForgeMode::Forge {
+        let report = stt_steamclient::try_install_onlinefix_hooks(patterns);
+        append_host_log(steam_root, &report.summary_line());
+    }
+
     append_host_log(steam_root, "ipc=try_install begin");
     let report = try_install_ipc(steam_root, patterns);
     append_host_log(steam_root, &report.summary_line());
@@ -3238,6 +3244,7 @@ fn run_watch_loop(
     // IPC hook 同样等 steamclient64 晚加载; record/forge 模式下周期重试.
     let mut ipc_rearm_ticks: u32 = 0;
     let mut ipc_attached_logged = stt_steamclient::ipc_hooks::is_ipc_hook_attached();
+    let mut onlinefix_ready_logged = stt_steamclient::is_onlinefix_hook_ready();
     let mut last_package_hook_stats = ((0, 0), (0, None));
     let mut last_library_stats = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut last_stats_log_at = Instant::now();
@@ -3357,6 +3364,20 @@ fn run_watch_loop(
             && state.host().ticket.ipc_forge_mode != "off"
         {
             let report = try_install_ipc(steam_root, &patterns);
+            if !onlinefix_ready_logged
+                && matches!(
+                    stt_steamclient::ipc_hooks::IpcForgeMode::parse(
+                        &state.host().ticket.ipc_forge_mode
+                    ),
+                    stt_steamclient::ipc_hooks::IpcForgeMode::Forge
+                )
+            {
+                let fix_report = stt_steamclient::try_install_onlinefix_hooks(&patterns);
+                if fix_report.is_complete() {
+                    onlinefix_ready_logged = true;
+                    append_host_log(steam_root, "onlinefix=ready on rearm");
+                }
+            }
             if stt_steamclient::ipc_hooks::is_ipc_hook_attached() {
                 ipc_attached_logged = true;
                 append_host_log(
