@@ -22,6 +22,7 @@ fn main() {
         ("XInputOrdinal103", 103),
         ("XInputOrdinal104", 104),
         ("XInputOrdinal108", 108),
+        ("XInputOrdinal109", 109),
     ];
 
     let mut def = String::from("LIBRARY \"xinput1_4\"\nEXPORTS\n");

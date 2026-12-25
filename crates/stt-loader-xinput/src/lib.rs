@@ -54,6 +54,7 @@ struct RealXInput {
     o103: *mut core::ffi::c_void,
     o104: *mut core::ffi::c_void,
     o108: *mut core::ffi::c_void,
+    o109: *mut core::ffi::c_void,
 }
 
 // 只初始化一次, 之后只读, 可跨线程共享.
@@ -75,6 +76,7 @@ fn empty_real() -> RealXInput {
         o103: core::ptr::null_mut(),
         o104: core::ptr::null_mut(),
         o108: core::ptr::null_mut(),
+        o109: core::ptr::null_mut(),
     }
 }
 
@@ -118,6 +120,7 @@ fn load_real_xinput() -> RealXInput {
             o103: GetProcAddress(module, 103 as *const u8),
             o104: GetProcAddress(module, 104 as *const u8),
             o108: GetProcAddress(module, 108 as *const u8),
+            o109: GetProcAddress(module, 109 as *const u8),
         }
     }
 }
@@ -189,6 +192,23 @@ fn append_loader_log(steam_root: &Path, fields: &str) {
     }
 }
 
+/// 新宿主加载失败时, 用上次保留的 .old 顶回去并重试.
+fn restore_old_over_broken_host(steam_root: &Path) -> bool {
+    let host = steam_root.join(HOST_DLL);
+    let old = steam_root.join(HOST_OLD);
+    if !old.is_file() {
+        return false;
+    }
+    if host.exists() {
+        let bad = steam_root.join(format!("{HOST_DLL}.bad"));
+        let _ = fs::remove_file(&bad);
+        if fs::rename(&host, &bad).is_err() {
+            return false;
+        }
+    }
+    fs::rename(&old, &host).is_ok()
+}
+
 // 只在 steam.exe 里加载宿主; 宿主失败也放行, 绝不让代理加载失败拖垮 Steam.
 unsafe fn load_host_if_steam() {
     let Some(exe) = module_path_w(core::ptr::null_mut()) else {
@@ -204,13 +224,20 @@ unsafe fn load_host_if_steam() {
     let restored = restore_host_if_missing(&root);
     let host = root.join(HOST_DLL);
     let wide = wide_z(&host);
-    let loaded = !LoadLibraryW(wide.as_ptr()).is_null();
-    let win_err = if loaded { 0 } else { GetLastError() };
+    let mut loaded = !LoadLibraryW(wide.as_ptr()).is_null();
+    let mut win_err = if loaded { 0 } else { GetLastError() };
+    let mut restored_note = restored;
+    if !loaded && restore_old_over_broken_host(&root) {
+        loaded = !LoadLibraryW(wide.as_ptr()).is_null();
+        win_err = if loaded { 0 } else { GetLastError() };
+        restored_note = "old_over_broken";
+    }
     append_loader_log(
         &root,
         &format!(
-            "event=host_load ok={} restored={restored} win_err={win_err} host_present={} old_present={} new_present={}",
+            "event=host_load ok={} restored={restored_note} loader_version={} win_err={win_err} host_present={} old_present={} new_present={}",
             u8::from(loaded),
+            env!("CARGO_PKG_VERSION"),
             u8::from(host.is_file()),
             u8::from(root.join(HOST_OLD).is_file()),
             u8::from(root.join(HOST_NEW).is_file()),
@@ -368,6 +395,23 @@ pub unsafe extern "system" fn XInputOrdinal108(
     f(a1, a2, a3, a4, a5)
 }
 
+#[no_mangle]
+pub unsafe extern "system" fn XInputOrdinal109(
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> u32 {
+    let p = real().o109;
+    if p.is_null() {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    let f: unsafe extern "system" fn(usize, usize, usize, usize, usize) -> u32 =
+        core::mem::transmute(p);
+    f(a1, a2, a3, a4, a5)
+}
+
 const DLL_PROCESS_ATTACH: u32 = 1;
 
 // 由系统加载器调用, 不是 Rust 侧直接调.
@@ -424,6 +468,20 @@ mod tests {
         fs::write(root.join(HOST_OLD), b"old").unwrap();
         assert_eq!(restore_host_if_missing(&root), "none");
         assert_eq!(fs::read(root.join(HOST_DLL)).unwrap(), b"cur");
+    }
+
+    #[test]
+    fn broken_host_falls_back_to_old_backup() {
+        let root = temp_dir("broken");
+        fs::write(root.join(HOST_DLL), b"bad").unwrap();
+        fs::write(root.join(HOST_OLD), b"old").unwrap();
+        assert!(restore_old_over_broken_host(&root));
+        assert_eq!(fs::read(root.join(HOST_DLL)).unwrap(), b"old");
+        assert_eq!(
+            fs::read(root.join(format!("{HOST_DLL}.bad"))).unwrap(),
+            b"bad"
+        );
+        let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root);
     }
 }

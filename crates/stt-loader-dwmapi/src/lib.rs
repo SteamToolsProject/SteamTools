@@ -32,8 +32,11 @@ extern "system" {
 }
 
 type DwmFn = unsafe extern "system" fn(usize, usize, usize, usize, usize) -> i32;
+type DwmRawFn = unsafe extern "system" fn(usize, usize, usize, usize, usize) -> usize;
 
 struct RealDwm {
+    dll_can_unload_now: Option<DwmFn>,
+    dll_get_class_object: Option<DwmFn>,
     attach_mil: Option<DwmFn>,
     def_window_proc: Option<DwmFn>,
     detach_mil: Option<DwmFn>,
@@ -62,9 +65,20 @@ struct RealDwm {
     set_window_attribute: Option<DwmFn>,
     show_contact: Option<DwmFn>,
     tether_contact: Option<DwmFn>,
+    tether_text_contact: Option<DwmFn>,
     transition_owned_window: Option<DwmFn>,
     unregister_thumbnail: Option<DwmFn>,
     update_thumbnail_properties: Option<DwmFn>,
+    dwmp_allocate_security_descriptor: Option<DwmRawFn>,
+    dwmp_dx_get_window_shared_surface: Option<DwmRawFn>,
+    dwmp_dx_update_window_shared_surface: Option<DwmRawFn>,
+    dwmp_dxgi_is_thread_desktop_composited: Option<DwmRawFn>,
+    dwmp_enable_dda_support: Option<DwmRawFn>,
+    dwmp_free_security_descriptor: Option<DwmRawFn>,
+    dwmp_get_colorization_parameters: Option<DwmRawFn>,
+    dwmp_render_flick: Option<DwmRawFn>,
+    dwmp_set_colorization_parameters: Option<DwmRawFn>,
+    dwmp_update_proxy_window_for_capture: Option<DwmRawFn>,
 }
 
 // 只初始化一次, 之后只读, 可跨线程共享.
@@ -73,6 +87,8 @@ unsafe impl Sync for RealDwm {}
 
 fn empty_real() -> RealDwm {
     RealDwm {
+        dll_can_unload_now: None,
+        dll_get_class_object: None,
         attach_mil: None,
         def_window_proc: None,
         detach_mil: None,
@@ -101,13 +117,24 @@ fn empty_real() -> RealDwm {
         set_window_attribute: None,
         show_contact: None,
         tether_contact: None,
+        tether_text_contact: None,
         transition_owned_window: None,
         unregister_thumbnail: None,
         update_thumbnail_properties: None,
+        dwmp_allocate_security_descriptor: None,
+        dwmp_dx_get_window_shared_surface: None,
+        dwmp_dx_update_window_shared_surface: None,
+        dwmp_dxgi_is_thread_desktop_composited: None,
+        dwmp_enable_dda_support: None,
+        dwmp_free_security_descriptor: None,
+        dwmp_get_colorization_parameters: None,
+        dwmp_render_flick: None,
+        dwmp_set_colorization_parameters: None,
+        dwmp_update_proxy_window_for_capture: None,
     }
 }
 
-unsafe fn proc_opt(module: *mut c_void, name: &std::ffi::CStr) -> Option<DwmFn> {
+unsafe fn proc_opt<T: Copy>(module: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     let p = GetProcAddress(module, name.as_ptr().cast());
     if p.is_null() {
         None
@@ -133,6 +160,8 @@ fn load_real_dwm() -> RealDwm {
         }
 
         RealDwm {
+            dll_can_unload_now: proc_opt(module, c"DllCanUnloadNow"),
+            dll_get_class_object: proc_opt(module, c"DllGetClassObject"),
             attach_mil: proc_opt(module, c"DwmAttachMilContent"),
             def_window_proc: proc_opt(module, c"DwmDefWindowProc"),
             detach_mil: proc_opt(module, c"DwmDetachMilContent"),
@@ -161,9 +190,29 @@ fn load_real_dwm() -> RealDwm {
             set_window_attribute: proc_opt(module, c"DwmSetWindowAttribute"),
             show_contact: proc_opt(module, c"DwmShowContact"),
             tether_contact: proc_opt(module, c"DwmTetherContact"),
+            tether_text_contact: proc_opt(module, c"DwmTetherTextContact"),
             transition_owned_window: proc_opt(module, c"DwmTransitionOwnedWindow"),
             unregister_thumbnail: proc_opt(module, c"DwmUnregisterThumbnail"),
             update_thumbnail_properties: proc_opt(module, c"DwmUpdateThumbnailProperties"),
+            dwmp_allocate_security_descriptor: proc_opt(module, c"DwmpAllocateSecurityDescriptor"),
+            dwmp_dx_get_window_shared_surface: proc_opt(module, c"DwmpDxGetWindowSharedSurface"),
+            dwmp_dx_update_window_shared_surface: proc_opt(
+                module,
+                c"DwmpDxUpdateWindowSharedSurface",
+            ),
+            dwmp_dxgi_is_thread_desktop_composited: proc_opt(
+                module,
+                c"DwmpDxgiIsThreadDesktopComposited",
+            ),
+            dwmp_enable_dda_support: proc_opt(module, c"DwmpEnableDDASupport"),
+            dwmp_free_security_descriptor: proc_opt(module, c"DwmpFreeSecurityDescriptor"),
+            dwmp_get_colorization_parameters: proc_opt(module, c"DwmpGetColorizationParameters"),
+            dwmp_render_flick: proc_opt(module, c"DwmpRenderFlick"),
+            dwmp_set_colorization_parameters: proc_opt(module, c"DwmpSetColorizationParameters"),
+            dwmp_update_proxy_window_for_capture: proc_opt(
+                module,
+                c"DwmpUpdateProxyWindowForCapture",
+            ),
         }
     }
 }
@@ -213,6 +262,41 @@ macro_rules! dwm_stub {
     };
 }
 
+macro_rules! dwm_stub5 {
+    ($name:ident, $field:ident) => {
+        #[no_mangle]
+        pub unsafe extern "system" fn $name(
+            a: usize,
+            b: usize,
+            c: usize,
+            d: usize,
+            e: usize,
+        ) -> i32 {
+            call(real().$field, [a, b, c, d, e])
+        }
+    };
+}
+
+macro_rules! dwm_stub5_raw {
+    ($name:ident, $field:ident) => {
+        #[no_mangle]
+        pub unsafe extern "system" fn $name(
+            a: usize,
+            b: usize,
+            c: usize,
+            d: usize,
+            e: usize,
+        ) -> usize {
+            match real().$field {
+                Some(f) => f(a, b, c, d, e),
+                None => E_FAIL as u32 as usize,
+            }
+        }
+    };
+}
+
+dwm_stub!(DllCanUnloadNow, dll_can_unload_now);
+dwm_stub!(DllGetClassObject, dll_get_class_object, rclsid, riid, ppv);
 dwm_stub!(DwmAttachMilContent, attach_mil, hwnd);
 dwm_stub!(DwmDetachMilContent, detach_mil, hwnd);
 dwm_stub!(DwmEnableBlurBehindWindow, enable_blur_behind, hwnd, p);
@@ -339,6 +423,38 @@ dwm_stub!(
     thumb,
     props
 );
+dwm_stub5!(DwmTetherTextContact, tether_text_contact);
+dwm_stub5_raw!(
+    DwmpAllocateSecurityDescriptor,
+    dwmp_allocate_security_descriptor
+);
+dwm_stub5_raw!(
+    DwmpDxGetWindowSharedSurface,
+    dwmp_dx_get_window_shared_surface
+);
+dwm_stub5_raw!(
+    DwmpDxUpdateWindowSharedSurface,
+    dwmp_dx_update_window_shared_surface
+);
+dwm_stub5_raw!(
+    DwmpDxgiIsThreadDesktopComposited,
+    dwmp_dxgi_is_thread_desktop_composited
+);
+dwm_stub5_raw!(DwmpEnableDDASupport, dwmp_enable_dda_support);
+dwm_stub5_raw!(DwmpFreeSecurityDescriptor, dwmp_free_security_descriptor);
+dwm_stub5_raw!(
+    DwmpGetColorizationParameters,
+    dwmp_get_colorization_parameters
+);
+dwm_stub5_raw!(DwmpRenderFlick, dwmp_render_flick);
+dwm_stub5_raw!(
+    DwmpSetColorizationParameters,
+    dwmp_set_colorization_parameters
+);
+dwm_stub5_raw!(
+    DwmpUpdateProxyWindowForCapture,
+    dwmp_update_proxy_window_for_capture
+);
 
 // DwmDefWindowProc 返回 BOOL, 缺实现时返回 0 (未处理).
 #[no_mangle]
@@ -417,6 +533,23 @@ fn append_loader_log(steam_root: &Path, fields: &str) {
     }
 }
 
+/// 新宿主加载失败时, 用上次保留的 .old 顶回去并重试.
+fn restore_old_over_broken_host(steam_root: &Path) -> bool {
+    let host = steam_root.join(HOST_DLL);
+    let old = steam_root.join(HOST_OLD);
+    if !old.is_file() {
+        return false;
+    }
+    if host.exists() {
+        let bad = steam_root.join(format!("{HOST_DLL}.bad"));
+        let _ = fs::remove_file(&bad);
+        if fs::rename(&host, &bad).is_err() {
+            return false;
+        }
+    }
+    fs::rename(&old, &host).is_ok()
+}
+
 // 只在 steam.exe 里加载宿主; 宿主失败也放行, 绝不让代理加载失败拖垮 Steam.
 unsafe fn load_host_if_steam() {
     let Some(exe) = module_path_w(core::ptr::null_mut()) else {
@@ -432,13 +565,20 @@ unsafe fn load_host_if_steam() {
     let restored = restore_host_if_missing(&root);
     let host = root.join(HOST_DLL);
     let wide = wide_z(&host);
-    let loaded = !LoadLibraryW(wide.as_ptr()).is_null();
-    let win_err = if loaded { 0 } else { GetLastError() };
+    let mut loaded = !LoadLibraryW(wide.as_ptr()).is_null();
+    let mut win_err = if loaded { 0 } else { GetLastError() };
+    let mut restored_note = restored;
+    if !loaded && restore_old_over_broken_host(&root) {
+        loaded = !LoadLibraryW(wide.as_ptr()).is_null();
+        win_err = if loaded { 0 } else { GetLastError() };
+        restored_note = "old_over_broken";
+    }
     append_loader_log(
         &root,
         &format!(
-            "event=host_load ok={} restored={restored} win_err={win_err} host_present={} old_present={} new_present={}",
+            "event=host_load ok={} restored={restored_note} loader_version={} win_err={win_err} host_present={} old_present={} new_present={}",
             u8::from(loaded),
+            env!("CARGO_PKG_VERSION"),
             u8::from(host.is_file()),
             u8::from(root.join(HOST_OLD).is_file()),
             u8::from(root.join(HOST_NEW).is_file()),
@@ -500,6 +640,20 @@ mod tests {
         fs::write(root.join(HOST_OLD), b"old").unwrap();
         assert_eq!(restore_host_if_missing(&root), "none");
         assert_eq!(fs::read(root.join(HOST_DLL)).unwrap(), b"cur");
+    }
+
+    #[test]
+    fn broken_host_falls_back_to_old_backup() {
+        let root = temp_dir("broken");
+        fs::write(root.join(HOST_DLL), b"bad").unwrap();
+        fs::write(root.join(HOST_OLD), b"old").unwrap();
+        assert!(restore_old_over_broken_host(&root));
+        assert_eq!(fs::read(root.join(HOST_DLL)).unwrap(), b"old");
+        assert_eq!(
+            fs::read(root.join(format!("{HOST_DLL}.bad"))).unwrap(),
+            b"bad"
+        );
+        let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root);
     }
 

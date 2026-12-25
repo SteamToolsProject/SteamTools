@@ -6,6 +6,8 @@ fn main() {
     }
 
     let named: &[(&str, u16)] = &[
+        ("DllCanUnloadNow", 111),
+        ("DllGetClassObject", 115),
         ("DwmAttachMilContent", 116),
         ("DwmDefWindowProc", 117),
         ("DwmDetachMilContent", 118),
@@ -34,9 +36,20 @@ fn main() {
         ("DwmSetWindowAttribute", 197),
         ("DwmShowContact", 198),
         ("DwmTetherContact", 199),
+        ("DwmTetherTextContact", 156),
         ("DwmTransitionOwnedWindow", 200),
         ("DwmUnregisterThumbnail", 201),
         ("DwmUpdateThumbnailProperties", 202),
+        ("DwmpAllocateSecurityDescriptor", 136),
+        ("DwmpDxGetWindowSharedSurface", 100),
+        ("DwmpDxUpdateWindowSharedSurface", 101),
+        ("DwmpDxgiIsThreadDesktopComposited", 128),
+        ("DwmpEnableDDASupport", 143),
+        ("DwmpFreeSecurityDescriptor", 137),
+        ("DwmpGetColorizationParameters", 127),
+        ("DwmpRenderFlick", 135),
+        ("DwmpSetColorizationParameters", 131),
+        ("DwmpUpdateProxyWindowForCapture", 183),
     ];
 
     let mut def = String::from("LIBRARY \"dwmapi\"\nEXPORTS\n");
