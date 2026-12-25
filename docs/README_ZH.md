@@ -119,7 +119,7 @@ clash_fallback = "127.0.0.1:7890"   # 可选：仅允许 loopback，本地候选
 display = "spacewar"      # spacewar: 好友侧播报真实游戏名; none: 保留 Steam 原生上报
 
 [family_share]
-enabled = false           # 出站 GamesPlayed 里摘掉列出的 AppID
+enabled = false           # 出站 GamesPlayed 摘掉列出的 AppID, 并清理共享占用/停玩通知
 appids = []               # 普通 AppID 列表, 例如 [1234567]
 
 [update]

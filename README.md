@@ -118,7 +118,7 @@ clash_fallback = "127.0.0.1:7890"   # optional; loopback only, at most one retry
 display = "spacewar"      # spacewar: broadcast real game name; none: keep native GamesPlayed
 
 [family_share]
-enabled = false           # omit listed AppIDs from outbound GamesPlayed
+enabled = false           # omit listed AppIDs from outbound GamesPlayed and clear shared-lock notices
 appids = []               # plain AppIDs, e.g. [1234567]
 
 [update]
