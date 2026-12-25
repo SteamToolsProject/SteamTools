@@ -27,6 +27,8 @@ pub struct CatalogBundle {
     pub etickets: HashMap<AppId, String>,
     /// 社区 lua `setStat` 的 SteamID 十进制字符串.
     pub steam_ids: HashMap<AppId, String>,
+    /// Lua `forcedenuvo(appid)` 手动指定按 Denuvo 处理.
+    pub forced_denuvo: HashSet<AppId>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -37,6 +39,7 @@ pub struct AppRules {
     access_tokens: HashMap<AppId, u64>,
     manifest_overrides: HashMap<DepotId, ManifestOverride>,
     purchase_time: HashMap<AppId, u32>,
+    forced_denuvo: HashSet<AppId>,
     /// 有实质变更时递增.
     epoch: u64,
 }
@@ -82,6 +85,7 @@ impl AppRules {
         }
         changed |= self.access_tokens.remove(&app_id).is_some();
         changed |= self.purchase_time.remove(&app_id).is_some();
+        changed |= self.forced_denuvo.remove(&app_id);
         if changed {
             self.bump();
         }
@@ -177,6 +181,14 @@ impl AppRules {
         self.purchase_time.get(&app_id).copied()
     }
 
+    pub fn is_forced_denuvo(&self, app_id: AppId) -> bool {
+        self.forced_denuvo.contains(&app_id)
+    }
+
+    pub fn forced_denuvo_iter(&self) -> impl Iterator<Item = AppId> + '_ {
+        self.forced_denuvo.iter().copied()
+    }
+
     /// 合并目录结果; 相同数据尽量不重复 bump.
     pub fn apply_catalog_bundle(&mut self, bundle: &CatalogBundle) {
         let mut changed = false;
@@ -213,6 +225,9 @@ impl AppRules {
                 self.purchase_time.insert(app, t);
                 changed = true;
             }
+        }
+        for &app in &bundle.forced_denuvo {
+            changed |= self.forced_denuvo.insert(app);
         }
 
         if changed {
@@ -293,5 +308,17 @@ mod tests {
         rules.apply_catalog_bundle(&bundle);
 
         assert!(rules.app_has_depot_key(42));
+    }
+
+    #[test]
+    fn forced_denuvo_survives_bundle_merge_and_removal() {
+        let mut rules = AppRules::new();
+        let mut bundle = CatalogBundle::default();
+        bundle.apps.push(42);
+        bundle.forced_denuvo.insert(42);
+        rules.apply_catalog_bundle(&bundle);
+        assert!(rules.is_forced_denuvo(42));
+        rules.remove_app(42);
+        assert!(!rules.is_forced_denuvo(42));
     }
 }

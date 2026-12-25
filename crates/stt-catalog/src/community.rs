@@ -791,6 +791,9 @@ fn reconcile_metadata_bundles(app_id: AppId, bundles: Vec<CatalogBundle>) -> (Ca
         for (k, v) in &bundle.steam_ids {
             merged.steam_ids.entry(*k).or_insert_with(|| v.clone());
         }
+        merged
+            .forced_denuvo
+            .extend(bundle.forced_denuvo.iter().copied());
         if let Some(flag) = bundle.requires_token {
             token_flags.push(flag);
         }
@@ -1033,6 +1036,7 @@ fn ensure_ticket_apps_declared(bundle: &mut CatalogBundle) {
         .keys()
         .chain(bundle.etickets.keys())
         .chain(bundle.steam_ids.keys())
+        .chain(bundle.forced_denuvo.iter())
     {
         if app_id != 0 && !bundle.apps.contains(&app_id) {
             bundle.apps.push(app_id);

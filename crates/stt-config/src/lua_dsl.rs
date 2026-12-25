@@ -219,6 +219,21 @@ fn eval_lua_to_bundle_inner(
         set_global_aliases(&lua, &["setstat", "setStat", "SetStat"], f)?;
     }
 
+    // 手动指定该 app 按 Denuvo 处理, 跳过保护扫描.
+    {
+        let b = Arc::clone(&bundle);
+        let f = lua
+            .create_function(move |_, app_id: u32| {
+                if app_id == 0 {
+                    return Err(mlua::Error::external("forcedenuvo: invalid appid"));
+                }
+                lock_bundle(&b).forced_denuvo.insert(app_id);
+                Ok(())
+            })
+            .map_err(lua_err)?;
+        set_global_aliases(&lua, &["forcedenuvo", "forceDenuvo", "ForceDenuvo"], f)?;
+    }
+
     lua.load(source)
         .exec()
         .map_err(|e| ConfigError::Lua(e.to_string()))?;
@@ -346,5 +361,14 @@ setAppEticket(4000000011, "11223344")
         apply_lua_chunk(&mut AppRules::new(), src).unwrap();
         let got = stt_platform::read_eticket(APP).unwrap();
         assert_eq!(got, vec![0x11, 0x22, 0x33, 0x44]);
+    }
+
+    #[test]
+    fn force_denuvo_marks_app_in_rules() {
+        let mut rules = AppRules::new();
+        apply_lua_chunk(&mut rules, "addappid(3321460)\nforcedenuvo(3321460)\n").unwrap();
+        assert!(rules.is_forced_denuvo(3321460));
+        assert!(!rules.is_forced_denuvo(3321461));
+        assert!(eval_lua_to_bundle("forcedenuvo(0)").is_err());
     }
 }

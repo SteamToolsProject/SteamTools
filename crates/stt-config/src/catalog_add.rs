@@ -212,6 +212,11 @@ pub fn format_catalog_lua(app_id: AppId, bundle: &CatalogBundle) -> String {
         }
         out.push_str(&format!("setStat({id}, \"{steam_id}\")\n"));
     }
+    let mut forced_denuvo: Vec<_> = bundle.forced_denuvo.iter().copied().collect();
+    forced_denuvo.sort_unstable();
+    for app in forced_denuvo {
+        out.push_str(&format!("forcedenuvo({app})\n"));
+    }
     debug_assert!(bundle.apps.contains(&app_id));
     out
 }

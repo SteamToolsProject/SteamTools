@@ -1,6 +1,6 @@
 //! 从 VDF 和 Lua 文本里提取 depot key 与 ticket, 不执行脚本.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use stt_core::{AppId, DepotId};
 
@@ -12,11 +12,15 @@ pub struct LuaTicketSet {
     pub app_tickets: HashMap<AppId, String>,
     pub etickets: HashMap<AppId, String>,
     pub steam_ids: HashMap<AppId, String>,
+    pub forced_denuvo: HashSet<AppId>,
 }
 
 impl LuaTicketSet {
     pub fn is_empty(&self) -> bool {
-        self.app_tickets.is_empty() && self.etickets.is_empty() && self.steam_ids.is_empty()
+        self.app_tickets.is_empty()
+            && self.etickets.is_empty()
+            && self.steam_ids.is_empty()
+            && self.forced_denuvo.is_empty()
     }
 
     // 并入 bundle 时不覆盖已有值.
@@ -24,6 +28,9 @@ impl LuaTicketSet {
         merge_hex_map(&self.app_tickets, &mut bundle.app_tickets);
         merge_hex_map(&self.etickets, &mut bundle.etickets);
         merge_hex_map(&self.steam_ids, &mut bundle.steam_ids);
+        bundle
+            .forced_denuvo
+            .extend(self.forced_denuvo.iter().copied());
     }
 }
 
@@ -206,6 +213,12 @@ pub(crate) fn collect_lua_tickets(text: &str, out: &mut LuaTicketSet) -> Catalog
                     insert_steam_id(&mut out.steam_ids, app_id, steam_id);
                 }
             }
+            "forcedenuvo" if parts.len() == 1 => match parts[0].parse::<AppId>() {
+                Ok(app_id) if app_id != 0 => {
+                    out.forced_denuvo.insert(app_id);
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -311,6 +324,7 @@ setAppticket(42, "AaBb")
 setETicket(42, "CcDd")
 setStat(42, "76561198000000000")
 setAppTicket(7, "1122")
+forceDenuvo(3321460)
 "#;
         let mut tickets = LuaTicketSet::default();
         collect_lua_tickets(lua, &mut tickets).unwrap();
@@ -327,6 +341,7 @@ setAppTicket(7, "1122")
             tickets.app_tickets.get(&7).map(String::as_str),
             Some("1122")
         );
+        assert!(tickets.forced_denuvo.contains(&3_321_460));
     }
 
     #[test]

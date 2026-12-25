@@ -81,6 +81,7 @@ fn validate_apps(
         .chain(bundle.app_tickets.keys())
         .chain(bundle.etickets.keys())
         .chain(bundle.steam_ids.keys())
+        .chain(bundle.forced_denuvo.iter())
     {
         if !seen.contains(&app_id) {
             return Err(CatalogError::UndeclaredApp(app_id));
