@@ -2661,6 +2661,12 @@ fn tool_details(context: ToolDetailsContext<'_>) -> stt_config::ToolDetails {
             stt_steamui::LibraryUxInstallStatus::SymbolsMissing => {
                 format!("缺符号: {}", library_ux.missing.join(","))
             }
+            stt_steamui::LibraryUxInstallStatus::SignatureMismatch => {
+                format!(
+                    "pattern 入口签名不匹配, 未挂 detour: {}",
+                    library_ux.missing.join(",")
+                )
+            }
             stt_steamui::LibraryUxInstallStatus::LogicOnly => {
                 format!(
                     "状态机就绪 ({} 个符号), 业务 detour 未挂",

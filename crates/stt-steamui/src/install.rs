@@ -26,6 +26,8 @@ pub enum LibraryUxInstallStatus {
     Disabled,
     PatternMissing,
     SymbolsMissing,
+    /// pattern 有符号但入口签名对不上, 不挂 detour.
+    SignatureMismatch,
     /// 符号齐全, 但还没 attach.
     LogicOnly,
     HooksAttached,

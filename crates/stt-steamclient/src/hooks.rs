@@ -20,6 +20,7 @@ use crate::layout::{
 };
 use crate::license::{LicenseNotifyPlan, LicenseQueue, UiLicenseAction};
 use crate::ownership::{decide_ownership_rewrite, ForgedOwnershipFields, OwnershipRewrite};
+use crate::verified::resolve_verified_in_info;
 
 // 不走 trampoline 调原函数, 会多压栈把调用方栈写坏.
 // 改为卸补丁后直接调原入口, 栈布局才对.
@@ -255,28 +256,15 @@ pub fn try_install_package_hooks(
         return report.with_detail("steamclient64.dll not loaded yet");
     };
 
-    // 先用 RVA 定位, 缺了才扫整模块, 省得拷大映像.
-    let base = info.base as usize;
+    // 每个符号都先过入口签名; 对不上的老 pattern 宁可降级也不乱写补丁.
     let mut addrs = Vec::with_capacity(PACKAGE_P0_SYMBOLS.len());
-    let mut need_scan: Vec<&str> = Vec::new();
     for &name in PACKAGE_P0_SYMBOLS {
-        match patterns.find_by_rva_only("steamclient", name, base, info.size) {
-            Some(a) => addrs.push((name, a)),
-            None => need_scan.push(name),
-        }
-    }
-    if !need_scan.is_empty() {
-        // # Safety
-        // info 来自已映射模块, 缺 RVA 时才拷贝.
-        let image = unsafe { stt_platform::read_module_bytes(info) };
-        for name in need_scan {
-            match patterns.find_in_image("steamclient", name, &image, base) {
-                Some(a) => addrs.push((name, a)),
-                None => {
-                    report.status = PackageInstallStatus::SymbolsMissing;
-                    report.missing = vec![name.to_string()];
-                    return report.with_detail(format!("resolve failed: {name}"));
-                }
+        match resolve_verified_in_info(patterns, "steamclient", name, info) {
+            Ok(addr) => addrs.push((name, addr as usize)),
+            Err(e) => {
+                report.status = PackageInstallStatus::SymbolsMissing;
+                report.missing = vec![name.to_string()];
+                return report.with_detail(format!("resolve failed: {name}: {e}"));
             }
         }
     }

@@ -140,25 +140,23 @@ pub fn try_install_ipc_hooks(patterns: &PatternStore, sha256: &str) -> IpcInstal
             detail: Some("steamclient64.dll not loaded yet".into()),
         };
     };
-    let base = info.base as usize;
 
-    // 解析 IPCProcessMessage 地址 (RVA 优先, 缺了扫映像).
-    let addr = match patterns.find_by_rva_only("steamclient", "IPCProcessMessage", base, info.size)
-    {
-        Some(a) => Some(a),
-        None => {
-            // # Safety: info 来自已映射模块.
-            let image = unsafe { stt_platform::read_module_bytes(info) };
-            patterns.find_in_image("steamclient", "IPCProcessMessage", &image, base)
+    // 符号必须过入口签名, 新版本 pattern 没覆盖时宁可降级.
+    let addr = match crate::verified::resolve_verified_in_info(
+        patterns,
+        "steamclient",
+        "IPCProcessMessage",
+        info,
+    ) {
+        Ok(addr) => addr,
+        Err(e) => {
+            return IpcInstallReport {
+                status: IpcInstallStatus::SymbolsMissing,
+                detail: Some(format!("IPCProcessMessage resolve failed: {e}")),
+            };
         }
     };
-    let Some(addr) = addr else {
-        return IpcInstallReport {
-            status: IpcInstallStatus::SymbolsMissing,
-            detail: Some("IPCProcessMessage resolve failed".into()),
-        };
-    };
-    FN_IPC_PROCESS.store(addr as *mut c_void, Ordering::SeqCst);
+    FN_IPC_PROCESS.store(addr, Ordering::SeqCst);
 
     let mut slot = HOOKS
         .lock()
@@ -171,9 +169,7 @@ pub fn try_install_ipc_hooks(patterns: &PatternStore, sha256: &str) -> IpcInstal
     }
 
     // # Safety: 地址来自已验证 RVA, 只改入口 12 字节.
-    let mut hook = match unsafe {
-        InlineHook::new(addr as *mut c_void, hk_ipc_process_message as *const c_void)
-    } {
+    let mut hook = match unsafe { InlineHook::new(addr, hk_ipc_process_message as *const c_void) } {
         Ok(h) => h,
         Err(e) => {
             return IpcInstallReport {

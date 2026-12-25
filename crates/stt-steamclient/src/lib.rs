@@ -20,12 +20,6 @@ mod ownership;
 mod request_code;
 #[cfg(feature = "download-token")]
 mod token;
-#[cfg(any(
-    feature = "download-manifest",
-    feature = "download-key",
-    feature = "download-token",
-    feature = "download-request-code"
-))]
 mod verified;
 #[cfg(any(feature = "download-token", feature = "download-request-code"))]
 mod wire;

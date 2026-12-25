@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use stt_config::{ToolId, ToolRegistry};
 use stt_core::AppId;
 use stt_hook::InlineHook;
-use stt_metadata::PatternStore;
-use stt_platform::module_info;
+use stt_metadata::{ByteSig, PatternStore};
+use stt_platform::{module_info, ModuleInfo};
 
 use crate::install::{
     plan_library_ux_install, LibraryUxInstallReport, LibraryUxInstallStatus, LIBRARY_UX_SYMBOLS,
@@ -99,6 +99,67 @@ type GetAppByIDFn = unsafe extern "C" fn(*mut c_void, u32, u8) -> *mut c_void;
 type MarkAppChangeFn = unsafe extern "C" fn(*mut c_void, u32, u64) -> *mut c_void;
 type RepeatedFieldAddFn = unsafe extern "C" fn(*mut c_void, *const u32) -> *mut c_void;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiSymbolIssue {
+    Missing,
+    SignatureMissing,
+    SignatureInvalid,
+    SignatureMismatch,
+    SignatureNotFound,
+}
+
+impl UiSymbolIssue {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "symbol missing",
+            Self::SignatureMissing => "signature missing",
+            Self::SignatureInvalid => "signature invalid",
+            Self::SignatureMismatch => "signature mismatch",
+            Self::SignatureNotFound => "signature not found",
+        }
+    }
+}
+
+/// 按 pattern 取 steamui 符号并校验入口签名; 没签名或签名对不上都不返回地址.
+fn resolve_ui_symbol(
+    patterns: &PatternStore,
+    name: &str,
+    info: ModuleInfo,
+    image: &mut Option<Vec<u8>>,
+) -> Result<usize, UiSymbolIssue> {
+    let map = patterns.map("steamui").ok_or(UiSymbolIssue::Missing)?;
+    let entry = map.get_by_name(name).ok_or(UiSymbolIssue::Missing)?;
+    let sig_text = entry
+        .sig
+        .as_deref()
+        .ok_or(UiSymbolIssue::SignatureMissing)?;
+    let sig = ByteSig::parse(sig_text).map_err(|_| UiSymbolIssue::SignatureInvalid)?;
+    if let Some(rva) = entry.rva.and_then(|value| usize::try_from(value).ok()) {
+        if let Some(end) = rva.checked_add(sig.bytes.len()) {
+            if end <= info.size {
+                // # Safety
+                // 已确认 [rva, end) 落在模块映像内.
+                let prologue = unsafe {
+                    std::slice::from_raw_parts((info.base as *const u8).add(rva), sig.bytes.len())
+                };
+                if sig.find_in(prologue) != Some(0) {
+                    return Err(UiSymbolIssue::SignatureMismatch);
+                }
+                return Ok((info.base as usize).wrapping_add(rva));
+            }
+        }
+    }
+    // RVA 缺失或越界时才扫整映像.
+    if image.is_none() {
+        // # Safety
+        // info 来自 module_info, 已映射.
+        *image = Some(unsafe { stt_platform::read_module_bytes(info) });
+    }
+    let bytes = image.as_deref().unwrap_or(&[]);
+    let offset = sig.find_in(bytes).ok_or(UiSymbolIssue::SignatureNotFound)?;
+    Ok((info.base as usize).wrapping_add(offset))
+}
+
 /// 规划并尝试 attach.
 pub fn try_install_library_detours(
     tools: &ToolRegistry,
@@ -120,27 +181,24 @@ pub fn try_install_library_detours(
     let Some(info) = module_info("steamui.dll") else {
         return report.with_detail("steamui.dll not loaded yet");
     };
-    let base = info.base as usize;
     let mut addrs: Vec<(&str, usize)> = Vec::with_capacity(LIBRARY_UX_SYMBOLS.len());
-    let mut need_scan: Vec<&str> = Vec::new();
+    let mut image: Option<Vec<u8>> = None;
     for &name in LIBRARY_UX_SYMBOLS {
-        match patterns.find_by_rva_only("steamui", name, base, info.size) {
-            Some(a) => addrs.push((name, a)),
-            None => need_scan.push(name),
-        }
-    }
-    if !need_scan.is_empty() {
-        // # Safety
-        // `info` 来自已映射模块; 仅当缺 RVA 时才拷贝.
-        let image = unsafe { stt_platform::read_module_bytes(info) };
-        for name in need_scan {
-            match patterns.find_in_image("steamui", name, &image, base) {
-                Some(a) => addrs.push((name, a)),
-                None => {
-                    report.status = LibraryUxInstallStatus::SymbolsMissing;
-                    report.missing = vec![name.to_string()];
-                    return report.with_detail(format!("resolve failed: {name}"));
-                }
+        match resolve_ui_symbol(patterns, name, info, &mut image) {
+            Ok(addr) => addrs.push((name, addr)),
+            Err(issue) => {
+                report.status = if issue == UiSymbolIssue::Missing {
+                    LibraryUxInstallStatus::SymbolsMissing
+                } else {
+                    LibraryUxInstallStatus::SignatureMismatch
+                };
+                report.missing = vec![name.to_string()];
+                let reason = if issue == UiSymbolIssue::Missing {
+                    format!("resolve failed: {name}")
+                } else {
+                    format!("{}: {name}", issue.as_str())
+                };
+                return report.with_detail(reason);
             }
         }
     }
@@ -242,9 +300,10 @@ pub fn try_install_library_detours(
     });
     ATTACHED.store(true, Ordering::SeqCst);
     report.status = LibraryUxInstallStatus::HooksAttached;
-    report.with_detail(
-        "attached RunFrame+FillInAppOverview+BuildCompleteAppOverviewChange+MarkAppChange",
-    )
+    report.with_detail(format!(
+        "attached RunFrame+FillInAppOverview+BuildCompleteAppOverviewChange+MarkAppChange sig_verified={}",
+        addrs.len()
+    ))
 }
 
 /// 持 HOOKS 锁卸补丁后调用原入口, 再挂回.
@@ -512,6 +571,63 @@ unsafe fn write_u32(base: *mut c_void, off: usize, v: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stt_metadata::fnv1a32_str;
+
+    fn store_with(name: &str, sig: Option<&str>, rva: &str) -> PatternStore {
+        let hash = fnv1a32_str(name);
+        let mut text = format!("[0x{hash:08X}]\nname = \"{name}\"\nrva = \"{rva}\"\n");
+        if let Some(sig) = sig {
+            text.push_str(&format!("sig = \"{sig}\"\n"));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.toml");
+        std::fs::write(&path, text).unwrap();
+        let mut store = PatternStore::new();
+        store.load_file("steamui", &path).unwrap();
+        store
+    }
+
+    fn info_over(buffer: &[u8]) -> ModuleInfo {
+        ModuleInfo {
+            base: buffer.as_ptr() as *mut c_void,
+            size: buffer.len(),
+        }
+    }
+
+    #[test]
+    fn ui_symbol_requires_matching_signature() {
+        let store = store_with("FillInAppOverview", Some("48 89 54 24 10"), "0x10");
+        let mut image = vec![0u8; 0x40];
+        let mut cached = None;
+        let err = resolve_ui_symbol(&store, "FillInAppOverview", info_over(&image), &mut cached)
+            .unwrap_err();
+        assert_eq!(err, UiSymbolIssue::SignatureMismatch);
+        image[0x10..0x15].copy_from_slice(&[0x48, 0x89, 0x54, 0x24, 0x10]);
+        let addr =
+            resolve_ui_symbol(&store, "FillInAppOverview", info_over(&image), &mut cached).unwrap();
+        assert_eq!(addr, image.as_ptr() as usize + 0x10);
+    }
+
+    #[test]
+    fn ui_symbol_without_signature_is_rejected() {
+        let store = store_with("FillInAppOverview", None, "0x10");
+        let image = vec![0u8; 0x40];
+        let mut cached = None;
+        let err = resolve_ui_symbol(&store, "FillInAppOverview", info_over(&image), &mut cached)
+            .unwrap_err();
+        assert_eq!(err, UiSymbolIssue::SignatureMissing);
+    }
+
+    #[test]
+    fn ui_symbol_missing_rva_scans_image() {
+        let store = store_with("FillInAppOverview", Some("48 89 54 24 10"), "0x0");
+        let mut image = vec![0u8; 0x40];
+        image[0x20..0x25].copy_from_slice(&[0x48, 0x89, 0x54, 0x24, 0x10]);
+        let mut cached = None;
+        let addr =
+            resolve_ui_symbol(&store, "FillInAppOverview", info_over(&image), &mut cached).unwrap();
+        assert_eq!(addr, image.as_ptr() as usize + 0x20);
+    }
 
     #[test]
     fn env_default_allows_attach() {
