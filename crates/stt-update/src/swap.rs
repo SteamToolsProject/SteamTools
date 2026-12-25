@@ -44,17 +44,7 @@ pub fn apply_staged(steam_root: &Path, tag: &str) -> Result<(), UpdateError> {
         });
     }
 
-    // 同目录新名写入: 目标名被已加载 DLL 占着, 先腾名 (改名允许).
-    if old.exists() {
-        std::fs::remove_file(&old).map_err(|source| UpdateError::Io {
-            path: old.clone(),
-            source,
-        })?;
-    }
-    std::fs::rename(&target, &old).map_err(|source| UpdateError::Io {
-        path: old.clone(),
-        source,
-    })?;
+    // 先把新文件完整落到同目录 .new; 这步失败目标名还没动.
     if new.exists() {
         std::fs::remove_file(&new).map_err(|source| UpdateError::Io {
             path: new.clone(),
@@ -65,11 +55,33 @@ pub fn apply_staged(steam_root: &Path, tag: &str) -> Result<(), UpdateError> {
         path: new.clone(),
         source,
     })?;
-    // 拷贝完成再落最终名: 万一上面失败, `.old` 还在, 下次启动可回滚.
-    std::fs::rename(&new, &target).map_err(|source| UpdateError::Io {
-        path: target.clone(),
-        source,
-    })?;
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&new) {
+        let _ = file.sync_all();
+    }
+
+    // 同目录新名写入: 目标名被已加载 DLL 占着, 先腾名 (改名允许).
+    if target.exists() {
+        if old.exists() {
+            std::fs::remove_file(&old).map_err(|source| UpdateError::Io {
+                path: old.clone(),
+                source,
+            })?;
+        }
+        std::fs::rename(&target, &old).map_err(|source| UpdateError::Io {
+            path: old.clone(),
+            source,
+        })?;
+    }
+    // 拷贝完成再落最终名: 万一失败, 把旧宿主改回去, 别留缺名状态.
+    if let Err(source) = std::fs::rename(&new, &target) {
+        if !target.exists() && old.is_file() {
+            let _ = std::fs::rename(&old, &target);
+        }
+        return Err(UpdateError::Io {
+            path: target.clone(),
+            source,
+        });
+    }
     write_applied_tag(steam_root, tag)?;
     Ok(())
 }
@@ -91,13 +103,18 @@ pub fn rollback_if_broken(steam_root: &Path) -> Result<bool, UpdateError> {
 /// 返回清理数, 仅供日志.
 pub fn cleanup_after_apply(steam_root: &Path) -> Result<u32, UpdateError> {
     let mut removed = 0u32;
-    let old = steam_root.join(format!("{HOST_FILE_NAME}.old"));
-    if old.exists() {
-        std::fs::remove_file(&old).map_err(|source| UpdateError::Io {
-            path: old.clone(),
-            source,
-        })?;
-        removed += 1;
+    for name in [
+        format!("{HOST_FILE_NAME}.old"),
+        format!("{HOST_FILE_NAME}.new"),
+    ] {
+        let path = steam_root.join(name);
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|source| UpdateError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            removed += 1;
+        }
     }
     let staging = staging_dir(steam_root);
     if staging.is_dir() {
@@ -157,6 +174,19 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), fake_host_bytes("v0.2.0"));
         assert!(root.path().join(format!("{HOST_FILE_NAME}.old")).is_file());
         assert_eq!(read_applied_tag(root.path()).as_deref(), Some("v0.2.0"));
+    }
+
+    #[test]
+    fn apply_installs_host_even_when_target_missing() {
+        let root = tempfile::tempdir().unwrap();
+        stage_fake(root.path(), "v0.2.1");
+
+        apply_staged(root.path(), "v0.2.1").unwrap();
+
+        let target = root.path().join(HOST_FILE_NAME);
+        assert_eq!(std::fs::read(&target).unwrap(), fake_host_bytes("v0.2.1"));
+        assert!(!root.path().join(format!("{HOST_FILE_NAME}.old")).exists());
+        assert!(!root.path().join(format!("{HOST_FILE_NAME}.new")).exists());
     }
 
     #[test]
