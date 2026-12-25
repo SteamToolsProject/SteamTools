@@ -95,17 +95,27 @@ fn fake_root() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
 
+/// 最小合法 x64 DLL 头, 满足宿主 PE 预检.
+fn minimal_host_pe() -> Vec<u8> {
+    let mut data = vec![0u8; 0x200];
+    data[..2].copy_from_slice(b"MZ");
+    data[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    data[0x80..0x84].copy_from_slice(b"PE\0\0");
+    data[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    data[0x84 + 16..0x84 + 18].copy_from_slice(&240u16.to_le_bytes());
+    data[0x84 + 18..0x84 + 20].copy_from_slice(&0x2000u16.to_le_bytes());
+    data[0x84 + 20..0x84 + 22].copy_from_slice(&0x20bu16.to_le_bytes());
+    data
+}
+
 fn install_old_host(root: &Path) {
     std::fs::write(root.join("stbase.dll"), b"old-host-bytes").unwrap();
 }
 
 #[test]
-fn full_flow_applies_then_pending_then_cleanup() {
-    let base = spawn_mock(
-        b"new-host-bytes",
-        checksums_for(b"new-host-bytes"),
-        "v9.9.9",
-    );
+fn full_flow_applies_then_latest_and_cleanup() {
+    let new_host = minimal_host_pe();
+    let base = spawn_mock(&new_host, checksums_for(&new_host), "v9.9.9");
     let fetcher = RewritingFetcher::new(&base);
 
     let root = fake_root();
@@ -113,37 +123,37 @@ fn full_flow_applies_then_pending_then_cleanup() {
     assert_eq!(
         run(root.path(), &fetcher),
         UpdateOutcome::Applied {
-            tag: "v9.9.9".to_owned()
+            tag: "v9.9.9".to_owned(),
+            files: vec!["stbase.dll".to_owned()],
+            skipped: vec![],
         }
     );
     assert_eq!(
         std::fs::read(root.path().join("stbase.dll")).unwrap(),
-        b"new-host-bytes"
+        new_host
     );
     assert!(root.path().join("stbase.dll.old").is_file());
     assert!(root.path().join("steamtools").join("update").is_dir());
 
-    // 还没重启时应直接返回待重启, 不重复下载.
+    // 下次启动: 确认新宿主生效, 清理备份与状态, 不重复下载.
+    assert_eq!(run(root.path(), &fetcher), UpdateOutcome::Latest);
+    assert!(!root.path().join("stbase.dll.old").exists());
+    assert!(!root.path().join("steamtools").join("update").exists());
     assert_eq!(
-        run(root.path(), &fetcher),
-        UpdateOutcome::AppliedPendingRestart {
-            tag: "v9.9.9".to_owned()
-        }
+        std::fs::read(root.path().join("stbase.dll")).unwrap(),
+        new_host
     );
 }
 
 #[test]
-fn cleanup_runs_when_running_version_catches_up() {
+fn legacy_applied_tag_is_cleaned_on_startup() {
+    let new_host = minimal_host_pe();
     let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
-    let base = spawn_mock(
-        b"new-host-bytes",
-        checksums_for(b"new-host-bytes"),
-        &current_tag,
-    );
+    let base = spawn_mock(&new_host, checksums_for(&new_host), &current_tag);
     let fetcher = RewritingFetcher::new(&base);
 
     let root = fake_root();
-    std::fs::write(root.path().join("stbase.dll"), b"new-host-bytes").unwrap();
+    std::fs::write(root.path().join("stbase.dll"), &new_host).unwrap();
     std::fs::write(root.path().join("stbase.dll.old"), b"old").unwrap();
     let update_dir = root.path().join("steamtools").join("update");
     std::fs::create_dir_all(&update_dir).unwrap();
@@ -156,7 +166,7 @@ fn cleanup_runs_when_running_version_catches_up() {
     assert!(!update_dir.exists());
     assert_eq!(
         std::fs::read(root.path().join("stbase.dll")).unwrap(),
-        b"new-host-bytes"
+        new_host
     );
 }
 
@@ -181,11 +191,8 @@ fn bad_checksum_keeps_old_host_and_aborts() {
 #[test]
 fn broken_swap_recovers_from_old() {
     // 只有 .old, 模拟 swap 中断.
-    let base = spawn_mock(
-        b"new-host-bytes",
-        checksums_for(b"new-host-bytes"),
-        "v9.9.9",
-    );
+    let new_host = minimal_host_pe();
+    let base = spawn_mock(&new_host, checksums_for(&new_host), "v9.9.9");
     let fetcher = RewritingFetcher::new(&base);
 
     let root = fake_root();
@@ -194,12 +201,17 @@ fn broken_swap_recovers_from_old() {
     assert_eq!(
         run(root.path(), &fetcher),
         UpdateOutcome::Applied {
-            tag: "v9.9.9".to_owned()
+            tag: "v9.9.9".to_owned(),
+            files: vec!["stbase.dll".to_owned()],
+            skipped: vec![],
         }
     );
     assert_eq!(
         std::fs::read(root.path().join("stbase.dll")).unwrap(),
-        b"new-host-bytes"
+        new_host
     );
-    assert!(root.path().join("stbase.dll.old").is_file());
+    assert_eq!(
+        std::fs::read(root.path().join("stbase.dll.old")).unwrap(),
+        b"old-host-bytes"
+    );
 }

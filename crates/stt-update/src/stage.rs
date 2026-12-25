@@ -1,63 +1,80 @@
-//! 把下载的宿主放进 staging 目录并校验.
+//! 下载组件到 staging, 校验哈希与 PE 后原子落盘.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::component::ComponentSpec;
 use crate::error::UpdateError;
-use crate::{asset_url, checksums::Checksums, staging_dir, Fetcher, HOST_FILE_NAME};
+use crate::fetch::fetch_following_redirects_retry;
+use crate::{asset_url, pe, staging_dir, Fetcher};
 
-/// 宿主 DLL 的响应体上限 (当前约 5.6 MB, 留余量).
-const HOST_MAX_BYTES: usize = 16 * 1024 * 1024;
-
-/// 先写同目录临时文件, 校验通过后改名, 避免半截文件.
-pub fn stage_host(
+/// 先写临时文件 + fsync, 校验通过后改名, 避免半截文件.
+pub fn stage_component(
     steam_root: &Path,
     fetcher: &dyn Fetcher,
     tag: &str,
-    checksums: &Checksums,
+    spec: &ComponentSpec,
+    expected: &str,
 ) -> Result<PathBuf, UpdateError> {
-    let expected = checksums
-        .get(HOST_FILE_NAME)
-        .ok_or_else(|| UpdateError::MissingEntry(HOST_FILE_NAME.to_owned()))?;
-    let url = asset_url(tag, HOST_FILE_NAME);
-    let response = fetcher
-        .get(&url, HOST_MAX_BYTES)
-        .map_err(|source| UpdateError::Http {
-            url: url.clone(),
-            source,
-        })?;
-    if response.status != 200 {
-        return Err(UpdateError::BadStatus {
-            url,
-            status: response.status,
-        });
-    }
-    let actual = stt_platform::sha256_bytes(&response.body);
+    let url = asset_url(tag, spec.name);
+    let body = fetch_following_redirects_retry(fetcher, &url, spec.max_bytes)?;
+    let actual = stt_platform::sha256_bytes(&body);
     if actual != expected {
         return Err(UpdateError::ChecksumMismatch {
-            name: HOST_FILE_NAME.to_owned(),
+            name: spec.name.to_owned(),
             expected: expected.to_owned(),
             actual,
         });
     }
-    write_staged(steam_root, &response.body)
+    pe::validate_component(spec, &body)?;
+    write_staged(steam_root, spec.name, &body, expected)
 }
 
-fn write_staged(steam_root: &Path, bytes: &[u8]) -> Result<PathBuf, UpdateError> {
+fn write_staged(
+    steam_root: &Path,
+    name: &str,
+    bytes: &[u8],
+    expected: &str,
+) -> Result<PathBuf, UpdateError> {
     let dir = staging_dir(steam_root);
     std::fs::create_dir_all(&dir).map_err(|source| UpdateError::Io {
         path: dir.clone(),
         source,
     })?;
-    let tmp = dir.join(format!("{HOST_FILE_NAME}.tmp"));
-    std::fs::write(&tmp, bytes).map_err(|source| UpdateError::Io {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let target = dir.join(name);
+    let mut file = std::fs::File::create(&tmp).map_err(|source| UpdateError::Io {
         path: tmp.clone(),
         source,
     })?;
-    let target = dir.join(HOST_FILE_NAME);
+    file.write_all(bytes)
+        .map_err(|source| UpdateError::Io {
+            path: tmp.clone(),
+            source,
+        })
+        .and_then(|()| {
+            file.sync_all().map_err(|source| UpdateError::Io {
+                path: tmp.clone(),
+                source,
+            })
+        })?;
+    drop(file);
     std::fs::rename(&tmp, &target).map_err(|source| UpdateError::Io {
         path: target.clone(),
         source,
     })?;
+    let on_disk = stt_platform::sha256_file(&target).map_err(|source| UpdateError::Io {
+        path: target.clone(),
+        source,
+    })?;
+    if on_disk != expected {
+        let _ = std::fs::remove_file(&target);
+        return Err(UpdateError::ChecksumMismatch {
+            name: name.to_owned(),
+            expected: expected.to_owned(),
+            actual: on_disk,
+        });
+    }
     Ok(target)
 }
 
@@ -73,24 +90,24 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::checksums::Checksums;
+    use crate::component::COMPONENTS;
     use crate::Fetcher;
-    use stt_platform::HttpResponse;
+    use stt_platform::{HttpError, HttpResponse};
 
     struct FakeFetcher {
         responses: HashMap<String, HttpResponse>,
     }
 
     impl Fetcher for FakeFetcher {
-        fn get(&self, url: &str, _max: usize) -> Result<HttpResponse, stt_platform::HttpError> {
+        fn get(&self, url: &str, _max: usize) -> Result<HttpResponse, HttpError> {
             self.responses
                 .get(url)
                 .cloned()
-                .ok_or(stt_platform::HttpError::InvalidUrl("missing fake response"))
+                .ok_or(HttpError::InvalidUrl("missing fake response"))
         }
     }
 
-    fn fake_response(body: &[u8]) -> HttpResponse {
+    fn ok_response(body: &[u8]) -> HttpResponse {
         HttpResponse {
             status: 200,
             body: body.to_vec(),
@@ -98,20 +115,30 @@ mod tests {
         }
     }
 
+    fn minimal_host_pe() -> Vec<u8> {
+        let mut data = vec![0u8; 0x200];
+        data[..2].copy_from_slice(b"MZ");
+        data[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        data[0x80..0x84].copy_from_slice(b"PE\0\0");
+        data[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        data[0x84 + 16..0x84 + 18].copy_from_slice(&240u16.to_le_bytes());
+        data[0x84 + 18..0x84 + 20].copy_from_slice(&0x2000u16.to_le_bytes());
+        data[0x84 + 20..0x84 + 22].copy_from_slice(&0x20bu16.to_le_bytes());
+        data
+    }
+
     #[test]
     fn stages_and_verifies_good_host() {
         let root = tempfile::tempdir().unwrap();
-        let body = b"new host bytes";
-        let url = asset_url("v0.2.0", HOST_FILE_NAME);
+        let spec = &COMPONENTS[0];
+        let body = minimal_host_pe();
+        let url = asset_url("v0.2.0", spec.name);
         let fetcher = FakeFetcher {
-            responses: HashMap::from([(url, fake_response(body))]),
+            responses: HashMap::from([(url, ok_response(&body))]),
         };
-        let checksums = Checksums::parse(&format!(
-            "{}  {HOST_FILE_NAME}",
-            stt_platform::sha256_bytes(body)
-        ));
+        let expected = stt_platform::sha256_bytes(&body);
 
-        let path = stage_host(root.path(), &fetcher, "v0.2.0", &checksums).unwrap();
+        let path = stage_component(root.path(), &fetcher, "v0.2.0", spec, &expected).unwrap();
         assert!(path.is_file());
         assert_eq!(std::fs::read(&path).unwrap(), body);
     }
@@ -119,40 +146,43 @@ mod tests {
     #[test]
     fn rejects_checksum_mismatch() {
         let root = tempfile::tempdir().unwrap();
-        let url = asset_url("v0.2.0", HOST_FILE_NAME);
+        let spec = &COMPONENTS[0];
+        let body = minimal_host_pe();
+        let url = asset_url("v0.2.0", spec.name);
         let fetcher = FakeFetcher {
-            responses: HashMap::from([(url, fake_response(b"tampered"))]),
+            responses: HashMap::from([(url, ok_response(&body))]),
         };
-        let checksums = Checksums::parse(&format!(
-            "{}  {HOST_FILE_NAME}",
-            stt_platform::sha256_bytes(b"original")
-        ));
+        let expected = stt_platform::sha256_bytes(b"other");
 
         assert!(matches!(
-            stage_host(root.path(), &fetcher, "v0.2.0", &checksums),
+            stage_component(root.path(), &fetcher, "v0.2.0", spec, &expected),
             Err(UpdateError::ChecksumMismatch { .. })
         ));
-        assert!(!staging_dir(root.path()).join(HOST_FILE_NAME).exists());
+        assert!(!staging_dir(root.path()).join(spec.name).exists());
     }
 
     #[test]
-    fn rejects_missing_checksum_entry() {
+    fn rejects_invalid_host_pe() {
         let root = tempfile::tempdir().unwrap();
+        let spec = &COMPONENTS[0];
+        let body = b"not a pe".to_vec();
+        let url = asset_url("v0.2.0", spec.name);
         let fetcher = FakeFetcher {
-            responses: HashMap::new(),
+            responses: HashMap::from([(url, ok_response(&body))]),
         };
-        let checksums = Checksums::parse("");
+        let expected = stt_platform::sha256_bytes(&body);
 
         assert!(matches!(
-            stage_host(root.path(), &fetcher, "v0.2.0", &checksums),
-            Err(UpdateError::MissingEntry(_))
+            stage_component(root.path(), &fetcher, "v0.2.0", spec, &expected),
+            Err(UpdateError::InvalidPe { .. })
         ));
     }
 
     #[test]
     fn rejects_non_200() {
         let root = tempfile::tempdir().unwrap();
-        let url = asset_url("v0.2.0", HOST_FILE_NAME);
+        let spec = &COMPONENTS[0];
+        let url = asset_url("v0.2.0", spec.name);
         let fetcher = FakeFetcher {
             responses: HashMap::from([(
                 url,
@@ -163,10 +193,8 @@ mod tests {
                 },
             )]),
         };
-        let checksums = Checksums::parse(&format!("{}  {HOST_FILE_NAME}", "a".repeat(64)));
-
         assert!(matches!(
-            stage_host(root.path(), &fetcher, "v0.2.0", &checksums),
+            stage_component(root.path(), &fetcher, "v0.2.0", spec, &"a".repeat(64)),
             Err(UpdateError::BadStatus { status: 404, .. })
         ));
     }

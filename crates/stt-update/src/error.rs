@@ -14,7 +14,7 @@ pub enum UpdateError {
     InvalidTag(String),
     #[error("release tag missing from Location header")]
     MissingTag,
-    #[error("no checksums.sha256 in release")]
+    #[error("release has no usable checksums.sha256")]
     NoChecksums,
     #[error("checksums.sha256 has no entry for {0}")]
     MissingEntry(String),
@@ -24,6 +24,12 @@ pub enum UpdateError {
         expected: String,
         actual: String,
     },
+    #[error("invalid redirect from {url}: {reason}")]
+    Redirect { url: String, reason: String },
+    #[error("invalid PE for {name}: {reason}")]
+    InvalidPe { name: String, reason: String },
+    #[error("another update is already in progress")]
+    Busy,
     #[error("io error on {path}: {source}")]
     Io {
         path: PathBuf,

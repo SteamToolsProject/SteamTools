@@ -1,231 +1,400 @@
-//! 已加载的 DLL 不能覆盖写, 先改名腾位再拷新文件.
+//! 原子替换组件与启动恢复: 保留 .old, 确认生效后再清理.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::time::Duration;
 
+use crate::component::{ComponentSpec, COMPONENTS};
 use crate::error::UpdateError;
+use crate::state;
 use crate::version::Version;
-use crate::{staging_dir, state_file, update_dir, HOST_FILE_NAME};
+use crate::{backup_path, component_path, legacy_state_file, staging_dir, state_file, update_dir};
 
-pub fn read_applied_tag(steam_root: &Path) -> Option<String> {
-    let path = state_file(steam_root);
-    let text = std::fs::read_to_string(path).ok()?;
-    let tag = text.trim();
-    if tag.is_empty() {
-        None
+const SWAP_ATTEMPTS: usize = 3;
+const RETRY_DELAY_MS: u64 = 60;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RecoveryReport {
+    pub confirmed: Vec<String>,
+    pub restored: Vec<String>,
+    pub cleaned: u32,
+}
+
+/// 启动时收尾上次更新: 确认已生效的清理备份, 未完成或中断的恢复旧文件.
+pub fn recover(steam_root: &Path) -> Result<RecoveryReport, UpdateError> {
+    let mut report = RecoveryReport::default();
+    let legacy = legacy_state_file(steam_root);
+    if legacy.is_file() {
+        let _ = std::fs::remove_file(&legacy);
+    }
+
+    let parsed = state::read_state(steam_root)?;
+    if let Some(state) = parsed {
+        for file in &state.files {
+            let Some(spec) = COMPONENTS.iter().find(|spec| spec.name == file.name) else {
+                continue;
+            };
+            let target = component_path(steam_root, spec.name);
+            let backup = backup_path(steam_root, spec.name);
+            if hash_if_exists(&target)?.as_deref() == Some(file.sha256.as_str()) {
+                remove_if_exists(&backup)?;
+                report.confirmed.push(spec.name.to_owned());
+            } else if !target.exists() && backup.is_file() {
+                std::fs::rename(&backup, &target).map_err(|source| UpdateError::Io {
+                    path: target.clone(),
+                    source,
+                })?;
+                report.restored.push(spec.name.to_owned());
+            }
+        }
+        state::remove_state(steam_root)?;
     } else {
-        Some(tag.to_owned())
-    }
-}
-
-fn write_applied_tag(steam_root: &Path, tag: &str) -> Result<(), UpdateError> {
-    let dir = update_dir(steam_root);
-    std::fs::create_dir_all(&dir).map_err(|source| UpdateError::Io {
-        path: dir.clone(),
-        source,
-    })?;
-    let path = state_file(steam_root);
-    std::fs::write(&path, tag).map_err(|source| UpdateError::Io { path, source })
-}
-
-/// 当前进程仍用旧映射, 重启 Steam 后才生效.
-pub fn apply_staged(steam_root: &Path, tag: &str) -> Result<(), UpdateError> {
-    let staged = staging_dir(steam_root).join(HOST_FILE_NAME);
-    let target = steam_root.join(HOST_FILE_NAME);
-    let old = steam_root.join(format!("{HOST_FILE_NAME}.old"));
-    let new = steam_root.join(format!("{HOST_FILE_NAME}.new"));
-
-    if !staged.is_file() {
-        return Err(UpdateError::Io {
-            path: staged,
-            source: std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "staged host missing before swap",
-            ),
-        });
+        let path = state_file(steam_root);
+        if path.is_file() {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
-    // 先把新文件完整落到同目录 .new; 这步失败目标名还没动.
-    if new.exists() {
-        std::fs::remove_file(&new).map_err(|source| UpdateError::Io {
-            path: new.clone(),
-            source,
-        })?;
-    }
-    std::fs::copy(&staged, &new).map_err(|source| UpdateError::Io {
-        path: new.clone(),
-        source,
-    })?;
-    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&new) {
-        let _ = file.sync_all();
-    }
-
-    // 同目录新名写入: 目标名被已加载 DLL 占着, 先腾名 (改名允许).
-    if target.exists() {
-        if old.exists() {
-            std::fs::remove_file(&old).map_err(|source| UpdateError::Io {
-                path: old.clone(),
+    for spec in &COMPONENTS {
+        let target = component_path(steam_root, spec.name);
+        let backup = backup_path(steam_root, spec.name);
+        if !backup.is_file() {
+            continue;
+        }
+        if target.exists() {
+            remove_if_exists(&backup)?;
+            report.cleaned += 1;
+        } else {
+            std::fs::rename(&backup, &target).map_err(|source| UpdateError::Io {
+                path: target.clone(),
                 source,
             })?;
+            report.restored.push(spec.name.to_owned());
         }
-        std::fs::rename(&target, &old).map_err(|source| UpdateError::Io {
-            path: old.clone(),
-            source,
-        })?;
     }
-    // 拷贝完成再落最终名: 万一失败, 把旧宿主改回去, 别留缺名状态.
-    if let Err(source) = std::fs::rename(&new, &target) {
-        if !target.exists() && old.is_file() {
-            let _ = std::fs::rename(&old, &target);
-        }
-        return Err(UpdateError::Io {
+
+    clear_staging(steam_root);
+    cleanup_update_dir(steam_root);
+    Ok(report)
+}
+
+/// 替换已存在的目标文件; 替换后由调用方校验哈希并维护 state.
+pub fn apply_staged(
+    steam_root: &Path,
+    spec: &ComponentSpec,
+    staged: &Path,
+    expected: &str,
+) -> Result<(), UpdateError> {
+    let target = component_path(steam_root, spec.name);
+    let backup = backup_path(steam_root, spec.name);
+    remove_if_exists(&backup)?;
+
+    if !target.exists() {
+        std::fs::rename(staged, &target).map_err(|source| UpdateError::Io {
             path: target.clone(),
             source,
+        })?;
+        return verify_after_swap(steam_root, spec, expected, false);
+    }
+
+    swap_into_place(&target, staged, &backup).map_err(|source| UpdateError::Io {
+        path: target.clone(),
+        source,
+    })?;
+    verify_after_swap(steam_root, spec, expected, true)
+}
+
+fn verify_after_swap(
+    steam_root: &Path,
+    spec: &ComponentSpec,
+    expected: &str,
+    had_target: bool,
+) -> Result<(), UpdateError> {
+    let target = component_path(steam_root, spec.name);
+    let backup = backup_path(steam_root, spec.name);
+    let actual = stt_platform::sha256_file(&target).map_err(|source| UpdateError::Io {
+        path: target.clone(),
+        source,
+    })?;
+    if actual != expected {
+        if had_target {
+            let _ = restore_backup(&target, &backup);
+        } else {
+            let _ = std::fs::remove_file(&target);
+        }
+        return Err(UpdateError::ChecksumMismatch {
+            name: spec.name.to_owned(),
+            expected: expected.to_owned(),
+            actual,
         });
     }
-    write_applied_tag(steam_root, tag)?;
     Ok(())
 }
 
-/// 宿主缺失但有 `.old` 时改回去, 保证能启动.
-pub fn rollback_if_broken(steam_root: &Path) -> Result<bool, UpdateError> {
-    let target = steam_root.join(HOST_FILE_NAME);
-    let old = steam_root.join(format!("{HOST_FILE_NAME}.old"));
-    if !target.exists() && old.exists() {
-        std::fs::rename(&old, &target).map_err(|source| UpdateError::Io {
-            path: target,
-            source,
-        })?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-/// 返回清理数, 仅供日志.
-pub fn cleanup_after_apply(steam_root: &Path) -> Result<u32, UpdateError> {
-    let mut removed = 0u32;
-    for name in [
-        format!("{HOST_FILE_NAME}.old"),
-        format!("{HOST_FILE_NAME}.new"),
-    ] {
-        let path = steam_root.join(name);
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(|source| UpdateError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            removed += 1;
+fn swap_into_place(target: &Path, staged: &Path, backup: &Path) -> std::io::Result<()> {
+    let mut last_error = None;
+    for attempt in 0..SWAP_ATTEMPTS {
+        match stt_platform::replace_file_atomic(target, staged, Some(backup)) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt + 1 < SWAP_ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(
+                        RETRY_DELAY_MS * (attempt as u64 + 1),
+                    ));
+                }
+            }
         }
     }
-    let staging = staging_dir(steam_root);
-    if staging.is_dir() {
-        std::fs::remove_dir_all(&staging).map_err(|source| UpdateError::Io {
-            path: staging.clone(),
+    match rename_swap(target, staged, backup) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(last_error.unwrap_or_else(|| std::io::Error::other("swap failed"))),
+    }
+}
+
+/// ReplaceFileW 不可用时的退路: 目标会短暂缺名, 失败时恢复旧文件.
+fn rename_swap(target: &Path, staged: &Path, backup: &Path) -> std::io::Result<()> {
+    if backup.exists() {
+        std::fs::remove_file(backup)?;
+    }
+    std::fs::rename(target, backup)?;
+    match std::fs::rename(staged, target) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::rename(backup, target);
+            Err(error)
+        }
+    }
+}
+
+fn restore_backup(target: &Path, backup: &Path) -> std::io::Result<()> {
+    if !backup.is_file() {
+        return Ok(());
+    }
+    if target.exists() && stt_platform::replace_file_atomic(target, backup, None).is_ok() {
+        return Ok(());
+    }
+    if target.exists() {
+        std::fs::remove_file(target)?;
+    }
+    std::fs::rename(backup, target)
+}
+
+pub(crate) fn hash_if_exists(path: &Path) -> Result<Option<String>, UpdateError> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let hash = stt_platform::sha256_file(path).map_err(|source| UpdateError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            Ok(Some(hash))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(UpdateError::Io {
+            path: path.to_path_buf(),
             source,
-        })?;
-        removed += 1;
+        }),
     }
-    let state = state_file(steam_root);
-    if state.exists() {
-        std::fs::remove_file(&state).map_err(|source| UpdateError::Io {
-            path: state.clone(),
-            source,
-        })?;
-        removed += 1;
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), UpdateError> {
+    if !path.exists() {
+        return Ok(());
     }
-    // update 目录本身腾空后一起清掉, 别留空壳.
-    let update = update_dir(steam_root);
-    if update.is_dir() && std::fs::remove_dir(&update).is_ok() {
-        removed += 1;
+    let mut last = None;
+    for attempt in 0..SWAP_ATTEMPTS {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                last = Some(error);
+                if attempt + 1 < SWAP_ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(
+                        RETRY_DELAY_MS * (attempt as u64 + 1),
+                    ));
+                }
+            }
+        }
     }
-    Ok(removed)
+    Err(UpdateError::Io {
+        path: path.to_path_buf(),
+        source: last.unwrap_or_else(|| std::io::Error::other("remove failed")),
+    })
+}
+
+pub fn clear_staging(steam_root: &Path) {
+    let dir = staging_dir(steam_root);
+    if dir.is_dir() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let state_tmp = update_dir(steam_root).join("state.txt.tmp");
+    let _ = std::fs::remove_file(state_tmp);
+}
+
+pub fn cleanup_update_dir(steam_root: &Path) {
+    let dir = update_dir(steam_root);
+    if dir.is_dir() && !state_file(steam_root).exists() {
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
 
 pub fn current_version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("workspace version must be semver")
 }
 
-pub fn applied_tag_path(steam_root: &Path) -> PathBuf {
-    state_file(steam_root)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{write_state, AppliedFile, AppliedState};
 
-    fn fake_host_bytes(tag: &str) -> Vec<u8> {
-        format!("host-{tag}").into_bytes()
+    fn host_spec() -> &'static ComponentSpec {
+        &COMPONENTS[0]
     }
 
-    fn stage_fake(root: &Path, tag: &str) {
+    fn stage_fake(root: &Path, name: &str, body: &[u8]) -> std::path::PathBuf {
         let dir = staging_dir(root);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(HOST_FILE_NAME), fake_host_bytes(tag)).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        path
     }
 
     #[test]
-    fn apply_swaps_host_and_writes_tag() {
+    fn apply_swaps_target_and_keeps_backup() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join(HOST_FILE_NAME), b"old-host").unwrap();
-        stage_fake(root.path(), "v0.2.0");
+        let spec = host_spec();
+        let target = root.path().join(spec.name);
+        std::fs::write(&target, b"old-host").unwrap();
+        let staged = stage_fake(root.path(), spec.name, b"new-host");
+        let expected = stt_platform::sha256_bytes(b"new-host");
 
-        apply_staged(root.path(), "v0.2.0").unwrap();
+        apply_staged(root.path(), spec, &staged, &expected).unwrap();
 
-        let target = root.path().join(HOST_FILE_NAME);
-        assert_eq!(std::fs::read(&target).unwrap(), fake_host_bytes("v0.2.0"));
-        assert!(root.path().join(format!("{HOST_FILE_NAME}.old")).is_file());
-        assert_eq!(read_applied_tag(root.path()).as_deref(), Some("v0.2.0"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-host");
+        assert_eq!(
+            std::fs::read(backup_path(root.path(), spec.name)).unwrap(),
+            b"old-host"
+        );
+        assert!(!staged.exists());
     }
 
     #[test]
-    fn apply_installs_host_even_when_target_missing() {
+    fn apply_installs_when_target_missing() {
         let root = tempfile::tempdir().unwrap();
-        stage_fake(root.path(), "v0.2.1");
+        let spec = host_spec();
+        let staged = stage_fake(root.path(), spec.name, b"new-host");
+        let expected = stt_platform::sha256_bytes(b"new-host");
 
-        apply_staged(root.path(), "v0.2.1").unwrap();
+        apply_staged(root.path(), spec, &staged, &expected).unwrap();
 
-        let target = root.path().join(HOST_FILE_NAME);
-        assert_eq!(std::fs::read(&target).unwrap(), fake_host_bytes("v0.2.1"));
-        assert!(!root.path().join(format!("{HOST_FILE_NAME}.old")).exists());
-        assert!(!root.path().join(format!("{HOST_FILE_NAME}.new")).exists());
+        assert_eq!(
+            std::fs::read(root.path().join(spec.name)).unwrap(),
+            b"new-host"
+        );
+        assert!(!backup_path(root.path(), spec.name).exists());
     }
 
     #[test]
-    fn apply_rollback_restores_old_when_target_missing() {
+    fn apply_rolls_back_when_verification_fails() {
         let root = tempfile::tempdir().unwrap();
-        // 只有 .old, 模拟 swap 中断.
-        std::fs::write(
-            root.path().join(format!("{HOST_FILE_NAME}.old")),
-            b"old-host",
-        )
-        .unwrap();
+        let spec = host_spec();
+        let target = root.path().join(spec.name);
+        std::fs::write(&target, b"old-host").unwrap();
+        let staged = stage_fake(root.path(), spec.name, b"new-host");
+        let expected = stt_platform::sha256_bytes(b"other");
 
-        let rolled_back = rollback_if_broken(root.path()).unwrap();
-        assert!(rolled_back);
-        assert!(root.path().join(HOST_FILE_NAME).is_file());
-        assert!(!root.path().join(format!("{HOST_FILE_NAME}.old")).exists());
+        assert!(matches!(
+            apply_staged(root.path(), spec, &staged, &expected),
+            Err(UpdateError::ChecksumMismatch { .. })
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-host");
     }
 
     #[test]
-    fn cleanup_removes_old_staging_and_state() {
+    fn recover_confirms_applied_and_removes_backup() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join(format!("{HOST_FILE_NAME}.old")), b"old").unwrap();
-        stage_fake(root.path(), "v0.2.0");
-        write_applied_tag(root.path(), "v0.2.0").unwrap();
+        let spec = host_spec();
+        let new_bytes = b"new-host";
+        let expected = stt_platform::sha256_bytes(new_bytes);
+        std::fs::write(root.path().join(spec.name), new_bytes).unwrap();
+        std::fs::write(backup_path(root.path(), spec.name), b"old-host").unwrap();
+        let state = AppliedState {
+            tag: "v0.3.3".to_owned(),
+            files: vec![AppliedFile {
+                name: spec.name.to_owned(),
+                sha256: expected,
+            }],
+        };
+        write_state(root.path(), &state).unwrap();
 
-        let removed = cleanup_after_apply(root.path()).unwrap();
-        assert_eq!(removed, 4);
-        assert!(!root.path().join(format!("{HOST_FILE_NAME}.old")).exists());
-        assert!(!staging_dir(root.path()).exists());
+        let report = recover(root.path()).unwrap();
+
+        assert_eq!(report.confirmed, vec![spec.name.to_owned()]);
+        assert!(!backup_path(root.path(), spec.name).exists());
         assert!(!state_file(root.path()).exists());
-        assert!(!update_dir(root.path()).exists());
     }
 
     #[test]
-    fn cleanup_is_idempotent() {
+    fn recover_restores_missing_target_from_backup() {
         let root = tempfile::tempdir().unwrap();
-        let first = cleanup_after_apply(root.path()).unwrap();
-        let second = cleanup_after_apply(root.path()).unwrap();
-        assert_eq!(first, 0);
-        assert_eq!(second, 0);
+        let spec = host_spec();
+        std::fs::write(backup_path(root.path(), spec.name), b"old-host").unwrap();
+
+        let report = recover(root.path()).unwrap();
+
+        assert_eq!(report.restored, vec![spec.name.to_owned()]);
+        assert_eq!(
+            std::fs::read(root.path().join(spec.name)).unwrap(),
+            b"old-host"
+        );
+        assert!(!backup_path(root.path(), spec.name).exists());
+    }
+
+    #[test]
+    fn recover_drops_unapplied_state_and_cleans_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = host_spec();
+        std::fs::write(root.path().join(spec.name), b"old-host").unwrap();
+        let state = AppliedState {
+            tag: "v0.3.3".to_owned(),
+            files: vec![AppliedFile {
+                name: spec.name.to_owned(),
+                sha256: stt_platform::sha256_bytes(b"new-host"),
+            }],
+        };
+        write_state(root.path(), &state).unwrap();
+        std::fs::create_dir_all(staging_dir(root.path())).unwrap();
+        std::fs::write(staging_dir(root.path()).join("tmp"), b"x").unwrap();
+
+        let report = recover(root.path()).unwrap();
+
+        assert!(report.confirmed.is_empty());
+        assert_eq!(
+            std::fs::read(root.path().join(spec.name)).unwrap(),
+            b"old-host"
+        );
+        assert!(!state_file(root.path()).exists());
+        assert!(!staging_dir(root.path()).exists());
+    }
+
+    #[test]
+    fn recover_is_idempotent_and_clears_legacy_state() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = legacy_state_file(root.path());
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "v0.3.2").unwrap();
+
+        let first = recover(root.path()).unwrap();
+        let second = recover(root.path()).unwrap();
+
+        assert_eq!(first, RecoveryReport::default());
+        assert_eq!(second, RecoveryReport::default());
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn current_version_parses() {
+        let text = env!("CARGO_PKG_VERSION");
+        assert!(Version::parse(text).is_some());
     }
 }

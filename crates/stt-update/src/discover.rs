@@ -6,11 +6,11 @@ use crate::version::Version;
 /// 禁重定向时 GitHub 返回 302, 从 Location 里取 tag 并校验格式.
 pub fn latest_tag_from_redirect(location: Option<&str>) -> Result<String, UpdateError> {
     let location = location.ok_or(UpdateError::MissingTag)?;
-    let marker = "/releases/tag/";
-    let Some(pos) = location.rfind(marker) else {
+    const MARKER: &str = "/SteamToolsProject/SteamTools/releases/tag/";
+    let Some(pos) = location.find(MARKER) else {
         return Err(UpdateError::InvalidTag(location.to_owned()));
     };
-    let tag = &location[pos + marker.len()..];
+    let tag = &location[pos + MARKER.len()..];
     let tag = tag.split(['?', '#']).next().unwrap_or(tag);
     if tag.is_empty() {
         return Err(UpdateError::InvalidTag(location.to_owned()));
@@ -58,5 +58,14 @@ mod tests {
     fn strips_query_string() {
         let location = Some("/SteamToolsProject/SteamTools/releases/tag/v0.2.0?foo=1");
         assert_eq!(latest_tag_from_redirect(location).unwrap(), "v0.2.0");
+    }
+
+    #[test]
+    fn rejects_other_repository_path() {
+        let location = Some("/SomeoneElse/SteamTools/releases/tag/v0.2.0");
+        assert!(matches!(
+            latest_tag_from_redirect(location),
+            Err(UpdateError::InvalidTag(_))
+        ));
     }
 }

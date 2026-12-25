@@ -1,13 +1,18 @@
-//! 只换宿主 DLL, loader 壳不动, 避免 swap 失败影响 Steam 启动.
+//! 自更新: 发现最新 release, 校验并原子替换宿主与 loader.
 
 pub mod checksums;
+pub mod component;
 pub mod discover;
 pub mod error;
+pub mod fetch;
+pub mod pe;
 pub mod stage;
+pub mod state;
 pub mod swap;
 pub mod version;
 pub mod worker;
 
+pub use component::{ComponentKind, ComponentSpec, COMPONENTS};
 pub use error::UpdateError;
 
 use std::path::{Path, PathBuf};
@@ -15,8 +20,12 @@ use std::path::{Path, PathBuf};
 pub const UPDATE_DIR_NAME: &str = "update";
 pub const STAGING_DIR_NAME: &str = "staging";
 pub const HOST_FILE_NAME: &str = "stbase.dll";
+pub const DWMAPI_FILE_NAME: &str = "dwmapi.dll";
+pub const XINPUT_FILE_NAME: &str = "xinput1_4.dll";
 pub const CHECKSUMS_FILE_NAME: &str = "checksums.sha256";
-pub const STATE_FILE_NAME: &str = "applied_tag.txt";
+pub const STATE_FILE_NAME: &str = "state.txt";
+pub const LEGACY_STATE_FILE_NAME: &str = "applied_tag.txt";
+pub const LOCK_FILE_NAME: &str = "update.lock";
 
 const REPO_OWNER: &str = "SteamToolsProject";
 const REPO_NAME: &str = "SteamTools";
@@ -31,6 +40,22 @@ pub fn staging_dir(steam_root: &Path) -> PathBuf {
 
 pub fn state_file(steam_root: &Path) -> PathBuf {
     update_dir(steam_root).join(STATE_FILE_NAME)
+}
+
+pub fn legacy_state_file(steam_root: &Path) -> PathBuf {
+    update_dir(steam_root).join(LEGACY_STATE_FILE_NAME)
+}
+
+pub fn lock_file(steam_root: &Path) -> PathBuf {
+    stt_platform::data_dir(steam_root).join(LOCK_FILE_NAME)
+}
+
+pub fn component_path(steam_root: &Path, name: &str) -> PathBuf {
+    steam_root.join(name)
+}
+
+pub fn backup_path(steam_root: &Path, name: &str) -> PathBuf {
+    steam_root.join(format!("{name}.old"))
 }
 
 pub fn latest_release_url() -> String {
@@ -110,7 +135,15 @@ mod tests {
         );
         assert_eq!(
             state_file(root),
-            PathBuf::from(r"C:\Steam\steamtools\update\applied_tag.txt")
+            PathBuf::from(r"C:\Steam\steamtools\update\state.txt")
+        );
+        assert_eq!(
+            lock_file(root),
+            PathBuf::from(r"C:\Steam\steamtools\update.lock")
+        );
+        assert_eq!(
+            backup_path(root, HOST_FILE_NAME),
+            PathBuf::from(r"C:\Steam\stbase.dll.old")
         );
     }
 }
