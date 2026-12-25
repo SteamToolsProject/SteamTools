@@ -5,6 +5,7 @@
 mod child_pipe;
 mod credential_store;
 mod dynamic_library;
+mod file_ops;
 mod hash;
 mod http;
 mod module;
@@ -26,6 +27,7 @@ pub use credential_store::{
     CredentialError, CredentialStatus,
 };
 pub use dynamic_library::{DynamicLibrary, DynamicLibraryError};
+pub use file_ops::replace_file_atomic;
 pub use hash::{sha256_bytes, sha256_file};
 pub use http::{
     winhttp_get, winhttp_post, winhttp_request, HttpError, HttpMethod, HttpResponse,
