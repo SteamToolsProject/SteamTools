@@ -696,6 +696,13 @@ unsafe fn write_credential_ticket_response(p_write: *mut u8, app_id: u32, cb_max
     }
 }
 
+/// IPC 当前 AppID: onlinefix 启动时优先真实 AppID, 否则取管道映射.
+fn resolve_ipc_app_id(pipe: u32) -> Option<u32> {
+    crate::onlinefix::real_app_id()
+        .filter(|&id| id != 0 && id != crate::onlinefix::ONLINE_FIX_APP_ID)
+        .or_else(|| crate::pipe::pipe_app_id(pipe))
+}
+
 /// 授权窗口内的身份伪装: 凭据库 SteamID 优先, 其次凭据库票里的 SteamID.
 fn spoof_steam_id(app_id: u32) -> Option<u64> {
     if !crate::hooks::is_configured(app_id) || crate::hooks::is_native_owned(app_id) {
@@ -722,7 +729,7 @@ fn ticket_steam_id(ticket: &[u8]) -> Option<u64> {
 /// # Safety
 /// p_write 须指向有效 CUtlBuffer.
 unsafe fn record_pending_request_encrypted_ticket(p_write: *mut u8, pipe: u32) {
-    let Some(app_id) = crate::pipe::pipe_app_id(pipe).filter(|&id| crate::hooks::is_configured(id))
+    let Some(app_id) = resolve_ipc_app_id(pipe).filter(|&id| crate::hooks::is_configured(id))
     else {
         return;
     };
@@ -828,7 +835,7 @@ unsafe fn ensure_encrypted_ticket_capacity(p_write: *mut u8, needed: usize) -> O
 /// # Safety
 /// p_write 须指向有效 CUtlBuffer.
 unsafe fn handle_encrypted_ticket_response(p_write: *mut u8, pipe: u32) {
-    let Some(app_id) = crate::pipe::pipe_app_id(pipe) else {
+    let Some(app_id) = resolve_ipc_app_id(pipe) else {
         return;
     };
     let bytes = unsafe { crate::ipc::ipc_buffer::read_buffer_written(p_write, 8192) };
@@ -894,7 +901,7 @@ unsafe fn forge_steamid_response(p_write: *mut u8, pipe: u32) {
         if !crate::pipe::is_authorized_pipe(pipe) {
             return;
         }
-        let Some(app_id) = crate::pipe::pipe_app_id(pipe) else {
+        let Some(app_id) = resolve_ipc_app_id(pipe) else {
             return;
         };
         match spoof_steam_id(app_id) {
