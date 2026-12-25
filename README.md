@@ -114,6 +114,13 @@ failover = true           # try remaining sources on failure; failed sources coo
 egress = "disabled"       # disabled / direct_dns / local_cdn / http_connect
 clash_fallback = "127.0.0.1:7890"   # optional; loopback only, at most one retry after local candidates fail
 
+[presence]
+display = "spacewar"      # spacewar: broadcast real game name; none: keep native GamesPlayed
+
+[family_share]
+enabled = false           # omit listed AppIDs from outbound GamesPlayed
+appids = []               # plain AppIDs, e.g. [1234567]
+
 [update]
 enabled = true            # auto-update on launch (default on)
 ```

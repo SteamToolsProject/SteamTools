@@ -115,6 +115,13 @@ failover = true           # 首选源失败时按顺位换源, 失败源冷却 6
 egress = "disabled"       # disabled / direct_dns / local_cdn / http_connect
 clash_fallback = "127.0.0.1:7890"   # 可选：仅允许 loopback，本地候选失败后最多回退一次
 
+[presence]
+display = "spacewar"      # spacewar: 好友侧播报真实游戏名; none: 保留 Steam 原生上报
+
+[family_share]
+enabled = false           # 出站 GamesPlayed 里摘掉列出的 AppID
+appids = []               # 普通 AppID 列表, 例如 [1234567]
+
 [update]
 enabled = true            # 启动时自动检查更新（默认开）
 ```
