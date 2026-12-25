@@ -27,9 +27,43 @@ pub struct HostConfig {
     pub update: UpdateSection,
     #[serde(default)]
     pub ticket: TicketSection,
+    /// 好友可见性: `display = "none"` 关闭在线修复名称广播改写.
+    #[serde(default)]
+    pub presence: PresenceSection,
+    /// 家庭共享同时玩: 出站上报里摘掉指定 AppID.
+    #[serde(default)]
+    pub family_share: FamilyShareSection,
     /// 工具 id 对应是否启用, 缺省走工具默认值.
     #[serde(default)]
     pub tools: ToolsSection,
+}
+
+/// 好友播报设置.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceSection {
+    #[serde(default = "default_presence_display")]
+    pub display: String,
+}
+
+impl Default for PresenceSection {
+    fn default() -> Self {
+        Self {
+            display: default_presence_display(),
+        }
+    }
+}
+
+fn default_presence_display() -> String {
+    "spacewar".into()
+}
+
+/// 家庭共享同时玩设置.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FamilyShareSection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub appids: Vec<u32>,
 }
 
 /// 票据 forge 配置.
@@ -690,6 +724,22 @@ paths = ["D:/extra/lua"]
         assert_eq!(config.log.level, "info");
         assert_eq!(config.manifest.url, "20770407");
         assert!(!config.manifest.failover);
+    }
+
+    #[test]
+    fn presence_and_family_share_sections_parse() {
+        let config = HostConfig::parse_str(
+            "[presence]\ndisplay = \"none\"\n[family_share]\nenabled = true\nappids = [1234567, 42]\n",
+        )
+        .unwrap();
+        assert_eq!(config.presence.display, "none");
+        assert!(config.family_share.enabled);
+        assert_eq!(config.family_share.appids, vec![1_234_567, 42]);
+
+        let defaults = HostConfig::parse_str("").unwrap();
+        assert_eq!(defaults.presence.display, "spacewar");
+        assert!(!defaults.family_share.enabled);
+        assert!(defaults.family_share.appids.is_empty());
     }
 
     #[test]
