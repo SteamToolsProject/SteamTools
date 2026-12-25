@@ -12,13 +12,13 @@ mod license;
 #[cfg(feature = "download-manifest")]
 mod manifest;
 mod manifest_code;
-#[cfg(feature = "download-request-code")]
 mod net_recv;
 mod net_send;
 mod onlinefix;
 mod onlinefix_hooks;
 mod ownership;
 mod pending_tickets;
+mod persona;
 mod pipe;
 mod presence;
 mod protection;

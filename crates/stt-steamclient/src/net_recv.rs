@@ -1,4 +1,6 @@
-//! manifest request code 的接收 hook.
+//! manifest request code 的接收 hook 与共享 RecvPkt hook.
+
+#![cfg_attr(not(feature = "download-request-code"), allow(dead_code))]
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -7,6 +9,7 @@ use std::sync::Mutex;
 use stt_hook::InlineHook;
 use stt_metadata::PatternStore;
 
+#[cfg(feature = "download-request-code")]
 use crate::request_code::ManifestCodeResponseRewrite;
 use crate::verified::resolve_verified_symbol;
 
@@ -33,6 +36,7 @@ type RecvPacketFn = unsafe extern "C" fn(*mut c_void, *mut NetPacket) -> *mut c_
 static TARGET: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ATTACHED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static PRESENCE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOK: Mutex<Option<InlineHook>> = Mutex::new(None);
 
 pub(crate) fn is_attached() -> bool {
@@ -45,6 +49,13 @@ pub(crate) fn is_active() -> bool {
 
 pub(crate) fn set_active(active: bool) {
     ACTIVE.store(active && is_attached(), Ordering::SeqCst);
+}
+
+/// 激活 presence 的入站 PersonaState 处理; RecvPkt 与 request-code 共用.
+pub(crate) fn try_install_presence_consumer(patterns: &PatternStore) -> Result<(), String> {
+    try_install(patterns)?;
+    PRESENCE_ACTIVE.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 pub(crate) fn try_install(patterns: &PatternStore) -> Result<(), String> {
@@ -93,24 +104,59 @@ unsafe extern "C" fn hk_recv_packet(object: *mut c_void, packet: *mut NetPacket)
     let Some(packet) = packet.as_mut() else {
         return call_original(target, object, packet);
     };
-    if !is_active() || packet.data.is_null() || packet.size as usize > MAX_PACKET_SIZE {
+    let presence_active = PRESENCE_ACTIVE.load(Ordering::SeqCst);
+    if (!is_active() && !presence_active)
+        || packet.data.is_null()
+        || packet.size as usize > MAX_PACKET_SIZE
+    {
         return call_original(target, object, packet);
     }
 
-    let input = std::slice::from_raw_parts(packet.data.cast_const(), packet.size as usize);
-    match crate::request_code::rewrite_manifest_code_runtime_response(2, input) {
-        ManifestCodeResponseRewrite::Passthrough => call_original(target, object, packet),
-        ManifestCodeResponseRewrite::Rewritten {
-            packet: mut data, ..
-        } => {
-            let Ok(size) = u32::try_from(data.len()) else {
-                return call_original(target, object, packet);
-            };
-            call_with_rewritten_packet(packet, &mut data, size, |packet| {
-                call_original(target, object, packet)
-            })
+    if presence_active {
+        // 借用当前 carrier packet 投递缓存的自身 PersonaState, 调完还原.
+        if let Some(mut inject) = crate::presence::take_pending_inject() {
+            if let Ok(inject_size) = u32::try_from(inject.len()) {
+                let _ = call_with_rewritten_packet(packet, &mut inject, inject_size, |packet| {
+                    call_original(target, object, packet)
+                });
+            }
+        }
+        let input = std::slice::from_raw_parts(packet.data.cast_const(), packet.size as usize);
+        if let Some(mut rewritten) = crate::presence::rewrite_incoming_frame(input) {
+            if let Ok(rewritten_size) = u32::try_from(rewritten.len()) {
+                return call_with_rewritten_packet(
+                    packet,
+                    &mut rewritten,
+                    rewritten_size,
+                    |packet| call_original(target, object, packet),
+                );
+            }
+            return call_original(target, object, packet);
         }
     }
+
+    if !is_active() {
+        return call_original(target, object, packet);
+    }
+    #[cfg(feature = "download-request-code")]
+    {
+        let input = std::slice::from_raw_parts(packet.data.cast_const(), packet.size as usize);
+        match crate::request_code::rewrite_manifest_code_runtime_response(2, input) {
+            ManifestCodeResponseRewrite::Passthrough => call_original(target, object, packet),
+            ManifestCodeResponseRewrite::Rewritten {
+                packet: mut data, ..
+            } => {
+                let Ok(size) = u32::try_from(data.len()) else {
+                    return call_original(target, object, packet);
+                };
+                call_with_rewritten_packet(packet, &mut data, size, |packet| {
+                    call_original(target, object, packet)
+                })
+            }
+        }
+    }
+    #[cfg(not(feature = "download-request-code"))]
+    call_original(target, object, packet)
 }
 
 unsafe fn call_with_rewritten_packet(
@@ -155,6 +201,8 @@ unsafe fn call_original_while_unhooked(call: impl FnOnce() -> *mut c_void) -> Op
     if hook.attach().is_err() {
         ATTACHED.store(false, Ordering::SeqCst);
         ACTIVE.store(false, Ordering::SeqCst);
+        PRESENCE_ACTIVE.store(false, Ordering::SeqCst);
+        #[cfg(feature = "download-request-code")]
         crate::net_send::deactivate_consumer(crate::DownloadCapability::RequestCode);
     }
     Some(result)
