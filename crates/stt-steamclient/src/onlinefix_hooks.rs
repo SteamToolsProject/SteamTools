@@ -1,4 +1,4 @@
-//! 在线修复启动 hook: SpawnProcess / BuildSpawnEnvBlock / OptedInMask.
+//! 在线修复启动 hook: SpawnProcess / BuildSpawnEnvBlock(V2) / OptedInMask.
 //!
 //! 对照上游 `src/Hook/Hooks_Misc.cpp`. 三个符号都走 pattern 验签, 缺一个就
 //! 跳过对应 hook; 不带 `-onlinefix` 的启动不改写 CGameID.
@@ -40,6 +40,19 @@ type BuildSpawnEnvBlockFn = unsafe extern "C" fn(
     u32,
     u8,
 ) -> i64;
+
+/// 新版 `BuildSpawnEnvBlockV2` 的调用约定: 参数收进调用方结构体.
+type BuildSpawnEnvBlockV2Fn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+) -> i64;
+
+/// `BuildSpawnEnvBlockV2` 入参结构体里 overlay CGameID 的偏移.
+const SPAWN_ENV_OVERLAY_GAME_ID_OFFSET: usize = 0x10;
 
 type OptedInMaskFn = unsafe extern "C" fn(*mut c_void, u32) -> i64;
 
@@ -97,13 +110,7 @@ pub fn try_install_onlinefix_hooks(patterns: &PatternStore) -> OnlineFixInstallR
         &SPAWN_HOOK,
         &mut report,
     );
-    install_one(
-        patterns,
-        "BuildSpawnEnvBlock",
-        hk_build_spawn_env_block as *const c_void,
-        &BUILD_ENV_HOOK,
-        &mut report,
-    );
+    install_build_env_hook(patterns, &mut report);
     install_one(
         patterns,
         "OptedInMask",
@@ -144,6 +151,55 @@ fn install_one(
             return;
         }
     };
+    // # Safety: addr 来自已验签 RVA; detour 签名与原函数一致.
+    let mut hook = match unsafe { InlineHook::new(addr, detour) } {
+        Ok(hook) => hook,
+        Err(error) => {
+            report.skipped.push((name, format!("hook new: {error}")));
+            return;
+        }
+    };
+    // # Safety: 地址来自已验证模块映像, 单线程安装期调用.
+    if let Err(error) = unsafe { hook.attach() } {
+        report.skipped.push((name, format!("attach: {error}")));
+        return;
+    }
+    *guard = Some(hook);
+    report.attached.push(name);
+}
+
+/// 新版用 `BuildSpawnEnvBlockV2`; 老 pattern 只有 `BuildSpawnEnvBlock` 时退回旧 ABI.
+fn install_build_env_hook(patterns: &PatternStore, report: &mut OnlineFixInstallReport) {
+    let mut guard = BUILD_ENV_HOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if guard.is_some() {
+        report.attached.push("BuildSpawnEnvBlock");
+        return;
+    }
+    let (name, addr, detour) =
+        match crate::verified::resolve_verified_symbol(patterns, "BuildSpawnEnvBlockV2") {
+            Ok(addr) => (
+                "BuildSpawnEnvBlockV2",
+                addr,
+                hk_build_spawn_env_block_v2 as *const c_void,
+            ),
+            Err(v2_error) => {
+                match crate::verified::resolve_verified_symbol(patterns, "BuildSpawnEnvBlock") {
+                    Ok(addr) => (
+                        "BuildSpawnEnvBlock",
+                        addr,
+                        hk_build_spawn_env_block as *const c_void,
+                    ),
+                    Err(_) => {
+                        report
+                            .skipped
+                            .push(("BuildSpawnEnvBlock", format!("v2: {v2_error}")));
+                        return;
+                    }
+                }
+            }
+        };
     // # Safety: addr 来自已验签 RVA; detour 签名与原函数一致.
     let mut hook = match unsafe { InlineHook::new(addr, detour) } {
         Ok(hook) => hook,
@@ -333,6 +389,59 @@ unsafe fn call_build_spawn_env_block_original(
             a10,
             a11,
         )
+    };
+    if detached {
+        let _ = unsafe { hook.attach() };
+    }
+    out
+}
+
+/// # Safety
+/// 须由对应原函数入口调用; 所有参数原样转发.
+unsafe extern "C" fn hk_build_spawn_env_block_v2(
+    p_this: *mut c_void,
+    context: *mut c_void,
+    a3: *mut c_void,
+    a4: *mut c_void,
+    a5: *mut c_void,
+    a6: *mut c_void,
+) -> i64 {
+    if !context.is_null() {
+        let slot =
+            unsafe { (context as *mut u8).add(SPAWN_ENV_OVERLAY_GAME_ID_OFFSET) as *mut u64 };
+        let raw = unsafe { std::ptr::read_unaligned(slot) };
+        if let Some(remapped) = crate::onlinefix::remap_overlay_cgame_id(raw) {
+            // # Safety: 只改调用方结构体里的 overlay CGameID.
+            unsafe { std::ptr::write_unaligned(slot, remapped) };
+            emit_log(&format!(
+                "onlinefix_env_overlay 480 -> {}",
+                crate::onlinefix::real_app_id().unwrap_or(0)
+            ));
+        }
+    }
+    call_build_spawn_env_block_v2_original(p_this, context, a3, a4, a5, a6)
+}
+
+unsafe fn call_build_spawn_env_block_v2_original(
+    p_this: *mut c_void,
+    context: *mut c_void,
+    a3: *mut c_void,
+    a4: *mut c_void,
+    a5: *mut c_void,
+    a6: *mut c_void,
+) -> i64 {
+    let mut guard = BUILD_ENV_HOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(hook) = guard.as_mut() else {
+        return 0;
+    };
+    let target = hook.target() as *const c_void;
+    let detached = hook.detach().is_ok();
+    // # Safety: target 是已验签原入口, 参数布局一致.
+    let out = unsafe {
+        let func: BuildSpawnEnvBlockV2Fn = std::mem::transmute(target);
+        func(p_this, context, a3, a4, a5, a6)
     };
     if detached {
         let _ = unsafe { hook.attach() };
