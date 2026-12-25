@@ -115,10 +115,12 @@ unsafe extern "C" fn hk_recv_packet(object: *mut c_void, packet: *mut NetPacket)
     if presence_active {
         // 借用当前 carrier packet 投递缓存的自身 PersonaState, 调完还原.
         if let Some(mut inject) = crate::presence::take_pending_inject() {
-            if let Ok(inject_size) = u32::try_from(inject.len()) {
+            let inject_len = inject.len();
+            if let Ok(inject_size) = u32::try_from(inject_len) {
                 let _ = call_with_rewritten_packet(packet, &mut inject, inject_size, |packet| {
                     call_original(target, object, packet)
                 });
+                crate::presence::log_inject_delivered(inject_len);
             }
         }
         let input = std::slice::from_raw_parts(packet.data.cast_const(), packet.size as usize);

@@ -407,6 +407,10 @@ pub(crate) fn take_pending_inject() -> Option<Vec<u8>> {
     rt.inject_packet.take()
 }
 
+pub(crate) fn log_inject_delivered(bytes: usize) {
+    emit_log(&format!("presence_inject_delivered bytes={bytes}"));
+}
+
 /// 处理入站帧: 缓存自身 PersonaState 模板, 跟踪中的游戏存在时回写游戏字段;
 /// 家庭共享名单开启时摘掉停玩指令与运行占用通知.
 pub(crate) fn rewrite_incoming_frame(packet: &[u8]) -> Option<Vec<u8>> {
