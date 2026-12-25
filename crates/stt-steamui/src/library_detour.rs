@@ -2,7 +2,8 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use stt_config::{ToolId, ToolRegistry};
 use stt_core::AppId;
@@ -13,18 +14,32 @@ use stt_platform::{module_info, ModuleInfo};
 use crate::install::{
     plan_library_ux_install, LibraryUxInstallReport, LibraryUxInstallStatus, LIBRARY_UX_SYMBOLS,
 };
-use crate::library_ux::{LibraryUx, RemovalDrainAction};
+use crate::library_ux::{
+    AdditionDrainOutcome, LibraryUx, RemovalDrainAction, MAX_ADDITIONS_PER_FRAME,
+};
 
 /// 偏移 28, GetOwnershipFlags 返回 a1+28.
 pub const C_STEAM_APP_OWNERSHIP_FLAGS: usize = 28;
 /// 偏移 44, GetPurchaseTime 返回 a1+44.
 pub const C_STEAM_APP_PURCHASED_TIME: usize = 44;
-/// 偏移 60, GetAppState 返回 a1+60.
-pub const C_STEAM_APP_APP_STATE_FLAGS: usize = 60;
+/// 偏移 32, CSteamApp::GetAppState 返回 a1+32.
+pub const C_STEAM_APP_APP_STATE_FLAGS: usize = 32;
 /// 偏移 48, RepeatedField<u32> 的 size/cap/elements 布局.
 pub const C_APP_OVERVIEW_CHANGE_REMOVED_APPID: usize = 48;
 pub const E_APP_STATE_UNINSTALLED: u32 = 1;
-/// RunFrame 原调用点实测传 2.
+
+const E_APP_OWNERSHIP_FLAGS_OWNS_LICENSE: u32 = 0x0001;
+const E_APP_OWNERSHIP_FLAGS_FREE_LICENSE: u32 = 0x0002;
+const E_APP_OWNERSHIP_FLAGS_SHARED_LICENSE: u32 = 0x0020;
+const E_APP_OWNERSHIP_FLAGS_LICENSE_LOCKED: u32 = 0x0100;
+const E_APP_OWNERSHIP_FLAGS_LICENSE_PERMANENT: u32 = 0x0800;
+const ACTIVE_LICENSE_MASK: u32 = E_APP_OWNERSHIP_FLAGS_OWNS_LICENSE
+    | E_APP_OWNERSHIP_FLAGS_FREE_LICENSE
+    | E_APP_OWNERSHIP_FLAGS_SHARED_LICENSE;
+
+/// 新条目用 AddedOrCreated, 只更新已有条目会被 Steam 忽略.
+const E_APP_CHANGE_FLAGS_ADDED_OR_CREATED: u64 = 1;
+/// 移除或配置变更用 AppInfoOrConfig.
 const E_APP_CHANGE_FLAGS_APP_INFO_OR_CONFIG: u64 = 2;
 
 static FN_RUN_FRAME: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -54,16 +69,31 @@ static DRAINED: AtomicU64 = AtomicU64::new(0);
 static FILL_IN_HITS: AtomicU64 = AtomicU64::new(0);
 static BUILD_COMPLETE_HITS: AtomicU64 = AtomicU64::new(0);
 static MARK_CHANGE_HITS: AtomicU64 = AtomicU64::new(0);
+static ADDITIONS_PUSHED: AtomicU64 = AtomicU64::new(0);
+static ADDITIONS_GAVE_UP: AtomicU64 = AtomicU64::new(0);
 
-static UX: std::sync::OnceLock<&'static LibraryUx> = std::sync::OnceLock::new();
+static UX: OnceLock<&'static LibraryUx> = OnceLock::new();
+type LicenseValidator = fn(AppId) -> bool;
+static LICENSE_VALIDATOR: OnceLock<LicenseValidator> = OnceLock::new();
 
 /// host 注入的全局库 UX 状态机, 只设一次.
 pub fn register_ux(ux: &'static LibraryUx) {
     let _ = UX.set(ux);
 }
 
+/// host 注入实拥有/家庭共享许可判断, 移除时不能误摘这些 app.
+pub fn register_license_validator(validator: LicenseValidator) {
+    let _ = LICENSE_VALIDATOR.set(validator);
+}
+
 fn ux() -> Option<&'static LibraryUx> {
     UX.get().copied()
+}
+
+fn has_valid_license(app_id: AppId) -> bool {
+    LICENSE_VALIDATOR
+        .get()
+        .is_some_and(|validator| validator(app_id))
 }
 
 /// 统计顺序: run_frame, drained, fill_in, build_complete, mark_change.
@@ -74,6 +104,15 @@ pub fn library_detour_stats() -> (u64, u64, u64, u64, u64) {
         FILL_IN_HITS.load(Ordering::Relaxed),
         BUILD_COMPLETE_HITS.load(Ordering::Relaxed),
         MARK_CHANGE_HITS.load(Ordering::Relaxed),
+    )
+}
+
+/// 统计顺序: pushed, gave_up, pending.
+pub fn library_addition_stats() -> (u64, u64, usize) {
+    (
+        ADDITIONS_PUSHED.load(Ordering::Relaxed),
+        ADDITIONS_GAVE_UP.load(Ordering::Relaxed),
+        ux().map_or(0, LibraryUx::pending_additions_len),
     )
 }
 
@@ -385,24 +424,25 @@ unsafe extern "C" fn hk_mark_app_change(
 }
 
 /// # Safety
-/// this 是 controller.
+/// this 是 controller; 调用期间四个补丁都已卸下.
 unsafe extern "C" fn hk_run_frame(controller: *mut c_void) -> *mut c_void {
     RUN_FRAME_HITS.fetch_add(1, Ordering::Relaxed);
-    if let Some(ux) = ux() {
-        let pending = ux.take_pending_removals();
-        if !pending.is_empty() {
-            DRAINED.fetch_add(pending.len() as u64, Ordering::Relaxed);
-            drain_removals(ux, controller, &pending);
-        }
-    }
     let target = FN_RUN_FRAME.load(Ordering::SeqCst);
     if target.is_null() {
         return std::ptr::null_mut();
     }
+    // 卸补丁后原入口可直调; 新增/移除的 MarkAppChange 也在同一窗口里调.
     // # Safety
     // 卸补丁后 target 即原入口.
     unsafe {
         call_while_unhooked(|| {
+            let source = APP_CHANGE_SOURCE.load(Ordering::Relaxed);
+            if !source.is_null() {
+                if let Some(ux) = ux() {
+                    drain_additions(ux, controller, source);
+                    drain_removals(ux, controller, source);
+                }
+            }
             let f: RunFrameFn = std::mem::transmute(target);
             f(controller)
         })
@@ -410,19 +450,98 @@ unsafe extern "C" fn hk_run_frame(controller: *mut c_void) -> *mut c_void {
     }
 }
 
-/// 清 OwnershipFlags 并通知 UI.
-fn drain_removals(ux: &LibraryUx, controller: *mut c_void, pending: &[AppId]) {
+/// 让 CSteamApp 看起来已拥有: 清 LicenseLocked, 无有效许可时补 OwnsLicense|LicensePermanent.
+///
+/// # Safety
+/// `p_app` 须为有效 CSteamApp*.
+unsafe fn apply_fake_ownership(p_app: *mut c_void, purchase_time: Option<u32>) {
+    let flags = read_u32(p_app, C_STEAM_APP_OWNERSHIP_FLAGS);
+    let mut updated = flags & !E_APP_OWNERSHIP_FLAGS_LICENSE_LOCKED;
+    if updated & ACTIVE_LICENSE_MASK == 0 {
+        updated |= E_APP_OWNERSHIP_FLAGS_OWNS_LICENSE | E_APP_OWNERSHIP_FLAGS_LICENSE_PERMANENT;
+    }
+    if updated != flags {
+        write_u32(p_app, C_STEAM_APP_OWNERSHIP_FLAGS, updated);
+    }
+    if let Some(t) = purchase_time.filter(|t| *t != 0) {
+        write_u32(p_app, C_STEAM_APP_PURCHASED_TIME, t);
+    }
+}
+
+/// 每帧最多补推 64 个待入库 app; 全新的 app 用 AddedOrCreated 通知 UI.
+///
+/// # Safety
+/// 调用时必须已卸补丁 (FN_GET_APP_BY_ID / FN_MARK_APP_CHANGE 直调原入口).
+fn drain_additions(ux: &LibraryUx, controller: *mut c_void, source: *mut c_void) {
     let get_app = FN_GET_APP_BY_ID.load(Ordering::SeqCst);
     let mark = FN_MARK_APP_CHANGE.load(Ordering::SeqCst);
-    if get_app.is_null() || mark.is_null() || controller.is_null() {
+    if get_app.is_null() || mark.is_null() || controller.is_null() || source.is_null() {
         return;
     }
-    for &app_id in pending {
-        // 配置里受管则跳过.
-        if ux.is_owned(app_id) {
+    let batch = ux.take_pending_additions_batch(MAX_ADDITIONS_PER_FRAME);
+    if batch.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    for app_id in batch {
+        // # Safety
+        // 补丁已卸, 直调原 GetAppByID; bCreate 必须为 false, 否则会造出空壳条目.
+        let p_app = unsafe {
+            let f: GetAppByIDFn = std::mem::transmute(get_app);
+            f(controller, app_id, 0)
+        };
+        if p_app.is_null() {
+            if ux.defer_addition(app_id, now) == AdditionDrainOutcome::GaveUp {
+                ADDITIONS_GAVE_UP.fetch_add(1, Ordering::Relaxed);
+            }
             continue;
         }
-        let action = LibraryUx::decide_removal(false, false);
+        ux.finish_addition(app_id);
+        // # Safety
+        // p_app 为 CSteamApp*, 偏移已钉; MarkAppChange 已在卸钩窗口内.
+        unsafe {
+            apply_fake_ownership(p_app, ux.purchase_time(app_id));
+            let f: MarkAppChangeFn = std::mem::transmute(mark);
+            f(source, app_id, E_APP_CHANGE_FLAGS_ADDED_OR_CREATED);
+        }
+        ADDITIONS_PUSHED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// 清 OwnershipFlags 并通知 UI.
+///
+/// # Safety
+/// 调用时必须已卸补丁.
+fn drain_removals(ux: &LibraryUx, controller: *mut c_void, source: *mut c_void) {
+    let get_app = FN_GET_APP_BY_ID.load(Ordering::SeqCst);
+    let mark = FN_MARK_APP_CHANGE.load(Ordering::SeqCst);
+    if get_app.is_null() || mark.is_null() || controller.is_null() || source.is_null() {
+        return;
+    }
+    let pending = ux.take_pending_removals();
+    if pending.is_empty() {
+        return;
+    }
+    DRAINED.fetch_add(pending.len() as u64, Ordering::Relaxed);
+    for app_id in pending {
+        // 配置里仍受管, 或有原生/家庭共享许可, 不从库里摘掉.
+        if ux.is_owned(app_id) || has_valid_license(app_id) {
+            continue;
+        }
+        // # Safety
+        // 补丁已卸, 直调原 GetAppByID.
+        let p_app = unsafe {
+            let f: GetAppByIDFn = std::mem::transmute(get_app);
+            f(controller, app_id, 0)
+        };
+        if p_app.is_null() {
+            continue;
+        }
+        // # Safety
+        // p_app 为 CSteamApp*, 偏移已钉.
+        let uninstalled =
+            unsafe { read_u32(p_app, C_STEAM_APP_APP_STATE_FLAGS) == E_APP_STATE_UNINSTALLED };
+        let action = LibraryUx::decide_removal(false, uninstalled);
         let mark_removed = matches!(
             action,
             RemovalDrainAction::ClearOwnership {
@@ -430,34 +549,18 @@ fn drain_removals(ux: &LibraryUx, controller: *mut c_void, pending: &[AppId]) {
             }
         );
         // # Safety
-        // 未 hook 原函数, 直接调用.
-        let p_app = unsafe {
-            let f: GetAppByIDFn = std::mem::transmute(get_app);
-            f(controller, app_id, 0)
-        };
-        if !p_app.is_null() {
-            // # Safety
-            // p_app 为 CSteamApp* (560 字节对象); 偏移已钉.
-            unsafe {
-                write_u32(p_app, C_STEAM_APP_OWNERSHIP_FLAGS, 0);
-            }
-            if mark_removed {
-                let state = unsafe { read_u32(p_app, C_STEAM_APP_APP_STATE_FLAGS) };
-                if state == E_APP_STATE_UNINSTALLED {
-                    ux.mark_removed(app_id);
-                }
-            }
+        // p_app 为 CSteamApp*, OwnershipFlags 偏移已钉.
+        unsafe {
+            write_u32(p_app, C_STEAM_APP_OWNERSHIP_FLAGS, 0);
+        }
+        if mark_removed {
+            ux.mark_removed(app_id);
         }
         // # Safety
-        // source 由 MarkAppChange detour 捕获, 调用前卸补丁.
-        let source = APP_CHANGE_SOURCE.load(Ordering::Relaxed);
-        if !source.is_null() {
-            unsafe {
-                call_while_unhooked(|| {
-                    let f: MarkAppChangeFn = std::mem::transmute(mark);
-                    f(source, app_id, E_APP_CHANGE_FLAGS_APP_INFO_OR_CONFIG)
-                });
-            }
+        // 补丁已卸, 直调原 MarkAppChange; p_app 非空才通知, 避免未初始化断言.
+        unsafe {
+            let f: MarkAppChangeFn = std::mem::transmute(mark);
+            f(source, app_id, E_APP_CHANGE_FLAGS_APP_INFO_OR_CONFIG);
         }
     }
 }
@@ -477,14 +580,16 @@ unsafe extern "C" fn hk_fill_in(
             let vtable = *(p_app as *const *const c_void);
             if !vtable.is_null() {
                 let first_slot = *(vtable as *const *const c_void);
-                let get_app_id: unsafe extern "C" fn(*mut c_void) -> u32 =
-                    std::mem::transmute::<*const c_void, _>(first_slot);
-                let app_id = unsafe { get_app_id(p_app) };
-                if let Some(t) = ux.purchase_time(app_id) {
-                    // # Safety
-                    // 偏移已钉 (GetPurchaseTime 返回 a1+44).
-                    unsafe {
-                        write_u32(p_app, C_STEAM_APP_PURCHASED_TIME, t);
+                if !first_slot.is_null() {
+                    let get_app_id: unsafe extern "C" fn(*mut c_void) -> u32 =
+                        std::mem::transmute::<*const c_void, _>(first_slot);
+                    let app_id = unsafe { get_app_id(p_app) };
+                    if ux.is_owned(app_id) {
+                        // # Safety
+                        // p_app 为 CSteamApp*, 偏移已钉.
+                        unsafe {
+                            apply_fake_ownership(p_app, ux.purchase_time(app_id));
+                        }
                     }
                 }
             }
@@ -528,7 +633,8 @@ unsafe extern "C" fn hk_build_complete(
         .unwrap_or(std::ptr::null_mut())
     };
 
-    // 全量重建后重注入 removed_appid, 避免已移除 app 闪回.
+    // 全量重建后重注入 removed_appid, 避免已移除 app 闪回; 补完立即清空,
+    // 否则后续每次重建都带移除标记, Steam 会忽略同批新增.
     let repeated_add = FN_REPEATED_ADD.load(Ordering::SeqCst);
     if !change.is_null() && !repeated_add.is_null() {
         if let Some(ux) = ux() {
@@ -538,12 +644,13 @@ unsafe extern "C" fn hk_build_complete(
                 // change+48 是 removed_appid RepeatedField<u32> (布局已钉).
                 let field =
                     (change as *mut u8).add(C_APP_OVERVIEW_CHANGE_REMOVED_APPID) as *mut c_void;
-                for id in removed {
+                for &id in &removed {
                     unsafe {
                         let f: RepeatedFieldAddFn = std::mem::transmute(repeated_add);
                         f(field, &id);
                     }
                 }
+                ux.clear_removed_ids(&removed);
             }
         }
     }
@@ -639,8 +746,52 @@ mod tests {
         // 与 IDA 实测保持一致, 防止误改.
         assert_eq!(C_STEAM_APP_OWNERSHIP_FLAGS, 28);
         assert_eq!(C_STEAM_APP_PURCHASED_TIME, 44);
-        assert_eq!(C_STEAM_APP_APP_STATE_FLAGS, 60);
+        assert_eq!(C_STEAM_APP_APP_STATE_FLAGS, 32);
         assert_eq!(C_APP_OVERVIEW_CHANGE_REMOVED_APPID, 48);
         assert_eq!(E_APP_STATE_UNINSTALLED, 1);
+    }
+
+    #[test]
+    fn apply_fake_ownership_unlocks_and_sets_permanent() {
+        let mut buf = vec![0u8; 0x40];
+        let app = buf.as_mut_ptr() as *mut c_void;
+        // 仅 LicenseLocked, 应清掉并补 OwnsLicense|LicensePermanent.
+        unsafe {
+            write_u32(
+                app,
+                C_STEAM_APP_OWNERSHIP_FLAGS,
+                E_APP_OWNERSHIP_FLAGS_LICENSE_LOCKED,
+            );
+            apply_fake_ownership(app, Some(1700000000));
+        }
+        assert_eq!(
+            unsafe { read_u32(app, C_STEAM_APP_OWNERSHIP_FLAGS) },
+            E_APP_OWNERSHIP_FLAGS_OWNS_LICENSE | E_APP_OWNERSHIP_FLAGS_LICENSE_PERMANENT
+        );
+        assert_eq!(
+            unsafe { read_u32(app, C_STEAM_APP_PURCHASED_TIME) },
+            1700000000
+        );
+    }
+
+    #[test]
+    fn apply_fake_ownership_keeps_existing_license_bits() {
+        let mut buf = vec![0u8; 0x40];
+        let app = buf.as_mut_ptr() as *mut c_void;
+        // 已有 FreeLicense, 不应再塞 OwnsLicense.
+        unsafe {
+            write_u32(
+                app,
+                C_STEAM_APP_OWNERSHIP_FLAGS,
+                E_APP_OWNERSHIP_FLAGS_FREE_LICENSE | E_APP_OWNERSHIP_FLAGS_LICENSE_LOCKED,
+            );
+            apply_fake_ownership(app, None);
+        }
+        assert_eq!(
+            unsafe { read_u32(app, C_STEAM_APP_OWNERSHIP_FLAGS) },
+            E_APP_OWNERSHIP_FLAGS_FREE_LICENSE
+        );
+        // 购买时间 0 不应覆盖.
+        assert_eq!(unsafe { read_u32(app, C_STEAM_APP_PURCHASED_TIME) }, 0);
     }
 }

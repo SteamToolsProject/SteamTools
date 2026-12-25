@@ -11,9 +11,10 @@ mod store_debug;
 mod store_inject;
 
 pub use library_detour::{
-    is_attached as library_detour_attached, library_detour_stats, register_ux,
-    try_install_library_detours, C_APP_OVERVIEW_CHANGE_REMOVED_APPID, C_STEAM_APP_APP_STATE_FLAGS,
-    C_STEAM_APP_OWNERSHIP_FLAGS, C_STEAM_APP_PURCHASED_TIME, E_APP_STATE_UNINSTALLED,
+    is_attached as library_detour_attached, library_addition_stats, library_detour_stats,
+    register_license_validator, register_ux, try_install_library_detours,
+    C_APP_OVERVIEW_CHANGE_REMOVED_APPID, C_STEAM_APP_APP_STATE_FLAGS, C_STEAM_APP_OWNERSHIP_FLAGS,
+    C_STEAM_APP_PURCHASED_TIME, E_APP_STATE_UNINSTALLED,
 };
 
 pub use cdp_bridge::{
