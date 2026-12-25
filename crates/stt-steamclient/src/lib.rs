@@ -14,13 +14,13 @@ mod manifest;
 mod manifest_code;
 #[cfg(feature = "download-request-code")]
 mod net_recv;
-#[cfg(any(feature = "download-token", feature = "download-request-code"))]
 mod net_send;
 mod onlinefix;
 mod onlinefix_hooks;
 mod ownership;
 mod pending_tickets;
 mod pipe;
+mod presence;
 mod protection;
 mod protection_process;
 #[cfg(feature = "download-request-code")]
@@ -28,7 +28,6 @@ mod request_code;
 #[cfg(feature = "download-token")]
 mod token;
 mod verified;
-#[cfg(any(feature = "download-token", feature = "download-request-code"))]
 mod wire;
 
 pub use denuvo::{DenuvoAuthStage, DenuvoAuthState, END_DENUVO_VERIFICATION_HANDSHAKE};
@@ -74,6 +73,10 @@ pub use onlinefix_hooks::{
 pub use ownership::{
     app_is_configured, configured_in_rules, decide_ownership_rewrite, ForgedOwnershipFields,
     OwnershipRewrite,
+};
+pub use presence::{
+    is_presence_net_hook_attached, replace_family_share_apps, set_game_name_root,
+    set_presence_broadcast, try_install_presence_net_hook, PresenceRewrite,
 };
 pub use protection::{
     scan_protection_bytes, scan_protection_file, DetectionMethod, ProtectionScan, OEP_PATTERN,

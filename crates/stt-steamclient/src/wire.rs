@@ -12,6 +12,10 @@ pub(crate) struct WireField<'a> {
     pub(crate) value: WireValue<'a>,
 }
 
+#[cfg_attr(
+    not(any(feature = "download-token", feature = "download-request-code")),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum WireValue<'a> {
     Varint(u64),

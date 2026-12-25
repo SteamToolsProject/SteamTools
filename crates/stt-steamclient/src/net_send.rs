@@ -1,5 +1,10 @@
 //! 多个 consumer 共用的发送 hook.
 
+#![cfg_attr(
+    not(any(feature = "download-token", feature = "download-request-code")),
+    allow(dead_code)
+)]
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::Mutex;
@@ -7,12 +12,12 @@ use std::sync::Mutex;
 use stt_hook::InlineHook;
 use stt_metadata::PatternStore;
 
-#[cfg(any(feature = "download-request-code", feature = "download-token"))]
-use crate::net_recv::MAX_PACKET_SIZE;
 use crate::verified::resolve_verified_symbol;
 use crate::{DownloadCapability, DownloadCapabilityStatus, DownloadKitReport};
 
 const SYMBOL: &str = "BBuildAndAsyncSendFrame";
+/// 单帧上限: 8 字节头加 1024 命令前缀加 64 KiB 载荷.
+const MAX_PACKET_SIZE: usize = 8 + 1024 + 65_536;
 
 type BuildAndSendFrameFn = unsafe extern "C" fn(*mut c_void, u8, *mut u8, u32) -> u8;
 
@@ -20,10 +25,49 @@ static TARGET: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ATTACHED: AtomicBool = AtomicBool::new(false);
 static TOKEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static REQUEST_CODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PRESENCE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOK: Mutex<Option<InlineHook>> = Mutex::new(None);
 
 pub(crate) fn is_consumer_attached(capability: DownloadCapability) -> bool {
     ATTACHED.load(Ordering::SeqCst) && consumer_active(capability).load(Ordering::SeqCst)
+}
+
+pub(crate) fn is_presence_attached() -> bool {
+    ATTACHED.load(Ordering::SeqCst) && PRESENCE_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// 安装/激活 presence 出站改写 consumer; 与 token/request_code 共用同一 hook.
+pub(crate) fn try_install_presence_consumer(patterns: &PatternStore) -> Result<(), String> {
+    let mut slot = HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hook) = slot.as_mut() {
+        if !hook.is_installed() {
+            // # Safety
+            // 地址此前已按 SHA 和入口签名验证过.
+            unsafe { hook.attach() }
+                .map_err(|error| format!("send hook reattach failed: {error}"))?;
+        }
+        ATTACHED.store(true, Ordering::SeqCst);
+        PRESENCE_ACTIVE.store(true, Ordering::SeqCst);
+        return Ok(());
+    }
+    let target = resolve_verified_symbol(patterns, SYMBOL).map_err(|error| error.to_string())?;
+    // # Safety
+    // SHA, RVA 和入口签名已验证.
+    let mut hook = unsafe { InlineHook::new(target, hk_send_frame as *const c_void) }
+        .map_err(|error| format!("send hook init failed: {error}"))?;
+    TARGET.store(target, Ordering::SeqCst);
+    // # Safety
+    // target 和 detour ABI 已验证.
+    if let Err(error) = unsafe { hook.attach() } {
+        TARGET.store(std::ptr::null_mut(), Ordering::SeqCst);
+        return Err(format!("send hook attach failed: {error}"));
+    }
+    *slot = Some(hook);
+    ATTACHED.store(true, Ordering::SeqCst);
+    PRESENCE_ACTIVE.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 #[cfg(feature = "download-request-code")]
@@ -181,6 +225,26 @@ unsafe extern "C" fn hk_send_frame(
     let target = TARGET.load(Ordering::SeqCst);
     if target.is_null() {
         return 0;
+    }
+
+    if PRESENCE_ACTIVE.load(Ordering::SeqCst) && !data.is_null() && size as usize <= MAX_PACKET_SIZE
+    {
+        let packet = std::slice::from_raw_parts(data.cast_const(), size as usize);
+        if let crate::presence::PresenceRewrite::Rewritten {
+            packet: mut rewritten,
+            ..
+        } = crate::presence::rewrite_presence_frame(u32::from(opcode), packet)
+        {
+            if let Ok(rewritten_size) = u32::try_from(rewritten.len()) {
+                return call_original(
+                    target,
+                    object,
+                    opcode,
+                    rewritten.as_mut_ptr(),
+                    rewritten_size,
+                );
+            }
+        }
     }
 
     #[cfg(feature = "download-request-code")]
