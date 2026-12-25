@@ -16,6 +16,8 @@ mod manifest_code;
 mod net_recv;
 #[cfg(any(feature = "download-token", feature = "download-request-code"))]
 mod net_send;
+mod onlinefix;
+mod onlinefix_hooks;
 mod ownership;
 mod pending_tickets;
 mod pipe;
@@ -65,6 +67,9 @@ pub use manifest_code::{
     ManifestCodeFailureKind, ManifestCodeProvider, ManifestCodeProviderResult, ManifestCodeRequest,
     ManifestCodeResolution, ManifestCodeResolverChain, ManifestCodeStage, ManifestCodeTraceEntry,
     ManifestCodeTraceOutcome, ManifestCodeUnresolved,
+};
+pub use onlinefix_hooks::{
+    is_onlinefix_hook_ready, try_install_onlinefix_hooks, OnlineFixInstallReport,
 };
 pub use ownership::{
     app_is_configured, configured_in_rules, decide_ownership_rewrite, ForgedOwnershipFields,

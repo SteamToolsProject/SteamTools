@@ -351,6 +351,9 @@ unsafe extern "C" fn hk_ipc_process_message(
 
     // 握手消息先喂 pipe 层, 识别进程/AppID 并驱动 Denuvo 授权状态机.
     unsafe { crate::pipe::handle_ipc_message(pipe, p_read) };
+    // onlinefix 需要在原函数处理前观察 SteamNetworkingSockets 接口调用,
+    // 这样紧随其后的 GetAppID 才会保留 480.
+    unsafe { detect_onlinefix_networking_sockets(p_read) };
 
     // 先调原函数让 steamclient 正常处理 (含写响应).
     // record/forge 都在原函数返回后检查响应, 不改请求.
@@ -435,6 +438,72 @@ unsafe fn forge_response(p_read: *mut u8, p_write: *mut u8, pipe: u32) {
         handle_encrypted_ticket_response(p_write, pipe);
     } else if method.func_hash == ipc_table::M_GET_API_CALL_RESULT.func_hash {
         handle_get_api_call_result(&mut read, p_write);
+    } else if method.func_hash == ipc_table::M_GET_APP_ID.func_hash {
+        unsafe { handle_get_app_id_response(p_write) };
+    }
+}
+
+/// 观察请求里的接口调用: IClientNetworkingSocketsSerialized 表示 P2P 已启动.
+///
+/// # Safety
+/// p_read 须指向有效 CUtlBuffer.
+unsafe fn detect_onlinefix_networking_sockets(p_read: *const u8) {
+    if !crate::onlinefix::is_active() || crate::onlinefix::should_report_onlinefix_app_id() {
+        return;
+    }
+    let Some(len) = (unsafe { crate::ipc::ipc_buffer::written_len(p_read) }) else {
+        return;
+    };
+    let Some(mut view) =
+        (unsafe { crate::ipc::ipc_buffer::ReadView::from_buffer_head(p_read, len) })
+    else {
+        return;
+    };
+    let Some(header) = ipc_message::parse_request_header(&mut view) else {
+        return;
+    };
+    if header.command == COMMAND_INTERFACE_CALL
+        && header.interface == ipc_table::INTERFACE_CLIENT_NETWORKING_SOCKETS_SERIALIZED
+        && crate::onlinefix::notify_networking_sockets_used()
+    {
+        emit_log(&format!(
+            "onlinefix_networking_sockets active app={} realappid={}",
+            crate::onlinefix::real_app_id().unwrap_or(0),
+            crate::onlinefix::suppress_app_id_flip()
+        ));
+    }
+}
+
+/// GetAppID: 启动期把原生 480 改回真实 AppID; 联机阶段保留 480.
+///
+/// # Safety
+/// p_write 须指向有效 CUtlBuffer.
+unsafe fn handle_get_app_id_response(p_write: *mut u8) {
+    if !crate::onlinefix::is_active() || crate::onlinefix::should_report_onlinefix_app_id() {
+        return;
+    }
+    let Some(real_app_id) = crate::onlinefix::real_app_id() else {
+        return;
+    };
+    let mut response = unsafe { crate::ipc::ipc_buffer::read_buffer_written(p_write, 5) };
+    if response.len() < 5 {
+        return;
+    }
+    let Some(current) = ipc_message::parse_get_app_id_response(&response) else {
+        return;
+    };
+    if current == real_app_id || !ipc_message::apply_get_app_id_response(&mut response, real_app_id)
+    {
+        return;
+    }
+    let Some(capacity) = (unsafe { buffer_capacity(p_write) }) else {
+        return;
+    };
+    let Some(view) = (unsafe { WriteView::from_buffer(p_write, capacity) }) else {
+        return;
+    };
+    if view.patch_bytes(1, &response[1..5]) {
+        emit_log(&format!("onlinefix_get_appid {current} -> {real_app_id}"));
     }
 }
 
@@ -447,55 +516,47 @@ unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8, pipe:
         Some(r) => r,
         None => return,
     };
-    emit_log(&format!("ipc_forge_try app={}", req.app_id));
-    // 原生许可透传: Steam 自己会签真票, 不覆盖.
-    if crate::hooks::is_native_owned(req.app_id) {
-        emit_log(&format!(
-            "ipc_forge_skip app={} reason=native_owned",
-            req.app_id
-        ));
-        return;
-    }
-    // 只服务配置内 app, 避免碰无关游戏的票.
-    if !crate::hooks::is_configured(req.app_id) {
-        emit_log(&format!(
-            "ipc_forge_skip app={} reason=unconfigured",
-            req.app_id
-        ));
-        return;
+    // onlinefix: 游戏按 480 启动, 请求 480 的票时映射回真实 AppID.
+    let onlinefix_app_id = crate::onlinefix::onlinefix_ticket_app_id(req.app_id);
+    let app_id = onlinefix_app_id.unwrap_or(req.app_id);
+    if let Some(real_app_id) = onlinefix_app_id {
+        emit_log(&format!("ipc_onlinefix_remap app=480 -> {real_app_id}"));
+    } else {
+        emit_log(&format!("ipc_forge_try app={app_id}"));
+        // 原生许可透传: Steam 自己会签真票, 不覆盖.
+        if crate::hooks::is_native_owned(app_id) {
+            emit_log(&format!("ipc_forge_skip app={app_id} reason=native_owned"));
+            return;
+        }
+        // 只服务配置内 app, 避免碰无关游戏的票.
+        if !crate::hooks::is_configured(app_id) {
+            emit_log(&format!("ipc_forge_skip app={app_id} reason=unconfigured"));
+            return;
+        }
     }
     // OST 语义: cbMaxTicket < 0 不处理; 0 没有写入空间.
     let Ok(cb_max) = usize::try_from(req.cb_max_ticket) else {
-        emit_log(&format!(
-            "ipc_forge_skip app={} reason=cbmax_neg",
-            req.app_id
-        ));
+        emit_log(&format!("ipc_forge_skip app={app_id} reason=cbmax_neg"));
         return;
     };
     if cb_max == 0 {
-        emit_log(&format!(
-            "ipc_forge_skip app={} reason=cbmax_zero",
-            req.app_id
-        ));
+        emit_log(&format!("ipc_forge_skip app={app_id} reason=cbmax_zero"));
         return;
     }
     // 已绑定管道的进程按 Denuvo 授权窗口分流: 窗口内只给凭据库原生票,
     // 窗口外真游戏才 forge, 外部工具保持原生票.
     if crate::pipe::is_pipe_known(pipe) {
         if crate::pipe::is_authorized_pipe(pipe) {
-            unsafe { write_credential_ticket_response(p_write, req.app_id, cb_max) };
+            unsafe { write_credential_ticket_response(p_write, app_id, cb_max) };
             return;
         }
         if !crate::pipe::is_game_pipe(pipe) {
-            emit_log(&format!(
-                "ipc_forge_skip app={} reason=external_pipe",
-                req.app_id
-            ));
+            emit_log(&format!("ipc_forge_skip app={app_id} reason=external_pipe"));
             return;
         }
     }
     // 内存 donor 优先, 再回退静态票池; 账号过滤.
-    let (forged, donor_source) = match forge_with_donors(req.app_id) {
+    let (forged, donor_source) = match forge_with_donors(app_id) {
         Some(pair) => pair,
         None => {
             let account = current_account();
@@ -509,8 +570,7 @@ unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8, pipe:
                 .filter(|(_, b)| account.is_none_or(|acc| ticket_forge::account_id(b) == Some(acc)))
                 .count();
             emit_log(&format!(
-                "ipc_forge_skip app={} reason=no_donor pool={} usable={} same={} has_account={}",
-                req.app_id,
+                "ipc_forge_skip app={app_id} reason=no_donor pool={} usable={} same={} has_account={}",
                 pool.len(),
                 usable,
                 same,
@@ -521,10 +581,7 @@ unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8, pipe:
     };
     // 票全长 (含 4B AppID) 须放得进 pTicket 定长区.
     if forged.bytes.len() > cb_max {
-        emit_log(&format!(
-            "ipc_forge_skip app={} reason=too_large",
-            req.app_id
-        ));
+        emit_log(&format!("ipc_forge_skip app={app_id} reason=too_large"));
         return;
     }
 
@@ -532,8 +589,7 @@ unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8, pipe:
         Some(n) => n,
         None => {
             emit_log(&format!(
-                "ipc_forge_skip app={} reason=no_write_capacity",
-                req.app_id
+                "ipc_forge_skip app={app_id} reason=no_write_capacity"
             ));
             return;
         }
@@ -541,10 +597,7 @@ unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8, pipe:
     let mut write = match unsafe { WriteView::from_buffer(p_write, write_end) } {
         Some(v) => v,
         None => {
-            emit_log(&format!(
-                "ipc_forge_skip app={} reason=no_write_view",
-                req.app_id
-            ));
+            emit_log(&format!("ipc_forge_skip app={app_id} reason=no_write_view"));
             return;
         }
     };
@@ -565,14 +618,12 @@ unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8, pipe:
         ipc_message::ResponseRewrite::RewrittenTicket { ticket_len, .. } => {
             TICKET_REWRITES.fetch_add(1, Ordering::Relaxed);
             emit_log(&format!(
-                "ipc_forge app={} ticket_len={} donor={donor_source}",
-                req.app_id, ticket_len
+                "ipc_forge app={app_id} ticket_len={ticket_len} donor={donor_source}"
             ));
         }
         ipc_message::ResponseRewrite::Passthrough => {
             emit_log(&format!(
-                "ipc_forge_skip app={} reason=write_passthrough",
-                req.app_id
+                "ipc_forge_skip app={app_id} reason=write_passthrough"
             ));
         }
     }

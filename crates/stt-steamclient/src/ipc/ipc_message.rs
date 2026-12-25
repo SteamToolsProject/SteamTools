@@ -147,6 +147,25 @@ pub fn parse_api_call_result_request(view: &mut ReadView<'_>) -> Option<ApiCallR
     })
 }
 
+/// 解析 GetAppID 响应里的 returnValue (AppId_t).
+///
+/// 响应布局: result u8 + returnValue u32.
+pub fn parse_get_app_id_response(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 5 || bytes[0] != RESULT_OK {
+        return None;
+    }
+    le_u32(bytes, 1)
+}
+
+/// 把 GetAppID 响应的 returnValue 改写为指定 AppID.
+pub fn apply_get_app_id_response(response: &mut [u8], app_id: u32) -> bool {
+    if response.len() < 5 || response[0] != RESULT_OK {
+        return false;
+    }
+    response[1..5].copy_from_slice(&app_id.to_le_bytes());
+    true
+}
+
 /// 解析 RequestEncryptedAppTicket 响应里的 hAsyncCall (result u8 + returnValue u64).
 pub fn parse_request_encrypted_ticket_response(bytes: &[u8]) -> Option<u64> {
     if bytes.len() < 9 || bytes[0] != RESULT_OK {
@@ -344,6 +363,19 @@ mod tests {
         bytes[0] = 0x0C;
         assert_eq!(parse_request_encrypted_ticket_response(&bytes), None);
         assert_eq!(parse_request_encrypted_ticket_response(&bytes[..8]), None);
+    }
+
+    #[test]
+    fn get_app_id_response_roundtrip() {
+        let mut bytes = vec![RESULT_OK, 0, 0, 0, 0];
+        bytes[1..5].copy_from_slice(&480u32.to_le_bytes());
+        assert_eq!(parse_get_app_id_response(&bytes), Some(480));
+        assert!(apply_get_app_id_response(&mut bytes, 1_903_340));
+        assert_eq!(parse_get_app_id_response(&bytes), Some(1_903_340));
+        assert_eq!(parse_get_app_id_response(&bytes[..4]), None);
+        let mut failed = vec![0x0C, 0, 0, 0, 0];
+        assert_eq!(parse_get_app_id_response(&failed), None);
+        assert!(!apply_get_app_id_response(&mut failed, 1));
     }
 
     #[test]
