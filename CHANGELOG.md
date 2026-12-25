@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+## [v0.3.1] - 2026-12-25
+
+### Fixed
+
+- **dwmapi 代理转发**: 新版 `SteamUI.dll` 静态导入 `dwmapi!DwmSetWindowAttribute`,
+  原链接器转发 `DWMAPI.Dwm*` 会解析回代理自身导致 `LoadLibrary(steamui.dll)` 失败
+  (报 `Failed to load steamui.dll`); 改为按绝对路径加载系统 `dwmapi.dll` 并由导出桩转发
+
 ## [v0.3.0] - 2026-12-25
 
 解锁生态闭环: 成就统计、家庭共享过滤、在线修复、好友播报、云存档、进程注入与 legacy CD Key, 修冷启动配置同步.
