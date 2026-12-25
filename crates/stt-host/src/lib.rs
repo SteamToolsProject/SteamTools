@@ -252,6 +252,11 @@ fn on_library_added(
     // 库 UI 跟 owned 全集; present 只点主 app 触发刷新.
     state.with_rules(|rules| library_ux().sync_from_rules(rules));
     library_ux().on_rules_app_present(primary);
+    let queued = library_ux().queue_additions(apps.iter().copied());
+    append_host_log(
+        steam_root,
+        &format!("library_additions queued={queued} reason=add"),
+    );
     if plan.client_applied {
         LibraryAddedResult {
             result: CatalogJobResult::Success,
@@ -413,6 +418,14 @@ fn on_rules_reloaded(
     // 重载后取消仍在配置里的 app 的 UI 移除标记.
     for id in &owned {
         library_ux().on_rules_app_present(*id);
+    }
+    let added: Vec<AppId> = after.difference(&before).copied().collect();
+    if !added.is_empty() {
+        let queued = library_ux().queue_additions(added.iter().copied());
+        append_host_log(
+            steam_root,
+            &format!("library_additions queued={queued} reason=reload"),
+        );
     }
     // 即使 pending 空也要 notify, 把被 wipe 的 id 补回.
     let plan = stt_steamclient::notify_license_changed(&q);
@@ -956,6 +969,8 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
     log_module_hashes(steam_root);
     log_install_env(steam_root);
     let patterns = log_pattern_probe(steam_root);
+    // 移除保护要查原生/共享许可, 必须在 library detour 装上之前注册.
+    stt_steamui::register_license_validator(stt_steamclient::has_valid_license);
     let library_ux_report = log_library_ux_plan(steam_root, &state, &patterns);
     // 先打阶段日志再装, 避免 attach 卡住没痕迹.
     append_host_log(steam_root, "package=setup begin");
@@ -1680,6 +1695,11 @@ impl HostPanel {
             }
             self.state
                 .with_rules(|rules| library_ux().sync_from_rules(rules));
+            let queued = library_ux().queue_additions(report.apps.iter().copied());
+            append_host_log(
+                &self.steam_root,
+                &format!("library_additions queued={queued} reason=lua_drop"),
+            );
         }
         let note = report.note_line();
         set_shared_note(&self.note, note.clone());
@@ -2214,23 +2234,70 @@ fn write_pattern_cache(path: &Path, body: &[u8]) -> io::Result<()> {
         return Err(error);
     }
 
+    if !path.exists() {
+        return match std::fs::rename(&temporary, path) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary);
+                Err(error)
+            }
+        };
+    }
+    // Windows rename 不覆盖已存在文件: 先把旧文件挪开, 失败再回滚.
+    let old = parent.join(format!(".{name}.{}.old", std::process::id()));
+    let _ = std::fs::remove_file(&old);
+    if let Err(error) = std::fs::rename(path, &old) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
     match std::fs::rename(&temporary, path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_file() => {
-            let _ = std::fs::remove_file(&temporary);
+        Ok(()) => {
+            let _ = std::fs::remove_file(&old);
             Ok(())
         }
         Err(error) => {
+            let _ = std::fs::rename(&old, path);
             let _ = std::fs::remove_file(&temporary);
             Err(error)
         }
     }
 }
 
+/// pattern 缓存结构版本; 改远程 pattern 语义后递增, 启动时强制重新拉取覆盖旧缓存.
+const PATTERN_CACHE_REV: &str = "2";
+
+fn pattern_cache_rev_path(steam_root: &Path) -> std::path::PathBuf {
+    stt_platform::data_dir(steam_root)
+        .join("pattern")
+        .join(".cache_rev")
+}
+
+fn pattern_cache_rev_is_stale(steam_root: &Path) -> bool {
+    std::fs::read_to_string(pattern_cache_rev_path(steam_root))
+        .map(|value| value.trim() != PATTERN_CACHE_REV)
+        .unwrap_or(true)
+}
+
+fn write_pattern_cache_rev(steam_root: &Path) {
+    let path = pattern_cache_rev_path(steam_root);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, PATTERN_CACHE_REV);
+}
+
 fn log_pattern_probe(steam_root: &Path) -> stt_metadata::PatternStore {
     let mut store = stt_metadata::PatternStore::new();
     let mut remote_manifest: Option<Result<stt_metadata::PatternManifest, PatternFetchError>> =
         None;
+    let rev_stale = pattern_cache_rev_is_stale(steam_root);
+    if rev_stale {
+        append_host_log(
+            steam_root,
+            &format!("pattern_cache_rev=stale want={PATTERN_CACHE_REV}"),
+        );
+    }
+    let mut rev_complete = !rev_stale;
     for component in ["steamui", "steamclient"] {
         let dll = if component == "steamui" {
             "steamui.dll"
@@ -2250,8 +2317,8 @@ fn log_pattern_probe(steam_root: &Path) -> stt_metadata::PatternStore {
         };
 
         let primary = stt_platform::pattern_cache_file(steam_root, component, &sha);
-        if !primary.is_file() {
-            let mut fetched = false;
+        let mut fetched = false;
+        if rev_stale || !primary.is_file() {
             match remote_manifest.get_or_insert_with(fetch_pattern_manifest) {
                 Ok(manifest) => {
                     match fetch_remote_pattern(steam_root, component, dll, &sha, manifest) {
@@ -2279,12 +2346,15 @@ fn log_pattern_probe(steam_root: &Path) -> stt_metadata::PatternStore {
                     &format!("pattern_{component}=manifest unavailable ({error}) sha={sha}"),
                 ),
             }
-            if !fetched && !primary.is_file() {
+            if !fetched && (rev_stale || !primary.is_file()) {
                 match fetch_remote_pattern_by_sha(steam_root, component, &sha) {
-                    Ok(Some(source)) => append_host_log(
-                        steam_root,
-                        &format!("pattern_{component}=remote source={source} sha={sha}"),
-                    ),
+                    Ok(Some(source)) => {
+                        fetched = true;
+                        append_host_log(
+                            steam_root,
+                            &format!("pattern_{component}=remote source={source} sha={sha}"),
+                        );
+                    }
                     Ok(None) => append_host_log(
                         steam_root,
                         &format!("pattern_{component}=remote miss sha={sha}"),
@@ -2295,6 +2365,9 @@ fn log_pattern_probe(steam_root: &Path) -> stt_metadata::PatternStore {
                     ),
                 }
             }
+        }
+        if rev_stale && !fetched {
+            rev_complete = false;
         }
 
         let legacy = stt_platform::legacy_pattern_cache_file(steam_root, component, &sha);
@@ -2312,6 +2385,20 @@ fn log_pattern_probe(steam_root: &Path) -> stt_metadata::PatternStore {
                 steam_root,
                 &format!("pattern_{component}=disabled ({e}) sha={sha}"),
             ),
+        }
+    }
+    if rev_stale {
+        if rev_complete {
+            write_pattern_cache_rev(steam_root);
+            append_host_log(
+                steam_root,
+                &format!("pattern_cache_rev=refreshed rev={PATTERN_CACHE_REV}"),
+            );
+        } else {
+            append_host_log(
+                steam_root,
+                "pattern_cache_rev=deferred (remote unavailable, keeping cached patterns)",
+            );
         }
     }
     store
@@ -3330,6 +3417,8 @@ fn run_watch_loop(
     let mut net_ready_logged = stt_steamclient::is_net_hooks_attached();
     let mut last_package_hook_stats = ((0, 0), (0, None));
     let mut last_library_stats = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut last_addition_stats = (0u64, 0u64, 0usize);
+    let mut library_seeded = false;
     let mut last_stats_log_at = Instant::now();
     let mut package_wait_log = WaitLog::new(Instant::now());
     let mut ipc_wait_log = WaitLog::new(Instant::now());
@@ -3392,15 +3481,21 @@ fn run_watch_loop(
 
         // 库 UX detour 统计: 有变化且到采样窗口才写.
         let library_stats = stt_steamui::library_detour_stats();
-        if stats_due && library_stats != last_library_stats && library_stats != (0, 0, 0, 0, 0) {
+        let addition_stats = stt_steamui::library_addition_stats();
+        if stats_due
+            && (library_stats != last_library_stats || addition_stats != last_addition_stats)
+            && (library_stats != (0, 0, 0, 0, 0) || addition_stats != (0, 0, 0))
+        {
             append_host_log(
                 steam_root,
                 &format!(
-                    "library_ux_stats run_frame={} drained={} fill_in={} build_complete={} mark_changes={}",
-                    library_stats.0, library_stats.1, library_stats.2, library_stats.3, library_stats.4
+                    "library_ux_stats run_frame={} drained={} fill_in={} build_complete={} mark_changes={} additions_pushed={} additions_gave_up={} additions_pending={}",
+                    library_stats.0, library_stats.1, library_stats.2, library_stats.3, library_stats.4,
+                    addition_stats.0, addition_stats.1, addition_stats.2
                 ),
             );
             last_library_stats = library_stats;
+            last_addition_stats = addition_stats;
             last_stats_log_at = Instant::now();
         }
         // steamui 常驻, 一般不会晚加载; 万一没挂上仍按周期重试一次.
@@ -3503,6 +3598,16 @@ fn run_watch_loop(
                     append_host_log(
                         steam_root,
                         &format!("package=heal_sync {}", plan.summary_line()),
+                    );
+                }
+                // 启动时全部受管 app 推一次库 UI; 早于 fake license ready 的配置也能补上.
+                if !library_seeded && queue.is_fake_license_ready() {
+                    library_seeded = true;
+                    let owned = library_ux().owned_snapshot();
+                    let queued = library_ux().queue_additions(owned.iter().copied());
+                    append_host_log(
+                        steam_root,
+                        &format!("library_seed queued={queued} owned={}", owned.len()),
                     );
                 }
             }
@@ -4487,6 +4592,13 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "[0x1]\nname = \"Demo\"\n"
+        );
+        // 已存在缓存也要能被新内容覆盖 (版本刷新依赖此路径).
+        write_pattern_cache(&path, b"[0x2]\nname = \"Demo2\"\n")
+            .expect("pattern cache overwrite should succeed");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[0x2]\nname = \"Demo2\"\n"
         );
         let files: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
