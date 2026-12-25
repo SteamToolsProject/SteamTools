@@ -691,10 +691,8 @@ pub fn run_store_cdp_loop_with_js(
     let mut last_down_log = Instant::now()
         .checked_sub(Duration::from_secs(60))
         .unwrap_or_else(Instant::now);
-    // 回退校验失败也节流: 600ms 一轮, 不通时每 15s 最多记一条.
-    let mut last_fallback_log = Instant::now()
-        .checked_sub(Duration::from_secs(60))
-        .unwrap_or_else(Instant::now);
+    // 回退校验失败只在原因变化时记一条, 不按轮询周期刷屏.
+    let mut fallback_reason_logged: Option<String> = None;
     let mut last_up = false;
     let mut last_pages: usize = 0;
     // 没商店页是常态, 只记一次.
@@ -704,13 +702,14 @@ pub fn run_store_cdp_loop_with_js(
         // 回退端口先验明身份再连.
         if !session_port_live() {
             if let Err(reason) = verify_cef_endpoint(&cdp_host_port()) {
-                if last_fallback_log.elapsed() >= Duration::from_secs(15) {
-                    on_log(format!("store_cdp=unsafe_fallback_8080 reason={reason}"));
-                    last_fallback_log = Instant::now();
+                if fallback_reason_logged.as_deref() != Some(reason.as_str()) {
+                    on_log(format!("store_cdp=fallback_8080 reason={reason}"));
+                    fallback_reason_logged = Some(reason);
                 }
                 std::thread::sleep(poll_every);
                 continue;
             }
+            fallback_reason_logged = None;
         }
         // 单次 panic 不能弄死整条桥.
         let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

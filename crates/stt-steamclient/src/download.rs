@@ -33,6 +33,16 @@ impl DownloadCapability {
         }
     }
 
+    /// 日志里的字段名: 加 _status 后缀, 避开 key=/token=/request_code= 被脱敏误伤.
+    const fn log_label(self) -> &'static str {
+        match self {
+            Self::ManifestOverride => "manifest_status",
+            Self::DepotKey => "key_status",
+            Self::AccessToken => "token_status",
+            Self::RequestCode => "request_code_status",
+        }
+    }
+
     const fn required_symbols(self) -> &'static [&'static str] {
         match self {
             Self::ManifestOverride => MANIFEST_SYMBOLS,
@@ -151,7 +161,7 @@ impl DownloadKitReport {
     pub fn summary_line(&self) -> String {
         self.capabilities
             .iter()
-            .map(|report| format!("{}={:?}", report.capability.as_str(), report.status))
+            .map(|report| format!("{}={:?}", report.capability.log_label(), report.status))
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -554,5 +564,22 @@ mod tests {
             ]
         );
         assert_eq!(report.capabilities[3].missing, vec!["RecvPkt"]);
+    }
+
+    /// 日志摘要用带前缀的字段名, 免得 host 脱敏把状态值当密钥吞掉.
+    #[test]
+    fn summary_line_uses_redaction_safe_field_names() {
+        let report = plan_download_kit(
+            &enabled_tools(),
+            &complete_patterns(),
+            "steamclient",
+            all_features(),
+            DownloadRuntimeSwitches::default(),
+            all_data(),
+        );
+        assert_eq!(
+            report.summary_line(),
+            "manifest_status=LogicOnly key_status=LogicOnly token_status=LogicOnly request_code_status=LogicOnly"
+        );
     }
 }

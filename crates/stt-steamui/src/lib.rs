@@ -24,8 +24,8 @@ pub use cdp_bridge::{
 };
 pub use cdp_pipe::{poll_store_pipe, run_store_pipe_loop, CdpPipeSession, PipeTarget};
 pub use cef_debug::{
-    cef_debug_rewrites, cef_debug_stats, install_cef_debug_hook, pipe_armed, take_devtools_pipe,
-    take_launch_snapshot, wait_cef_debug_hook, CefDebugReport, CefDebugStatus,
+    cef_debug_iat_stats, cef_debug_rewrites, cef_debug_stats, install_cef_debug_hook, pipe_armed,
+    take_devtools_pipe, take_launch_snapshot, wait_cef_debug_hook, CefDebugReport, CefDebugStatus,
 };
 pub use config_panel::{
     managed_apps_js, nav_tick_js, panel_update_js, parse_panel_tick, snapshot_json, PanelBridge,

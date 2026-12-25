@@ -31,6 +31,7 @@ use stt_config::{
     StoreAccelEgress, StoreAccelSection, ToolId,
 };
 use stt_core::{AppId, AppRules};
+use stt_steamclient::ipc_hooks::{IpcInstallReport, IpcInstallStatus};
 use stt_steamclient::{LicenseQueue, UiLicenseAction};
 use stt_steamui::StorePendingJob;
 
@@ -385,6 +386,38 @@ fn on_rules_reloaded(
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(500);
 const WATCH_POLL: Duration = Duration::from_millis(250);
+/// 统计类日志的采样窗口: 计数一直在涨, 攒到窗口末尾写一条.
+const STATS_LOG_INTERVAL: Duration = Duration::from_secs(30);
+/// 等待状态日志的心跳间隔: 状态变化立即写, 同状态只按此周期打.
+const WAIT_LOG_HEARTBEAT: Duration = Duration::from_secs(60);
+
+/// 等待状态的日志节流: 状态或原因变化立刻打, 同状态每 60s 一条心跳.
+#[derive(Debug)]
+struct WaitLog {
+    last: Option<(String, String)>,
+    last_log_at: Instant,
+}
+
+impl WaitLog {
+    fn new(now: Instant) -> Self {
+        Self {
+            last: None,
+            last_log_at: now,
+        }
+    }
+
+    fn should_log(&mut self, status: &str, detail: &str, now: Instant) -> bool {
+        let changed = self.last.as_ref().is_none_or(|(prev_status, prev_detail)| {
+            prev_status != status || prev_detail != detail
+        });
+        if !changed && now.saturating_duration_since(self.last_log_at) < WAIT_LOG_HEARTBEAT {
+            return false;
+        }
+        self.last = Some((status.to_owned(), detail.to_owned()));
+        self.last_log_at = now;
+        true
+    }
+}
 
 pub fn init_placeholder() -> AppRules {
     AppRules::new()
@@ -795,7 +828,14 @@ fn append_host_log(steam_root: &Path, line: &str) {
 pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
     let data = stt_platform::ensure_data_dir(steam_root)?;
     init_host_logger(steam_root)?;
-    append_host_log(steam_root, "host_init=starting");
+    append_host_log(
+        steam_root,
+        &format!(
+            "host_init=starting version={} pid={}",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id()
+        ),
+    );
 
     // 抢在 webhelper 被拉起前装 hook, 后面联网要 4-6s 会错过首拉.
     // 先用默认开装好, config 就绪后校正开关.
@@ -867,6 +907,7 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
     spawn_community_snapshot_refresh(steam_root, &state);
     spawn_update_worker(steam_root, &state);
     log_module_hashes(steam_root);
+    log_install_env(steam_root);
     let patterns = log_pattern_probe(steam_root);
     let library_ux_report = log_library_ux_plan(steam_root, &state, &patterns);
     // 先打阶段日志再装, 避免 attach 卡住没痕迹.
@@ -1822,7 +1863,13 @@ fn spawn_store_cdp_bridge(
                     }
                 }
             };
-            let mut on_log = |line: String| append_host_log(&root, &line);
+            let mut on_log = |line: String| {
+                if line.starts_with("store_cdp=") {
+                    append_host_log_at(&root, HostLogLevel::Warn, &line);
+                } else {
+                    append_host_log(&root, &line);
+                }
+            };
 
             if use_pipe {
                 // webhelper 起来 + CEF 初始化完要点时间, 给够 30s.
@@ -1876,6 +1923,44 @@ fn log_module_hashes(steam_root: &Path) {
             Err(e) => append_host_log(steam_root, &format!("sha256_{name}=err {e}")),
         }
     }
+}
+
+/// 安装环境体检: 旧宿主残留 / 外来注入模块, 混装时一眼能看出来.
+fn log_install_env(steam_root: &Path) {
+    let mut foreign: Vec<String> = stt_platform::enumerate_modules()
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("opensteamtool") || lower.starts_with("diversion")
+        })
+        .collect();
+    foreign.sort();
+    foreign.dedup();
+    let foreign = if foreign.is_empty() {
+        "none".to_owned()
+    } else {
+        foreign.join(",")
+    };
+    let old_host = steam_root
+        .join(format!("{}.old", stt_platform::HOST_DLL_NAME))
+        .is_file();
+    let new_host = steam_root
+        .join(format!("{}.new", stt_platform::HOST_DLL_NAME))
+        .is_file();
+    let level = if foreign == "none" {
+        HostLogLevel::Info
+    } else {
+        HostLogLevel::Warn
+    };
+    append_host_log_at(
+        steam_root,
+        level,
+        &format!(
+            "host_init=env legacy_dir={} stbase_old={old_host} stbase_new={new_host} foreign_modules={foreign}",
+            stt_platform::legacy_data_dir_exists(steam_root),
+        ),
+    );
 }
 
 /// 钉死 commit: manifest 无完整性校验, 只能靠 commit 钉信任根.
@@ -2295,7 +2380,9 @@ fn setup_ipc_layer(steam_root: &Path, state: &ConfigState, patterns: &stt_metada
         stt_steamclient::ipc_hooks::set_donor_pool(pool, account);
     }
 
-    try_install_ipc(steam_root, patterns, "begin");
+    append_host_log(steam_root, "ipc=try_install begin");
+    let report = try_install_ipc(steam_root, patterns);
+    append_host_log(steam_root, &report.summary_line());
 }
 
 /// 构建 donor 票池: localconfig 真票 + HKCU 注册表枚举, 解码成字节.
@@ -2342,25 +2429,24 @@ fn build_donor_pool(steam_root: &Path, account: Option<u32>) -> Vec<(stt_core::A
 /// 装 IPCProcessMessage detour (init 与 watch rearm 共用).
 ///
 /// steamclient64 晚加载时 init 会 ModuleNotLoaded, watch 周期重试补挂.
-fn try_install_ipc(steam_root: &Path, patterns: &stt_metadata::PatternStore, phase: &str) -> bool {
+/// 不在这里写日志, 由调用方决定怎么节流.
+fn try_install_ipc(steam_root: &Path, patterns: &stt_metadata::PatternStore) -> IpcInstallReport {
     // steamclient SHA 用于查方法表门禁.
     let sha = match stt_platform::sha256_file(&steam_root.join("steamclient64.dll")) {
         Ok(h) => h,
         Err(e) => {
-            append_host_log(steam_root, &format!("ipc=sha err {e}"));
-            return false;
+            return IpcInstallReport {
+                status: IpcInstallStatus::Failed,
+                detail: Some(format!("sha err {e}")),
+            };
         }
     };
 
-    append_host_log(steam_root, &format!("ipc=try_install {phase}"));
     let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         stt_steamclient::ipc_hooks::try_install_ipc_hooks(patterns, &sha)
     }));
     match report {
-        Ok(r) => {
-            append_host_log(steam_root, &r.summary_line());
-            stt_steamclient::ipc_hooks::is_ipc_hook_attached()
-        }
+        Ok(r) => r,
         Err(payload) => {
             let msg = if let Some(s) = payload.downcast_ref::<&str>() {
                 (*s).to_owned()
@@ -2369,8 +2455,10 @@ fn try_install_ipc(steam_root: &Path, patterns: &stt_metadata::PatternStore, pha
             } else {
                 "unknown panic".to_owned()
             };
-            append_host_log(steam_root, &format!("ipc=try_install PANIC {msg}"));
-            false
+            IpcInstallReport {
+                status: IpcInstallStatus::Failed,
+                detail: Some(format!("PANIC {msg}")),
+            }
         }
     }
 }
@@ -3093,13 +3181,16 @@ impl CefRearm {
         if !self.caught && !self.warned && self.ticks >= Self::WARN_AFTER {
             self.warned = true;
             let (calls, seen, rewrites) = stt_steamui::cef_debug_stats();
+            let (iat_hooks, iat_examined) = stt_steamui::cef_debug_iat_stats();
             // calls=0: hook 没挂到发起调用的模块.
-            // calls>0 且 seen=0: webhelper 走的不是 CreateProcessW.
-            append_host_log(
+            // calls>0 且 seen=0: 拉起 webhelper 的不是这两个 API 或参数没认出来.
+            append_host_log_at(
                 steam_root,
+                HostLogLevel::Warn,
                 &format!(
                     "cef_debug=missed_webhelper calls={calls} webhelper={seen} rewrites={rewrites} \
-                     channel={} (webhelper kept its own arguments; no debug channel of ours)",
+                     iat_hooks={iat_hooks} iat_examined={iat_examined} channel={} \
+                     (webhelper kept its own arguments; no debug channel of ours)",
                     self.channel_label()
                 ),
             );
@@ -3138,29 +3229,41 @@ fn run_watch_loop(
     let mut ipc_attached_logged = stt_steamclient::ipc_hooks::is_ipc_hook_attached();
     let mut last_package_hook_stats = ((0, 0), (0, None));
     let mut last_library_stats = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut last_stats_log_at = Instant::now();
+    let mut package_wait_log = WaitLog::new(Instant::now());
+    let mut ipc_wait_log = WaitLog::new(Instant::now());
     let mut library_rearm_ticks: u32 = 0;
     let mut library_attached_logged = stt_steamui::library_detour_attached();
     #[cfg(feature = "download-manifest")]
     let mut manifest_attached_logged = stt_steamclient::is_manifest_hook_attached();
     #[cfg(feature = "download-manifest")]
     let mut last_manifest_stats = stt_steamclient::manifest_hook_stats();
+    #[cfg(feature = "download-manifest")]
+    let mut manifest_wait_log = WaitLog::new(Instant::now());
     #[cfg(feature = "download-key")]
     let mut key_attached_logged = stt_steamclient::is_depot_key_hook_attached();
     #[cfg(feature = "download-key")]
     let mut last_key_stats = stt_steamclient::depot_key_hook_stats();
+    #[cfg(feature = "download-key")]
+    let mut key_wait_log = WaitLog::new(Instant::now());
     #[cfg(feature = "download-token")]
     let mut token_attached_logged = stt_steamclient::is_access_token_hook_attached();
     #[cfg(feature = "download-token")]
     let mut last_token_stats = stt_steamclient::access_token_hook_stats();
+    #[cfg(feature = "download-token")]
+    let mut token_wait_log = WaitLog::new(Instant::now());
     #[cfg(feature = "download-request-code")]
     let mut request_code_attached_logged = stt_steamclient::is_manifest_code_hook_attached();
     #[cfg(feature = "download-request-code")]
     let mut last_request_code_stats = stt_steamclient::manifest_code_hook_stats();
+    #[cfg(feature = "download-request-code")]
+    let mut request_code_wait_log = WaitLog::new(Instant::now());
 
     loop {
         std::thread::sleep(WATCH_POLL);
         process_inbox(steam_root, state, &catalog_jobs, &mut inbox_seen);
         cef_rearm.tick(steam_root, state);
+        let stats_due = last_stats_log_at.elapsed() >= STATS_LOG_INTERVAL;
 
         // ~2s 一轮: 未 attach 且 catalog_add 开着则重试 package hooks.
         package_rearm_ticks = package_rearm_ticks.wrapping_add(1);
@@ -3169,7 +3272,7 @@ fn run_watch_loop(
             stt_steamclient::hook_stats(),
             stt_steamclient::package_info_stats(),
         );
-        if package_hook_stats != last_package_hook_stats {
+        if stats_due && package_hook_stats != last_package_hook_stats {
             let ((checks, forged), (package0_calls, package0_status)) = package_hook_stats;
             append_host_log(
                 steam_root,
@@ -3183,11 +3286,12 @@ fn run_watch_loop(
                 ),
             );
             last_package_hook_stats = package_hook_stats;
+            last_stats_log_at = Instant::now();
         }
 
-        // 库 UX detour 统计: 有变化才写.
+        // 库 UX detour 统计: 有变化且到采样窗口才写.
         let library_stats = stt_steamui::library_detour_stats();
-        if library_stats != last_library_stats && library_stats != (0, 0, 0, 0, 0) {
+        if stats_due && library_stats != last_library_stats && library_stats != (0, 0, 0, 0, 0) {
             append_host_log(
                 steam_root,
                 &format!(
@@ -3196,6 +3300,7 @@ fn run_watch_loop(
                 ),
             );
             last_library_stats = library_stats;
+            last_stats_log_at = Instant::now();
         }
         // steamui 常驻, 一般不会晚加载; 万一没挂上仍按周期重试一次.
         if !library_attached_logged
@@ -3224,18 +3329,14 @@ fn run_watch_loop(
                     steam_root,
                     "package=hooks attached on rearm (steamclient64 became available)",
                 );
-            } else if package_rearm_ticks == 8
-                || package_rearm_ticks == 40
-                || package_rearm_ticks.is_multiple_of(80)
-            {
-                // 少打点: 首轮 / ~10s / 之后偶发.
-                append_host_log(
-                    steam_root,
-                    &format!(
-                        "package=rearm still waiting ({})",
-                        report.attach_detail().unwrap_or("not attached")
-                    ),
-                );
+            } else {
+                let detail = report.attach_detail().unwrap_or("not attached");
+                if package_wait_log.should_log("waiting", detail, Instant::now()) {
+                    append_host_log(
+                        steam_root,
+                        &format!("package=rearm still waiting ({detail})"),
+                    );
+                }
             }
         }
         // IPC hook 同样等 steamclient64 晚加载; record/forge 模式下周期重试.
@@ -3244,17 +3345,22 @@ fn run_watch_loop(
             && ipc_rearm_ticks.is_multiple_of(8)
             && state.host().ticket.ipc_forge_mode != "off"
         {
-            if try_install_ipc(steam_root, &patterns, "rearm") {
+            let report = try_install_ipc(steam_root, &patterns);
+            if stt_steamclient::ipc_hooks::is_ipc_hook_attached() {
                 ipc_attached_logged = true;
                 append_host_log(
                     steam_root,
                     "ipc=hook attached on rearm (steamclient64 became available)",
                 );
-            } else if ipc_rearm_ticks == 8 || ipc_rearm_ticks.is_multiple_of(80) {
-                append_host_log(
-                    steam_root,
-                    "ipc=rearm still waiting (steamclient64 not loaded)",
-                );
+            } else {
+                let status = format!("{:?}", report.status);
+                let detail = report.detail.as_deref().unwrap_or("none");
+                if ipc_wait_log.should_log(&status, detail, Instant::now()) {
+                    append_host_log(
+                        steam_root,
+                        &format!("ipc=rearm waiting status={status} detail={detail}"),
+                    );
+                }
             }
         }
         // package0 周期 sync, 补注入并自愈 wipe.
@@ -3330,20 +3436,19 @@ fn run_watch_loop(
             if stt_steamclient::is_manifest_hook_attached() {
                 manifest_attached_logged = true;
                 append_host_log(steam_root, "download_manifest=hook attached on rearm");
-            } else if package_rearm_ticks == 8
-                || package_rearm_ticks == 40
-                || package_rearm_ticks.is_multiple_of(80)
-            {
+            } else {
                 let status = manifest
                     .map(|item| format!("{:?}", item.status))
                     .unwrap_or_else(|| "MissingReport".to_owned());
                 let detail = manifest
                     .and_then(|item| item.detail.as_deref())
                     .unwrap_or("not attached");
-                append_host_log(
-                    steam_root,
-                    &format!("download_manifest=rearm waiting status={status} detail={detail}"),
-                );
+                if manifest_wait_log.should_log(&status, detail, Instant::now()) {
+                    append_host_log(
+                        steam_root,
+                        &format!("download_manifest=rearm waiting status={status} detail={detail}"),
+                    );
+                }
             }
         }
 
@@ -3361,20 +3466,19 @@ fn run_watch_loop(
             if stt_steamclient::is_depot_key_hook_attached() {
                 key_attached_logged = true;
                 append_host_log(steam_root, "download_key=hook attached on rearm");
-            } else if package_rearm_ticks == 8
-                || package_rearm_ticks == 40
-                || package_rearm_ticks.is_multiple_of(80)
-            {
+            } else {
                 let status = key
                     .map(|item| format!("{:?}", item.status))
                     .unwrap_or_else(|| "MissingReport".to_owned());
                 let detail = key
                     .and_then(|item| item.detail.as_deref())
                     .unwrap_or("not attached");
-                append_host_log(
-                    steam_root,
-                    &format!("download_key=rearm waiting status={status} detail={detail}"),
-                );
+                if key_wait_log.should_log(&status, detail, Instant::now()) {
+                    append_host_log(
+                        steam_root,
+                        &format!("download_key=rearm waiting status={status} detail={detail}"),
+                    );
+                }
             }
         }
 
@@ -3392,20 +3496,19 @@ fn run_watch_loop(
             if stt_steamclient::is_access_token_hook_attached() {
                 token_attached_logged = true;
                 append_host_log(steam_root, "download_token=hook attached on rearm");
-            } else if package_rearm_ticks == 8
-                || package_rearm_ticks == 40
-                || package_rearm_ticks.is_multiple_of(80)
-            {
+            } else {
                 let status = token
                     .map(|item| format!("{:?}", item.status))
                     .unwrap_or_else(|| "MissingReport".to_owned());
                 let detail = token
                     .and_then(|item| item.detail.as_deref())
                     .unwrap_or("not attached");
-                append_host_log(
-                    steam_root,
-                    &format!("download_token=rearm waiting status={status} detail={detail}"),
-                );
+                if token_wait_log.should_log(&status, detail, Instant::now()) {
+                    append_host_log(
+                        steam_root,
+                        &format!("download_token=rearm waiting status={status} detail={detail}"),
+                    );
+                }
             }
         }
 
@@ -3423,27 +3526,28 @@ fn run_watch_loop(
             if stt_steamclient::is_manifest_code_hook_attached() {
                 request_code_attached_logged = true;
                 append_host_log(steam_root, "download_request_code=hooks attached on rearm");
-            } else if package_rearm_ticks == 8
-                || package_rearm_ticks == 40
-                || package_rearm_ticks.is_multiple_of(80)
-            {
+            } else {
                 let status = request_code
                     .map(|item| format!("{:?}", item.status))
                     .unwrap_or_else(|| "MissingReport".to_owned());
                 let detail = request_code
                     .and_then(|item| item.detail.as_deref())
                     .unwrap_or("not attached");
-                append_host_log(
-                    steam_root,
-                    &format!("download_request_code=rearm waiting status={status} detail={detail}"),
-                );
+                if request_code_wait_log.should_log(&status, detail, Instant::now()) {
+                    append_host_log(
+                        steam_root,
+                        &format!(
+                            "download_request_code=rearm waiting status={status} detail={detail}"
+                        ),
+                    );
+                }
             }
         }
 
         #[cfg(feature = "download-manifest")]
         {
             let stats = stt_steamclient::manifest_hook_stats();
-            if stats != last_manifest_stats {
+            if stats_due && stats != last_manifest_stats {
                 append_host_log(
                     steam_root,
                     &format!(
@@ -3452,13 +3556,14 @@ fn run_watch_loop(
                     ),
                 );
                 last_manifest_stats = stats;
+                last_stats_log_at = Instant::now();
             }
         }
 
         #[cfg(feature = "download-key")]
         {
             let stats = stt_steamclient::depot_key_hook_stats();
-            if stats != last_key_stats {
+            if stats_due && stats != last_key_stats {
                 append_host_log(
                     steam_root,
                     &format!(
@@ -3467,13 +3572,14 @@ fn run_watch_loop(
                     ),
                 );
                 last_key_stats = stats;
+                last_stats_log_at = Instant::now();
             }
         }
 
         #[cfg(feature = "download-token")]
         {
             let stats = stt_steamclient::access_token_hook_stats();
-            if stats != last_token_stats {
+            if stats_due && stats != last_token_stats {
                 append_host_log(
                     steam_root,
                     &format!(
@@ -3482,13 +3588,14 @@ fn run_watch_loop(
                     ),
                 );
                 last_token_stats = stats;
+                last_stats_log_at = Instant::now();
             }
         }
 
         #[cfg(feature = "download-request-code")]
         {
             let stats = stt_steamclient::manifest_code_hook_stats();
-            if stats != last_request_code_stats {
+            if stats_due && stats != last_request_code_stats {
                 append_host_log(
                     steam_root,
                     &format!(
@@ -3497,6 +3604,7 @@ fn run_watch_loop(
                     ),
                 );
                 last_request_code_stats = stats;
+                last_stats_log_at = Instant::now();
             }
         }
 
@@ -3739,6 +3847,21 @@ mod tests {
     fn placeholder_init_empty() {
         let rules = init_placeholder();
         assert_eq!(rules.epoch(), 0);
+    }
+
+    #[test]
+    fn wait_log_logs_transitions_immediately_and_throttles_same_state() {
+        let start = Instant::now();
+        let mut log = WaitLog::new(start);
+        assert!(log.should_log("A", "1", start));
+        assert!(!log.should_log("A", "1", start + Duration::from_secs(10)));
+        // 状态或原因变化立即写.
+        assert!(log.should_log("B", "1", start + Duration::from_secs(11)));
+        assert!(log.should_log("B", "2", start + Duration::from_secs(12)));
+        assert!(!log.should_log("B", "2", start + Duration::from_secs(30)));
+        // 同状态到 60s 心跳再写一条.
+        assert!(log.should_log("B", "2", start + Duration::from_secs(72)));
+        assert!(!log.should_log("B", "2", start + Duration::from_secs(100)));
     }
 
     fn fake_ticket_hex(account: u32, fill: u8) -> String {

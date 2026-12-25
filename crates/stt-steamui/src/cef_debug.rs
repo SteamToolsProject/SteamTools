@@ -207,7 +207,7 @@ pub fn install_cef_debug_hook(enable: bool, use_pipe: bool) -> CefDebugReport {
         };
     }
 
-    let modules: Vec<String> = guard.hooks.iter().map(|(n, _)| n.clone()).collect();
+    let modules = dedup_module_names(guard.hooks.iter().map(|(n, _)| n.as_str()));
     CefDebugReport {
         status: CefDebugStatus::Attached,
         port,
@@ -235,6 +235,17 @@ pub fn wait_cef_debug_hook(enable: bool, use_pipe: bool, timeout: Duration) -> C
         last = install_cef_debug_hook(enable, use_pipe);
     }
     last
+}
+
+/// 去重保序: 同一模块可能挂了两个 API 的 hook, 日志里只列一次.
+fn dedup_module_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        if !out.iter().any(|existing| existing == name) {
+            out.push(name.to_owned());
+        }
+    }
+    out
 }
 
 /// 全部已加载模块, 不写死名单.
@@ -323,6 +334,14 @@ pub fn cef_debug_stats() -> (u64, u64, u64) {
 /// 已改写过的 webhelper 启动次数 (诊断).
 pub fn cef_debug_rewrites() -> u64 {
     REWRITES.load(Ordering::SeqCst)
+}
+
+/// 诊断计数: (已挂上的 IAT hook 槽数, 已查过导入表的模块数).
+pub fn cef_debug_iat_stats() -> (usize, usize) {
+    let guard = STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (guard.hooks.len(), guard.examined.len())
 }
 
 fn resolve_create_process_w() -> Option<*const c_void> {
@@ -592,6 +611,14 @@ mod tests {
             detail: "x".into(),
         };
         assert!(r.summary_line().contains("port=51234"));
+    }
+
+    #[test]
+    fn module_names_are_deduplicated_in_order() {
+        let names = dedup_module_names(
+            ["steam.exe", "sechost.dll", "steam.exe", "SHELL32.dll"].into_iter(),
+        );
+        assert_eq!(names, vec!["steam.exe", "sechost.dll", "SHELL32.dll"]);
     }
 
     /// 挂上模块不等于截到启动: 判据必须来自 detour 实际看到的那次调用.

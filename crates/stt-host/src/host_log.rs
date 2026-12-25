@@ -70,6 +70,9 @@ impl HostLogLevel {
             || contains_ascii_case_insensitive(line, "legacy_flag")
             || contains_ascii_case_insensitive(line, "skip=")
             || contains_ascii_case_insensitive(line, "disabled")
+            || contains_ascii_case_insensitive(line, "mismatch")
+            || contains_ascii_case_insensitive(line, "signature_")
+            || contains_ascii_case_insensitive(line, "conflict")
             || contains_ascii_case_insensitive(line, " miss")
         {
             Self::Warn
@@ -189,7 +192,8 @@ fn run_writer(
     if write_line(
         writer.as_mut().unwrap(),
         &format!(
-            "ts_unix_ms={started_ms} level=info target=stt_host event=session_start session={session_id} thread=log-writer uptime_ms=0 dropped_before=0 message=\"log session started\""
+            "ts_unix_ms={started_ms} level=info target=stt_host event=session_start session={session_id} version={} thread=log-writer uptime_ms=0 dropped_before=0 message=\"log session started\"",
+            env!("CARGO_PKG_VERSION")
         ),
     )
     .is_err()
@@ -504,6 +508,10 @@ mod tests {
             HostLogLevel::Error
         );
         assert_eq!(
+            HostLogLevel::infer_legacy("library_ux=detail signature_mismatch: FillInAppOverview"),
+            HostLogLevel::Warn
+        );
+        assert_eq!(
             HostLogLevel::infer_legacy("download_key_stats calls=1"),
             HostLogLevel::Debug
         );
@@ -528,6 +536,20 @@ mod tests {
         assert!(message.contains("key=<redacted>"));
         assert!(message.contains("token=<redacted>"));
         assert!(message.contains("request_code=resolved"));
+    }
+
+    #[test]
+    fn status_fields_with_prefixed_names_are_not_redacted() {
+        let mut message = concat!(
+            "download_kit manifest_status=LogicOnly key_status=LogicOnly ",
+            "token_status=LogicOnly request_code_status=LogicOnly"
+        )
+        .to_owned();
+        redact_sensitive_fields(&mut message);
+        assert_eq!(
+            message,
+            "download_kit manifest_status=LogicOnly key_status=LogicOnly token_status=LogicOnly request_code_status=LogicOnly"
+        );
     }
 
     #[test]
