@@ -8,7 +8,7 @@
 //! 响应:                u8 result (0x0B=OK), <body>
 
 use crate::ipc::ipc_buffer::{ReadView, WriteView};
-use crate::ipc::ipc_table::{INTERFACE_CLIENT_USER, M_GET_APP_OWNERSHIP_TICKET};
+use crate::ipc::ipc_table::{self, IpcMethodKind, INTERFACE_CLIENT_USER};
 
 pub const COMMAND_INTERFACE_CALL: u8 = 1;
 /// 流销毁 (EIPCCommand::Destroy); 用于清理 pipe 绑定.
@@ -81,7 +81,10 @@ pub fn summarize_record_request(bytes: &[u8]) -> String {
         return line;
     };
     line.push_str(&format!(" iface={interface} func=0x{func_hash:08x}"));
-    if interface == INTERFACE_CLIENT_USER && func_hash == M_GET_APP_OWNERSHIP_TICKET.func_hash {
+    if interface == INTERFACE_CLIENT_USER
+        && ipc_table::find_known_method(interface, func_hash)
+            .is_some_and(|m| m.kind == IpcMethodKind::GetAppOwnershipTicket)
+    {
         if let (Some(app_id), Some(cb_max)) = (le_u32(bytes, 10), le_i32(bytes, 14)) {
             line.push_str(&format!(" app={app_id} cbmax={cb_max}"));
         }
@@ -523,12 +526,28 @@ mod tests {
     fn summarize_record_request_reports_ownership_fields() {
         let mut bytes = vec![COMMAND_INTERFACE_CALL, INTERFACE_CLIENT_USER];
         bytes.extend_from_slice(&0x11223344u32.to_le_bytes());
-        bytes.extend_from_slice(&M_GET_APP_OWNERSHIP_TICKET.func_hash.to_le_bytes());
+        bytes.extend_from_slice(
+            &ipc_table::M_GET_APP_OWNERSHIP_TICKET
+                .func_hash
+                .to_le_bytes(),
+        );
         bytes.extend_from_slice(&1903340u32.to_le_bytes());
         bytes.extend_from_slice(&(-1i32).to_le_bytes());
         let line = summarize_record_request(&bytes);
         assert!(line.contains("len=18"));
         assert!(line.contains("iface=1"));
+        assert!(line.contains("app=1903340"));
+        assert!(line.contains("cbmax=-1"));
+    }
+
+    #[test]
+    fn summarize_record_request_recognizes_new_stable_ticket_hash() {
+        let mut bytes = vec![COMMAND_INTERFACE_CALL, INTERFACE_CLIENT_USER];
+        bytes.extend_from_slice(&0x11223344u32.to_le_bytes());
+        bytes.extend_from_slice(&0xC7E71244u32.to_le_bytes());
+        bytes.extend_from_slice(&1903340u32.to_le_bytes());
+        bytes.extend_from_slice(&(-1i32).to_le_bytes());
+        let line = summarize_record_request(&bytes);
         assert!(line.contains("app=1903340"));
         assert!(line.contains("cbmax=-1"));
     }

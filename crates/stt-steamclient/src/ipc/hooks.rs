@@ -20,7 +20,7 @@ use stt_platform::module_info;
 
 use crate::ipc::ipc_buffer::{ReadView, WriteView};
 use crate::ipc::ipc_message::{self, COMMAND_INTERFACE_CALL, RESULT_OK};
-use crate::ipc::ipc_table::{self, methods_for_sha};
+use crate::ipc::ipc_table::{self, methods_for_sha, IpcMethodKind};
 use crate::ipc::ticket_forge;
 
 /// IPCProcessMessage(void* pServer, HSteamPipe, CUtlBuffer* pRead, CUtlBuffer* pWrite) -> bool
@@ -429,18 +429,15 @@ unsafe fn forge_response(p_read: *mut u8, p_write: *mut u8, pipe: u32) {
         None => return,
     };
 
-    if method.func_hash == ipc_table::M_GET_APP_OWNERSHIP_TICKET.func_hash {
-        forge_ticket_response(&mut read, p_write, pipe);
-    } else if method.func_hash == ipc_table::M_GET_STEAM_ID.func_hash {
-        forge_steamid_response(p_write, pipe);
-    } else if method.func_hash == ipc_table::M_REQUEST_ENCRYPTED_APP_TICKET.func_hash {
-        record_pending_request_encrypted_ticket(p_write, pipe);
-    } else if method.func_hash == ipc_table::M_GET_ENCRYPTED_APP_TICKET.func_hash {
-        handle_encrypted_ticket_response(p_write, pipe);
-    } else if method.func_hash == ipc_table::M_GET_API_CALL_RESULT.func_hash {
-        handle_get_api_call_result(&mut read, p_write);
-    } else if method.func_hash == ipc_table::M_GET_APP_ID.func_hash {
-        unsafe { handle_get_app_id_response(p_write) };
+    match method.kind {
+        IpcMethodKind::GetAppOwnershipTicket => forge_ticket_response(&mut read, p_write, pipe),
+        IpcMethodKind::GetSteamId => forge_steamid_response(p_write, pipe),
+        IpcMethodKind::RequestEncryptedAppTicket => {
+            record_pending_request_encrypted_ticket(p_write, pipe);
+        }
+        IpcMethodKind::GetEncryptedAppTicket => handle_encrypted_ticket_response(p_write, pipe),
+        IpcMethodKind::GetApiCallResult => handle_get_api_call_result(&mut read, p_write),
+        IpcMethodKind::GetAppId => unsafe { handle_get_app_id_response(p_write) },
     }
 }
 
