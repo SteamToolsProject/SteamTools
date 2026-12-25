@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+## [v0.3.2] - 2026-12-25
+
+### Fixed
+
+- **安装器未替换旧注入器**: 安装器不再沿用旧安装目录 (`UsePreviousAppDir=no`),
+  多候选 Steam 根时取 `steam.exe` 最新的那个并补充 `D:\Program Files\Steam` 等兜底路径;
+  DLL 增加 `restartreplace` 处理占用, 装完核对 `dwmapi.dll` 大小并在未替换时明确提示
+
 ## [v0.3.1] - 2026-12-25
 
 ### Fixed
