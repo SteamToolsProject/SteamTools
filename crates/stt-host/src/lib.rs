@@ -112,6 +112,8 @@ fn package_ids_for_app(state: &ConfigState, app_id: AppId) -> Vec<AppId> {
 fn sync_configured_from_state(state: &ConfigState) {
     // 先收集 id 再锁一次, 持写锁再调 set_configured_apps 会自死锁.
     let ids = package_ids_from_state(state);
+    let forced_denuvo: Vec<AppId> = state.with_rules(|rules| rules.forced_denuvo_iter().collect());
+    stt_steamclient::set_forced_denuvo_apps(forced_denuvo);
     if let Some(set) = configured_apps() {
         {
             let mut g = set
@@ -2380,6 +2382,15 @@ fn setup_ipc_layer(steam_root: &Path, state: &ConfigState, patterns: &stt_metada
         stt_steamclient::ipc_hooks::set_donor_pool(pool, account);
     }
 
+    // SteamStub 的 appticket 读取也走 ConfigStoreGetBinary, 与 download_kit 门禁解耦.
+    #[cfg(feature = "download-key")]
+    if mode == stt_steamclient::ipc_hooks::IpcForgeMode::Forge {
+        match stt_steamclient::try_install_config_store_ticket_hook(patterns) {
+            Ok(()) => append_host_log(steam_root, "ticket_stub=hook attached"),
+            Err(error) => append_host_log(steam_root, &format!("ticket_stub=hook skipped {error}")),
+        }
+    }
+
     append_host_log(steam_root, "ipc=try_install begin");
     let report = try_install_ipc(steam_root, patterns);
     append_host_log(steam_root, &report.summary_line());
@@ -3567,8 +3578,8 @@ fn run_watch_loop(
                 append_host_log(
                     steam_root,
                     &format!(
-                        "download_key_stats calls={} served={} path_hit_miss={} snapshot={}",
-                        stats.0, stats.1, stats.2, stats.3
+                        "download_key_stats calls={} served={} path_hit_miss={} snapshot={} appticket_forged={} appticket_no_donor={} appticket_sid={}",
+                        stats.0, stats.1, stats.2, stats.3, stats.4, stats.5, stats.6
                     ),
                 );
                 last_key_stats = stats;
