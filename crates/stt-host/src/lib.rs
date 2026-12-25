@@ -114,6 +114,14 @@ fn sync_configured_from_state(state: &ConfigState) {
     let ids = package_ids_from_state(state);
     let forced_denuvo: Vec<AppId> = state.with_rules(|rules| rules.forced_denuvo_iter().collect());
     stt_steamclient::set_forced_denuvo_apps(forced_denuvo);
+    let host = state.host();
+    stt_steamclient::set_presence_broadcast(host.presence.display != "none");
+    let family_app_ids = if host.family_share.enabled {
+        host.family_share.appids.clone()
+    } else {
+        Vec::new()
+    };
+    stt_steamclient::replace_family_share_apps(family_app_ids);
     if let Some(set) = configured_apps() {
         {
             let mut g = set
@@ -2393,6 +2401,13 @@ fn setup_ipc_layer(steam_root: &Path, state: &ConfigState, patterns: &stt_metada
 
     // onlinefix 启动 hook: 缺 pattern 时按符号跳过, 不阻挡 IPC 安装.
     if mode == stt_steamclient::ipc_hooks::IpcForgeMode::Forge {
+        stt_steamclient::set_game_name_root(steam_root);
+        match stt_steamclient::try_install_presence_net_hook(patterns) {
+            Ok(()) => append_host_log(steam_root, "presence_net=hook attached"),
+            Err(error) => {
+                append_host_log(steam_root, &format!("presence_net=hook skipped {error}"))
+            }
+        }
         let report = stt_steamclient::try_install_onlinefix_hooks(patterns);
         append_host_log(steam_root, &report.summary_line());
     }
@@ -3245,6 +3260,7 @@ fn run_watch_loop(
     let mut ipc_rearm_ticks: u32 = 0;
     let mut ipc_attached_logged = stt_steamclient::ipc_hooks::is_ipc_hook_attached();
     let mut onlinefix_ready_logged = stt_steamclient::is_onlinefix_hook_ready();
+    let mut presence_ready_logged = stt_steamclient::is_presence_net_hook_attached();
     let mut last_package_hook_stats = ((0, 0), (0, None));
     let mut last_library_stats = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut last_stats_log_at = Instant::now();
@@ -3376,6 +3392,12 @@ fn run_watch_loop(
                 if fix_report.is_complete() {
                     onlinefix_ready_logged = true;
                     append_host_log(steam_root, "onlinefix=ready on rearm");
+                }
+                if !presence_ready_logged
+                    && stt_steamclient::try_install_presence_net_hook(&patterns).is_ok()
+                {
+                    presence_ready_logged = true;
+                    append_host_log(steam_root, "presence_net=ready on rearm");
                 }
             }
             if stt_steamclient::ipc_hooks::is_ipc_hook_attached() {
