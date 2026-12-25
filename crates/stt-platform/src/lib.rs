@@ -11,10 +11,14 @@ mod http;
 mod module;
 mod process;
 
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{HMODULE, MAX_PATH};
 use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
+use windows::Win32::System::Memory::{
+    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
+};
 use windows::Win32::System::Threading::CreateThread;
 
 pub use child_pipe::{
@@ -59,6 +63,41 @@ pub fn legacy_pattern_cache_file(steam_root: &Path, component: &str, sha256_hex:
         .join("pattern")
         .join(component)
         .join(format!("{sha256_hex}.toml"))
+}
+
+/// 检查 `[ptr, ptr + len)` 是否落在已提交且可读的内存区域.
+pub fn is_readable_range(ptr: *const u8, len: usize) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    if len == 0 {
+        return true;
+    }
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // # Safety
+    // VirtualQuery 只查询地址属性, 不解引用指针.
+    let written = unsafe {
+        VirtualQuery(
+            Some(ptr.cast::<c_void>()),
+            &mut info,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if written == 0 || info.State != MEM_COMMIT || info.RegionSize == 0 {
+        return false;
+    }
+    if info.Protect.0 & (PAGE_GUARD.0 | PAGE_NOACCESS.0) != 0 {
+        return false;
+    }
+    let base = info.BaseAddress as usize;
+    let address = ptr as usize;
+    let Some(offset) = address.checked_sub(base) else {
+        return false;
+    };
+    if offset >= info.RegionSize {
+        return false;
+    }
+    len <= info.RegionSize - offset
 }
 
 pub fn module_directory(module: HMODULE) -> Option<PathBuf> {
@@ -177,5 +216,13 @@ mod tests {
     #[test]
     fn host_dll_name() {
         assert_eq!(HOST_DLL_NAME, "stbase.dll");
+    }
+
+    #[test]
+    fn readable_range_rejects_null_and_accepts_local_buffer() {
+        let buffer = [0u8; 4];
+        assert!(is_readable_range(buffer.as_ptr(), buffer.len()));
+        assert!(!is_readable_range(std::ptr::null(), 4));
+        assert!(!is_readable_range(0x10 as *const u8, 4));
     }
 }
