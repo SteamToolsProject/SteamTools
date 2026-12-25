@@ -47,15 +47,21 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "..\target\release\stbase.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "..\target\release\dwmapi.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "..\target\release\xinput1_4.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
+Source: "..\target\release\stbase.dll"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "..\target\release\dwmapi.dll"; DestDir: "{tmp}"; Flags: dontcopy
+Source: "..\target\release\xinput1_4.dll"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "..\README.md"; DestDir: "{app}\steamtools"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}\steamtools"; Flags: ignoreversion
 
 [UninstallDelete]
 ; 数据目录整体删掉 (含 host.log / lua / pattern 缓存 / update staging).
 Type: filesandordirs; Name: "{app}\steamtools"
-; .old 是更新 swap 的备份, 卸载时一并清掉.
+; 更新/恢复留下的备份与中间文件一并清掉.
 Type: files; Name: "{app}\stbase.dll.old"
+Type: files; Name: "{app}\stbase.dll.new"
+Type: files; Name: "{app}\stbase.dll.bad"
+Type: files; Name: "{app}\dwmapi.dll.old"
+Type: files; Name: "{app}\xinput1_4.dll.old"
 
 [Code]
 // 用 WMI 查 steam.exe 进程, 不用窗口标题: 任意标题为 "Steam" 的窗口都会误报,
@@ -306,26 +312,34 @@ begin
   Result := ConfirmSteamNotRunning(True);
 end;
 
-// 装完核对 dwmapi.dll 是否真的换成了安装包里的版本; 被占用时明确提示.
-procedure CurStepChanged(CurStep: TSetupStep);
+// 装完逐个核对 3 个 DLL 是否真的替换成了安装包里的版本; 被占用时明确提示.
+function VerifyBundledFile(const FileName: string): Boolean;
 var
   Installed, Bundled: string;
   InstalledSize, BundledSize: Int64;
 begin
+  Installed := ExpandConstant('{app}\') + FileName;
+  ExtractTemporaryFile(FileName);
+  Bundled := ExpandConstant('{tmp}\') + FileName;
+  InstalledSize := GetFileSize(Installed);
+  BundledSize := GetFileSize(Bundled);
+  Result := (InstalledSize >= 0) and (BundledSize >= 0) and (InstalledSize = BundledSize);
+  if not Result then
+    MsgBox(
+      FileName + ' 未能立即替换成功 (可能被占用):' + #13#10 +
+      '  目标: ' + Installed + #13#10 +
+      '  已安装大小: ' + IntToStr(InstalledSize) + #13#10 +
+      '  期望大小: ' + IntToStr(BundledSize) + #13#10#13#10 +
+      '请完全退出 Steam 后重新运行安装器; 若安装器提示重启, 请重启后再启动 Steam。',
+      mbError, MB_OK);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
   if CurStep = ssPostInstall then
   begin
-    Installed := ExpandConstant('{app}\dwmapi.dll');
-    ExtractTemporaryFile('dwmapi.dll');
-    Bundled := ExpandConstant('{tmp}\dwmapi.dll');
-    InstalledSize := GetFileSize(Installed);
-    BundledSize := GetFileSize(Bundled);
-    if (InstalledSize < 0) or (BundledSize < 0) or (InstalledSize <> BundledSize) then
-      MsgBox(
-        'dwmapi.dll 未能立即替换成功 (可能被占用):' + #13#10 +
-        '  目标: ' + Installed + #13#10 +
-        '  已安装大小: ' + IntToStr(InstalledSize) + #13#10 +
-        '  期望大小: ' + IntToStr(BundledSize) + #13#10#13#10 +
-        '请完全退出 Steam 后重新运行安装器; 若安装器提示重启, 请重启后再启动 Steam。',
-        mbError, MB_OK);
+    VerifyBundledFile('stbase.dll');
+    VerifyBundledFile('dwmapi.dll');
+    VerifyBundledFile('xinput1_4.dll');
   end;
 end;
