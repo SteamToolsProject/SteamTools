@@ -3,7 +3,7 @@
 #![cfg_attr(not(feature = "download-request-code"), allow(dead_code))]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use stt_hook::InlineHook;
@@ -18,22 +18,89 @@ const SYMBOL: &str = "RecvPkt";
 /// 单帧上限: 8 字节头加 1024 命令前缀加 64 KiB 载荷, 与 net_send 共用.
 pub(crate) const MAX_PACKET_SIZE: usize = 8 + 1024 + 65_536;
 
-#[repr(C)]
-struct NetPacket {
-    connection: usize,
-    data: *mut u8,
-    size: u32,
+/// 旧版 CNetPacket: connection +0x00, data +0x08, size +0x10.
+const LEGACY_DATA_OFFSET: usize = 0x08;
+const LEGACY_SIZE_OFFSET: usize = 0x10;
+/// 新版在 connection 后插入两个 u32 version stamp, 字段整体后移 8 字节.
+const STAMPED_DATA_OFFSET: usize = 0x10;
+const STAMPED_SIZE_OFFSET: usize = 0x18;
+
+const LAYOUT_UNKNOWN: u8 = 0;
+const LAYOUT_LEGACY: u8 = 1;
+const LAYOUT_STAMPED: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacketLayout {
+    Legacy,
+    Stamped,
 }
 
-const _: () = {
-    assert!(std::mem::offset_of!(NetPacket, connection) == 0x00);
-    assert!(std::mem::offset_of!(NetPacket, data) == 0x08);
-    assert!(std::mem::offset_of!(NetPacket, size) == 0x10);
-};
+impl PacketLayout {
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            LAYOUT_LEGACY => Some(Self::Legacy),
+            LAYOUT_STAMPED => Some(Self::Stamped),
+            _ => None,
+        }
+    }
 
-type RecvPacketFn = unsafe extern "C" fn(*mut c_void, *mut NetPacket) -> *mut c_void;
+    fn code(self) -> u8 {
+        match self {
+            Self::Legacy => LAYOUT_LEGACY,
+            Self::Stamped => LAYOUT_STAMPED,
+        }
+    }
+
+    fn data_offset(self) -> usize {
+        match self {
+            Self::Legacy => LEGACY_DATA_OFFSET,
+            Self::Stamped => STAMPED_DATA_OFFSET,
+        }
+    }
+
+    fn size_offset(self) -> usize {
+        match self {
+            Self::Legacy => LEGACY_SIZE_OFFSET,
+            Self::Stamped => STAMPED_SIZE_OFFSET,
+        }
+    }
+
+    /// # Safety
+    /// `packet` 须指向有效 CNetPacket, 且布局与该对象匹配.
+    unsafe fn read_data(self, packet: *mut c_void) -> *mut u8 {
+        unsafe {
+            std::ptr::read_unaligned((packet as *const u8).add(self.data_offset()) as *const *mut u8)
+        }
+    }
+
+    /// # Safety
+    /// `packet` 须指向有效 CNetPacket, 且布局与该对象匹配.
+    unsafe fn read_size(self, packet: *mut c_void) -> u32 {
+        unsafe {
+            std::ptr::read_unaligned((packet as *const u8).add(self.size_offset()) as *const u32)
+        }
+    }
+
+    /// # Safety
+    /// `packet` 须指向有效且可写的 CNetPacket, 且布局与该对象匹配.
+    unsafe fn write(self, packet: *mut c_void, data: *mut u8, size: u32) {
+        unsafe {
+            std::ptr::write_unaligned(
+                (packet as *mut u8).add(self.data_offset()) as *mut *mut u8,
+                data,
+            );
+            std::ptr::write_unaligned(
+                (packet as *mut u8).add(self.size_offset()) as *mut u32,
+                size,
+            );
+        }
+    }
+}
+
+type RecvPacketFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
 
 static TARGET: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static PACKET_LAYOUT: AtomicU8 = AtomicU8::new(LAYOUT_UNKNOWN);
 static ATTACHED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PRESENCE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -102,21 +169,59 @@ pub(crate) fn try_install(patterns: &PatternStore) -> Result<(), String> {
     Ok(())
 }
 
+/// 首次遇到有效包时按内存形态判定布局: 新版放前面, 旧版 +0x10 是小整数不会被当成可读指针.
+fn resolve_packet_layout(packet: *mut c_void) -> Option<PacketLayout> {
+    if let Some(layout) = PacketLayout::from_code(PACKET_LAYOUT.load(Ordering::Relaxed)) {
+        return Some(layout);
+    }
+    for layout in [PacketLayout::Stamped, PacketLayout::Legacy] {
+        if packet_candidate_valid(packet, layout) {
+            let _ = PACKET_LAYOUT.compare_exchange(
+                LAYOUT_UNKNOWN,
+                layout.code(),
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            );
+            return Some(layout);
+        }
+    }
+    None
+}
+
+fn packet_candidate_valid(packet: *mut c_void, layout: PacketLayout) -> bool {
+    // # Safety
+    // packet 由原函数传入, 指向有效 CNetPacket.
+    unsafe {
+        let data = layout.read_data(packet);
+        let size = layout.read_size(packet);
+        if data.is_null() || size == 0 || size as usize > MAX_PACKET_SIZE {
+            return false;
+        }
+        stt_platform::is_readable_range(data, size as usize)
+    }
+}
+
 /// # Safety
-/// 由已验证 ABI 的入口调用, packet 布局已验证.
-unsafe extern "C" fn hk_recv_packet(object: *mut c_void, packet: *mut NetPacket) -> *mut c_void {
+/// 由已验证 ABI 的入口调用, packet 布局在运行时按版本自适应.
+unsafe extern "C" fn hk_recv_packet(object: *mut c_void, packet: *mut c_void) -> *mut c_void {
     let target = TARGET.load(Ordering::SeqCst);
     if target.is_null() {
         return std::ptr::null_mut();
     }
-    let Some(packet) = packet.as_mut() else {
+    if packet.is_null() {
+        return call_original(target, object, packet);
+    }
+    let Some(layout) = resolve_packet_layout(packet) else {
         return call_original(target, object, packet);
     };
+    // # Safety
+    // layout 已通过指针/长度校验, packet 非空.
+    let (data, size) = unsafe { (layout.read_data(packet), layout.read_size(packet)) };
     let presence_active = PRESENCE_ACTIVE.load(Ordering::SeqCst);
     let net_active = NET_ACTIVE.load(Ordering::SeqCst);
     if (!is_active() && !presence_active && !net_active)
-        || packet.data.is_null()
-        || packet.size as usize > MAX_PACKET_SIZE
+        || data.is_null()
+        || size as usize > MAX_PACKET_SIZE
     {
         return call_original(target, object, packet);
     }
@@ -128,7 +233,7 @@ unsafe extern "C" fn hk_recv_packet(object: *mut c_void, packet: *mut NetPacket)
             let Ok(size) = u32::try_from(data.len()) else {
                 continue;
             };
-            let _ = call_with_rewritten_packet(packet, &mut data, size, |packet| {
+            let _ = call_with_rewritten_packet(packet, layout, &mut data, size, |packet| {
                 call_original(target, object, packet)
             });
             if let Some(tag) = pending.log_tag {
@@ -142,11 +247,12 @@ unsafe extern "C" fn hk_recv_packet(object: *mut c_void, packet: *mut NetPacket)
     }
 
     if presence_active {
-        let input = std::slice::from_raw_parts(packet.data.cast_const(), packet.size as usize);
+        let input = std::slice::from_raw_parts(data.cast_const(), size as usize);
         if let Some(mut rewritten) = crate::presence::rewrite_incoming_frame(input) {
             if let Ok(rewritten_size) = u32::try_from(rewritten.len()) {
                 return call_with_rewritten_packet(
                     packet,
+                    layout,
                     &mut rewritten,
                     rewritten_size,
                     |packet| call_original(target, object, packet),
@@ -157,11 +263,12 @@ unsafe extern "C" fn hk_recv_packet(object: *mut c_void, packet: *mut NetPacket)
     }
 
     if net_active {
-        let input = std::slice::from_raw_parts(packet.data.cast_const(), packet.size as usize);
+        let input = std::slice::from_raw_parts(data.cast_const(), size as usize);
         if let Some(mut rewritten) = crate::net_consumers::rewrite_incoming_frame(input) {
             if let Ok(rewritten_size) = u32::try_from(rewritten.len()) {
                 return call_with_rewritten_packet(
                     packet,
+                    layout,
                     &mut rewritten,
                     rewritten_size,
                     |packet| call_original(target, object, packet),
@@ -176,7 +283,7 @@ unsafe extern "C" fn hk_recv_packet(object: *mut c_void, packet: *mut NetPacket)
     }
     #[cfg(feature = "download-request-code")]
     {
-        let input = std::slice::from_raw_parts(packet.data.cast_const(), packet.size as usize);
+        let input = std::slice::from_raw_parts(data.cast_const(), size as usize);
         match crate::request_code::rewrite_manifest_code_runtime_response(2, input) {
             ManifestCodeResponseRewrite::Passthrough => call_original(target, object, packet),
             ManifestCodeResponseRewrite::Rewritten {
@@ -185,7 +292,7 @@ unsafe extern "C" fn hk_recv_packet(object: *mut c_void, packet: *mut NetPacket)
                 let Ok(size) = u32::try_from(data.len()) else {
                     return call_original(target, object, packet);
                 };
-                call_with_rewritten_packet(packet, &mut data, size, |packet| {
+                call_with_rewritten_packet(packet, layout, &mut data, size, |packet| {
                     call_original(target, object, packet)
                 })
             }
@@ -196,25 +303,30 @@ unsafe extern "C" fn hk_recv_packet(object: *mut c_void, packet: *mut NetPacket)
 }
 
 unsafe fn call_with_rewritten_packet(
-    packet: &mut NetPacket,
+    packet: *mut c_void,
+    layout: PacketLayout,
     data: &mut [u8],
     size: u32,
-    call: impl FnOnce(*mut NetPacket) -> *mut c_void,
+    call: impl FnOnce(*mut c_void) -> *mut c_void,
 ) -> *mut c_void {
-    let original_data = packet.data;
-    let original_size = packet.size;
-    packet.data = data.as_mut_ptr();
-    packet.size = size;
+    // # Safety
+    // packet 与 layout 匹配.
+    let (original_data, original_size) =
+        unsafe { (layout.read_data(packet), layout.read_size(packet)) };
+    // # Safety
+    // packet 可写, data 在调用期间有效.
+    unsafe { layout.write(packet, data.as_mut_ptr(), size) };
     let result = call(packet);
-    packet.data = original_data;
-    packet.size = original_size;
+    // # Safety
+    // 还原原字段.
+    unsafe { layout.write(packet, original_data, original_size) };
     result
 }
 
 unsafe fn call_original(
     target: *mut c_void,
     object: *mut c_void,
-    packet: *mut NetPacket,
+    packet: *mut c_void,
 ) -> *mut c_void {
     call_original_while_unhooked(|| {
         let original: RecvPacketFn = std::mem::transmute(target);
@@ -251,28 +363,64 @@ mod tests {
 
     #[test]
     fn rewritten_packet_is_visible_only_during_original_call() {
-        let mut original = vec![1, 2, 3];
-        let original_ptr = original.as_mut_ptr();
-        let mut packet = NetPacket {
-            connection: 7,
-            data: original_ptr,
-            size: original.len() as u32,
-        };
-        let mut rewritten = vec![4, 5, 6, 7];
-        let rewritten_ptr = rewritten.as_mut_ptr();
-        let marker = std::ptr::dangling_mut::<c_void>();
+        for layout in [PacketLayout::Legacy, PacketLayout::Stamped] {
+            let mut original = vec![1u8, 2, 3];
+            let mut packet_buf = [0u8; 0x20];
+            let packet = packet_buf.as_mut_ptr().cast::<c_void>();
+            // # Safety: packet_buf 足够容纳两种布局字段.
+            unsafe { layout.write(packet, original.as_mut_ptr(), original.len() as u32) };
+            let mut rewritten = vec![4u8, 5, 6, 7];
+            let rewritten_len = rewritten.len() as u32;
+            let rewritten_ptr = rewritten.as_mut_ptr();
+            let marker = std::ptr::dangling_mut::<c_void>();
 
-        let result = unsafe {
-            call_with_rewritten_packet(&mut packet, &mut rewritten, 4, |current| {
-                let current = &*current;
-                assert_eq!(current.data, rewritten_ptr);
-                assert_eq!(current.size, 4);
-                marker
-            })
-        };
+            let result = unsafe {
+                call_with_rewritten_packet(
+                    packet,
+                    layout,
+                    &mut rewritten,
+                    rewritten_len,
+                    |current| {
+                        assert_eq!(layout.read_data(current), rewritten_ptr);
+                        assert_eq!(layout.read_size(current), rewritten_len);
+                        marker
+                    },
+                )
+            };
 
-        assert_eq!(result, marker);
-        assert_eq!(packet.data, original_ptr);
-        assert_eq!(packet.size, 3);
+            assert_eq!(result, marker);
+            // # Safety: packet_buf 仍有效.
+            unsafe {
+                assert_eq!(layout.read_data(packet), original.as_mut_ptr());
+                assert_eq!(layout.read_size(packet), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_and_stamped_layouts_use_distinct_offsets() {
+        assert_eq!(PacketLayout::Legacy.data_offset(), 0x08);
+        assert_eq!(PacketLayout::Legacy.size_offset(), 0x10);
+        assert_eq!(PacketLayout::Stamped.data_offset(), 0x10);
+        assert_eq!(PacketLayout::Stamped.size_offset(), 0x18);
+    }
+
+    #[test]
+    fn packet_candidate_detects_legacy_and_stamped_by_pointer_shape() {
+        let data = [1u8, 2, 3];
+
+        let mut legacy = [0u8; 0x28];
+        legacy[0x08..0x10].copy_from_slice(&(data.as_ptr() as usize).to_le_bytes());
+        legacy[0x10..0x14].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        let legacy_ptr = legacy.as_mut_ptr().cast::<c_void>();
+        assert!(packet_candidate_valid(legacy_ptr, PacketLayout::Legacy));
+        assert!(!packet_candidate_valid(legacy_ptr, PacketLayout::Stamped));
+
+        let mut stamped = [0u8; 0x30];
+        stamped[0x10..0x18].copy_from_slice(&(data.as_ptr() as usize).to_le_bytes());
+        stamped[0x18..0x1C].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        let stamped_ptr = stamped.as_mut_ptr().cast::<c_void>();
+        assert!(packet_candidate_valid(stamped_ptr, PacketLayout::Stamped));
+        assert!(!packet_candidate_valid(stamped_ptr, PacketLayout::Legacy));
     }
 }
