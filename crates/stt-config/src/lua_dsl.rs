@@ -205,18 +205,53 @@ fn eval_lua_to_bundle_inner(
         )?;
     }
 
-    // 写 per-app SteamID.
+    // 写 per-app SteamID: 注册表兼容 + 进规则模型.
     {
+        let b = Arc::clone(&bundle);
         let f = lua
             .create_function(move |_, (app_id, sid_s): (u32, String)| {
                 let steam_id: u64 = sid_s.parse().map_err(|e| {
                     mlua::Error::external(format!("setstat: steamId must be digits: {e}"))
                 })?;
+                if steam_id == 0 {
+                    return Err(mlua::Error::external("setstat: steamId must not be 0"));
+                }
                 stt_platform::write_steam_id(app_id, steam_id)
-                    .map_err(|e| mlua::Error::external(format!("setstat: {e}")))
+                    .map_err(|e| mlua::Error::external(format!("setstat: {e}")))?;
+                lock_bundle(&b).stats_steam_ids.insert(app_id, steam_id);
+                Ok(())
             })
             .map_err(lua_err)?;
         set_global_aliases(&lua, &["setstat", "setStat", "SetStat"], f)?;
+    }
+
+    // 覆盖 legacy CD key; 只进规则模型, 不落盘.
+    {
+        let b = Arc::clone(&bundle);
+        let f = lua
+            .create_function(move |_, (app_id, key): (u32, String)| {
+                if app_id == 0 {
+                    return Err(mlua::Error::external("setlegacycdkey: invalid appid"));
+                }
+                if key.is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+                    return Err(mlua::Error::external(
+                        "setlegacycdkey: key must be 1..=256 printable bytes",
+                    ));
+                }
+                lock_bundle(&b).legacy_cd_keys.insert(app_id, key);
+                Ok(())
+            })
+            .map_err(lua_err)?;
+        set_global_aliases(
+            &lua,
+            &[
+                "setlegacycdkey",
+                "setLegacyCdKey",
+                "setLegacyCDKey",
+                "SetLegacyCdKey",
+            ],
+            f,
+        )?;
     }
 
     // 手动指定该 app 按 Denuvo 处理, 跳过保护扫描.
@@ -370,5 +405,34 @@ setAppEticket(4000000011, "11223344")
         assert!(rules.is_forced_denuvo(3321460));
         assert!(!rules.is_forced_denuvo(3321461));
         assert!(eval_lua_to_bundle("forcedenuvo(0)").is_err());
+    }
+
+    #[test]
+    fn set_stat_enters_rules_and_registry() {
+        const APP: u32 = 4_000_000_012;
+        let mut rules = AppRules::new();
+        apply_lua_chunk(
+            &mut rules,
+            &format!("addappid({APP})\nsetStat({APP}, \"76561198028121353\")\n"),
+        )
+        .unwrap();
+        assert_eq!(rules.stats_steam_id(APP), Some(76561198028121353));
+        assert_eq!(stt_platform::read_steam_id(APP), Some(76561198028121353));
+        assert!(eval_lua_to_bundle("setStat(1, \"0\")").is_err());
+        assert!(eval_lua_to_bundle("setStat(1, \"abc\")").is_err());
+    }
+
+    #[test]
+    fn set_legacy_cd_key_enters_rules() {
+        let mut rules = AppRules::new();
+        apply_lua_chunk(
+            &mut rules,
+            "addappid(42)\nsetLegacyCdKey(42, \"AAAA-BBBB-CCCC-DDDD\")\n",
+        )
+        .unwrap();
+        assert_eq!(rules.legacy_cd_key(42), Some("AAAA-BBBB-CCCC-DDDD"));
+        assert!(eval_lua_to_bundle("setlegacycdkey(0, \"X\")").is_err());
+        assert!(eval_lua_to_bundle("setlegacycdkey(1, \"\")").is_err());
+        assert!(eval_lua_to_bundle("setlegacycdkey(1, \"A\\nB\")").is_err());
     }
 }

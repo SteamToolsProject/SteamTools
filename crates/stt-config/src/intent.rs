@@ -24,6 +24,9 @@ pub const MANIFEST_SOURCES: &[&str] = &[
 /// 允许的 IPC 票据 forge 模式.
 pub const IPC_FORGE_MODES: &[&str] = &["off", "record", "forge"];
 
+/// 允许的云存档后端模式.
+pub const CLOUD_MODES: &[&str] = &["external", "native"];
+
 pub const CATALOG_MODES: &[&str] = &["disabled", "custom_http", "lua", "community", "mock"];
 
 const MAX_LUA_PATHS: usize = 8;
@@ -44,6 +47,14 @@ pub enum ConfigIntent {
     SetManifestUrl(String),
     SetManifestFailover(bool),
     SetIpcForgeMode(String),
+    SetStatsEnableApi(bool),
+    SetCloudEnabled(bool),
+    SetCloudMode(String),
+    SetCloudLibrary(String),
+    SetCloudRoot(String),
+    SetInjectEnabled(bool),
+    SetInjectLibraryX64(String),
+    SetInjectLibraryX86(String),
     AddLuaPath(String),
     RemoveLuaPath(String),
     /// 重新拉一次清单并覆盖那个 app 的 lua.
@@ -98,6 +109,44 @@ impl ConfigIntent {
 
     pub fn set_catalog_auto_dlc(on: bool) -> Self {
         Self::SetCatalogAutoDlc(on)
+    }
+
+    pub fn set_stats_enable_api(on: bool) -> Self {
+        Self::SetStatsEnableApi(on)
+    }
+
+    pub fn set_cloud_enabled(on: bool) -> Self {
+        Self::SetCloudEnabled(on)
+    }
+
+    pub fn set_cloud_mode(mode: &str) -> Option<Self> {
+        CLOUD_MODES
+            .contains(&mode)
+            .then(|| Self::SetCloudMode(mode.to_owned()))
+    }
+
+    pub fn set_cloud_library(path: &str) -> Option<Self> {
+        sane_path(path).map(Self::SetCloudLibrary)
+    }
+
+    pub fn set_cloud_root(path: &str) -> Option<Self> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Some(Self::SetCloudRoot(String::new()));
+        }
+        sane_path(trimmed).map(Self::SetCloudRoot)
+    }
+
+    pub fn set_inject_enabled(on: bool) -> Self {
+        Self::SetInjectEnabled(on)
+    }
+
+    pub fn set_inject_library_x64(path: &str) -> Option<Self> {
+        sane_path(path).map(Self::SetInjectLibraryX64)
+    }
+
+    pub fn set_inject_library_x86(path: &str) -> Option<Self> {
+        sane_path(path).map(Self::SetInjectLibraryX86)
     }
 
     pub fn add_lua_path(path: &str) -> Option<Self> {
@@ -186,6 +235,45 @@ impl ConfigIntent {
             Self::SetIpcForgeMode(mode) => {
                 host.ticket.ipc_forge_mode = mode.clone();
                 Ok(format!("ticket.ipc_forge_mode={mode}"))
+            }
+            Self::SetStatsEnableApi(on) => {
+                host.stats.enable_api = *on;
+                Ok(format!("stats.enable_api={on}"))
+            }
+            Self::SetCloudEnabled(on) => {
+                host.cloud.enabled = *on;
+                host.cloud.validate()?;
+                Ok(format!("cloud.enabled={on}"))
+            }
+            Self::SetCloudMode(mode) => {
+                host.cloud.mode = mode.clone();
+                host.cloud.validate()?;
+                Ok(format!("cloud.mode={mode}"))
+            }
+            Self::SetCloudLibrary(path) => {
+                host.cloud.library = path.clone();
+                host.cloud.validate()?;
+                Ok("cloud.library 已更新".into())
+            }
+            Self::SetCloudRoot(path) => {
+                host.cloud.root = path.clone();
+                host.cloud.validate()?;
+                Ok("cloud.root 已更新".into())
+            }
+            Self::SetInjectEnabled(on) => {
+                host.inject.enabled = *on;
+                host.inject.validate()?;
+                Ok(format!("inject.enabled={on}"))
+            }
+            Self::SetInjectLibraryX64(path) => {
+                host.inject.library_x64 = path.clone();
+                host.inject.validate()?;
+                Ok("inject.library_x64 已更新".into())
+            }
+            Self::SetInjectLibraryX86(path) => {
+                host.inject.library_x86 = path.clone();
+                host.inject.validate()?;
+                Ok("inject.library_x86 已更新".into())
             }
             Self::AddLuaPath(path) => {
                 if !Path::new(path).is_dir() {
@@ -298,6 +386,38 @@ pub fn save_host_change(
         ConfigIntent::SetIpcForgeMode(mode) => {
             let table = table_at(&mut doc, &["ticket"])?;
             table["ipc_forge_mode"] = toml_edit::value(mode.as_str());
+        }
+        ConfigIntent::SetStatsEnableApi(on) => {
+            let table = table_at(&mut doc, &["stats"])?;
+            table["enable_api"] = toml_edit::value(*on);
+        }
+        ConfigIntent::SetCloudEnabled(on) => {
+            let table = table_at(&mut doc, &["cloud"])?;
+            table["enabled"] = toml_edit::value(*on);
+        }
+        ConfigIntent::SetCloudMode(mode) => {
+            let table = table_at(&mut doc, &["cloud"])?;
+            table["mode"] = toml_edit::value(mode.as_str());
+        }
+        ConfigIntent::SetCloudLibrary(path) => {
+            let table = table_at(&mut doc, &["cloud"])?;
+            table["library"] = toml_edit::value(path.as_str());
+        }
+        ConfigIntent::SetCloudRoot(path) => {
+            let table = table_at(&mut doc, &["cloud"])?;
+            table["root"] = toml_edit::value(path.as_str());
+        }
+        ConfigIntent::SetInjectEnabled(on) => {
+            let table = table_at(&mut doc, &["inject"])?;
+            table["enabled"] = toml_edit::value(*on);
+        }
+        ConfigIntent::SetInjectLibraryX64(path) => {
+            let table = table_at(&mut doc, &["inject"])?;
+            table["library_x64"] = toml_edit::value(path.as_str());
+        }
+        ConfigIntent::SetInjectLibraryX86(path) => {
+            let table = table_at(&mut doc, &["inject"])?;
+            table["library_x86"] = toml_edit::value(path.as_str());
         }
         // 这些意图不会走到这里.
         ConfigIntent::RefreshApp(_)

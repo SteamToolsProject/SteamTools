@@ -33,6 +33,15 @@ pub struct HostConfig {
     /// 家庭共享同时玩: 出站上报里摘掉指定 AppID.
     #[serde(default)]
     pub family_share: FamilyShareSection,
+    /// 成就与统计.
+    #[serde(default)]
+    pub stats: StatsSection,
+    /// 云存档重定向 (外部 cloud_redirect.dll 或内置本地仓库).
+    #[serde(default)]
+    pub cloud: CloudSection,
+    /// 游戏进程库注入.
+    #[serde(default)]
+    pub inject: InjectSection,
     /// 工具 id 对应是否启用, 缺省走工具默认值.
     #[serde(default)]
     pub tools: ToolsSection,
@@ -64,6 +73,127 @@ pub struct FamilyShareSection {
     pub enabled: bool,
     #[serde(default)]
     pub appids: Vec<u32>,
+}
+
+/// 成就与统计设置.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsSection {
+    /// 是否允许从外部 stats API 解析成就 SteamID. 默认开.
+    #[serde(default = "default_stats_enable_api")]
+    pub enable_api: bool,
+}
+
+impl Default for StatsSection {
+    fn default() -> Self {
+        Self {
+            enable_api: default_stats_enable_api(),
+        }
+    }
+}
+
+fn default_stats_enable_api() -> bool {
+    true
+}
+
+/// 云存档重定向设置.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudSection {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 后端模式: `external` 加载外部 cloud_redirect.dll, `native` 用内置本地仓库.
+    #[serde(default = "default_cloud_mode")]
+    pub mode: String,
+    /// 绝对路径或相对 Steam 根目录的 DLL 路径.
+    #[serde(default = "default_cloud_library")]
+    pub library: String,
+    /// native 模式仓库根目录; 空则用 Steam 根目录下 `steamtools/cloud`.
+    #[serde(default)]
+    pub root: String,
+}
+
+impl Default for CloudSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: default_cloud_mode(),
+            library: default_cloud_library(),
+            root: String::new(),
+        }
+    }
+}
+
+fn default_cloud_mode() -> String {
+    "external".into()
+}
+
+fn default_cloud_library() -> String {
+    "cloud_redirect.dll".into()
+}
+
+impl CloudSection {
+    pub fn is_native(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("native")
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let mode = self.mode.trim();
+        if !mode.eq_ignore_ascii_case("external") && !mode.eq_ignore_ascii_case("native") {
+            return Err(ConfigError::Invalid(
+                "cloud.mode must be external or native".into(),
+            ));
+        }
+        if !self.is_native() && (self.enabled || !self.library.trim().is_empty()) {
+            validate_library_path("cloud.library", &self.library)?;
+        }
+        if !self.root.trim().is_empty() {
+            validate_library_path("cloud.root", &self.root)?;
+        }
+        Ok(())
+    }
+}
+
+/// 游戏进程库注入设置.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InjectSection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub library_x64: String,
+    #[serde(default)]
+    pub library_x86: String,
+}
+
+impl InjectSection {
+    pub fn validate(&self) -> Result<()> {
+        if !self.library_x64.trim().is_empty() {
+            validate_library_path("inject.library_x64", &self.library_x64)?;
+        }
+        if !self.library_x86.trim().is_empty() {
+            validate_library_path("inject.library_x86", &self.library_x86)?;
+        }
+        if self.enabled && self.library_x64.trim().is_empty() && self.library_x86.trim().is_empty()
+        {
+            return Err(ConfigError::Invalid(
+                "inject.enabled requires library_x64 or library_x86".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_library_path(field: &str, path: &str) -> Result<()> {
+    let path = path.trim();
+    if path.is_empty() || path.len() > MAX_PATH_LEN {
+        return Err(ConfigError::Invalid(format!(
+            "{field} must be non-empty and at most {MAX_PATH_LEN} bytes"
+        )));
+    }
+    if path.contains(['\0', '\n', '\r']) {
+        return Err(ConfigError::Invalid(format!(
+            "{field} must not contain NUL, CR, or LF"
+        )));
+    }
+    Ok(())
 }
 
 /// 票据 forge 配置.
@@ -565,6 +695,8 @@ impl HostConfig {
         config.lua.validate()?;
         config.store_accel.validate()?;
         config.update.validate()?;
+        config.cloud.validate()?;
+        config.inject.validate()?;
         Ok(config)
     }
 
@@ -878,5 +1010,64 @@ timeout_recv_ms = 2000
     fn default_config_without_lua_section_still_parses() {
         let parsed = HostConfig::parse_str("").unwrap();
         assert!(parsed.lua.paths.is_empty());
+    }
+
+    #[test]
+    fn stats_cloud_inject_defaults() {
+        let parsed = HostConfig::parse_str("").unwrap();
+        assert!(parsed.stats.enable_api);
+        assert!(!parsed.cloud.enabled);
+        assert_eq!(parsed.cloud.mode, "external");
+        assert_eq!(parsed.cloud.library, "cloud_redirect.dll");
+        assert!(parsed.cloud.root.is_empty());
+        assert!(!parsed.inject.enabled);
+        assert!(parsed.inject.library_x64.is_empty());
+        assert!(parsed.inject.library_x86.is_empty());
+    }
+
+    #[test]
+    fn stats_cloud_inject_parse_values() {
+        let parsed = HostConfig::parse_str(
+            "[stats]\nenable_api = false\n\n[cloud]\nenabled = true\nlibrary = \"cr/cloud_redirect.dll\"\n\n[inject]\nenabled = true\nlibrary_x64 = \"mods/x64.dll\"\nlibrary_x86 = \"mods/x86.dll\"\n",
+        )
+        .unwrap();
+        assert!(!parsed.stats.enable_api);
+        assert!(parsed.cloud.enabled);
+        assert_eq!(parsed.cloud.mode, "external");
+        assert_eq!(parsed.cloud.library, "cr/cloud_redirect.dll");
+        assert!(parsed.inject.enabled);
+        assert_eq!(parsed.inject.library_x64, "mods/x64.dll");
+        assert_eq!(parsed.inject.library_x86, "mods/x86.dll");
+    }
+
+    #[test]
+    fn cloud_native_mode_parses_with_root() {
+        let parsed = HostConfig::parse_str(
+            "[cloud]\nenabled = true\nmode = \"native\"\nroot = \"steamtools/saves\"\n",
+        )
+        .unwrap();
+        assert!(parsed.cloud.enabled);
+        assert!(parsed.cloud.is_native());
+        assert_eq!(parsed.cloud.root, "steamtools/saves");
+        // native 模式不依赖 DLL 路径, 允许空 library.
+        let parsed = HostConfig::parse_str("[cloud]\nmode = \"native\"\nlibrary = \"\"\n").unwrap();
+        assert!(parsed.cloud.is_native());
+        assert!(parsed.cloud.library.is_empty());
+    }
+
+    #[test]
+    fn cloud_and_inject_reject_bad_paths() {
+        assert!(HostConfig::parse_str("[cloud]\nenabled = true\nlibrary = \"\"\n").is_err());
+        assert!(
+            HostConfig::parse_str("[cloud]\nenabled = true\nlibrary = \"a\\u0000b\"\n").is_err()
+        );
+        assert!(HostConfig::parse_str("[cloud]\nmode = \"ftp\"\n").is_err());
+        assert!(HostConfig::parse_str("[cloud]\nmode = \"native\"\nroot = \"a\\nb\"\n").is_err());
+        assert!(HostConfig::parse_str("[inject]\nenabled = true\n").is_err());
+        assert!(
+            HostConfig::parse_str("[inject]\nenabled = true\nlibrary_x64 = \"a\\nb\"\n").is_err()
+        );
+        // 关闭时允许空路径.
+        assert!(HostConfig::parse_str("[inject]\nenabled = false\n").is_ok());
     }
 }

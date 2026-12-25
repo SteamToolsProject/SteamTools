@@ -27,6 +27,10 @@ pub struct CatalogBundle {
     pub etickets: HashMap<AppId, String>,
     /// 社区 lua `setStat` 的 SteamID 十进制字符串.
     pub steam_ids: HashMap<AppId, String>,
+    /// 社区 lua `setStat` 解析后的 SteamID.
+    pub stats_steam_ids: HashMap<AppId, u64>,
+    /// 社区 lua `setlegacycdkey` 的覆盖 key.
+    pub legacy_cd_keys: HashMap<AppId, String>,
     /// Lua `forcedenuvo(appid)` 手动指定按 Denuvo 处理.
     pub forced_denuvo: HashSet<AppId>,
 }
@@ -39,6 +43,8 @@ pub struct AppRules {
     access_tokens: HashMap<AppId, u64>,
     manifest_overrides: HashMap<DepotId, ManifestOverride>,
     purchase_time: HashMap<AppId, u32>,
+    stats_steam_ids: HashMap<AppId, u64>,
+    legacy_cd_keys: HashMap<AppId, String>,
     forced_denuvo: HashSet<AppId>,
     /// 有实质变更时递增.
     epoch: u64,
@@ -85,6 +91,8 @@ impl AppRules {
         }
         changed |= self.access_tokens.remove(&app_id).is_some();
         changed |= self.purchase_time.remove(&app_id).is_some();
+        changed |= self.stats_steam_ids.remove(&app_id).is_some();
+        changed |= self.legacy_cd_keys.remove(&app_id).is_some();
         changed |= self.forced_denuvo.remove(&app_id);
         if changed {
             self.bump();
@@ -189,6 +197,41 @@ impl AppRules {
         self.forced_denuvo.iter().copied()
     }
 
+    pub fn set_stats_steam_id(&mut self, app_id: AppId, steam_id: u64) {
+        if self.stats_steam_ids.get(&app_id).copied() == Some(steam_id) {
+            return;
+        }
+        self.stats_steam_ids.insert(app_id, steam_id);
+        self.bump();
+    }
+
+    pub fn stats_steam_id(&self, app_id: AppId) -> Option<u64> {
+        self.stats_steam_ids.get(&app_id).copied()
+    }
+
+    pub fn stats_steam_ids_iter(&self) -> impl Iterator<Item = (AppId, u64)> + '_ {
+        self.stats_steam_ids.iter().map(|(&app, &id)| (app, id))
+    }
+
+    pub fn set_legacy_cd_key(&mut self, app_id: AppId, key: impl Into<String>) {
+        let key = key.into();
+        if self.legacy_cd_keys.get(&app_id).map(String::as_str) == Some(key.as_str()) {
+            return;
+        }
+        self.legacy_cd_keys.insert(app_id, key);
+        self.bump();
+    }
+
+    pub fn legacy_cd_key(&self, app_id: AppId) -> Option<&str> {
+        self.legacy_cd_keys.get(&app_id).map(String::as_str)
+    }
+
+    pub fn legacy_cd_keys_iter(&self) -> impl Iterator<Item = (AppId, &str)> + '_ {
+        self.legacy_cd_keys
+            .iter()
+            .map(|(&app, key)| (app, key.as_str()))
+    }
+
     /// 合并目录结果; 相同数据尽量不重复 bump.
     pub fn apply_catalog_bundle(&mut self, bundle: &CatalogBundle) {
         let mut changed = false;
@@ -223,6 +266,18 @@ impl AppRules {
         for (&app, &t) in &bundle.purchase_times {
             if self.purchase_time.get(&app).copied() != Some(t) {
                 self.purchase_time.insert(app, t);
+                changed = true;
+            }
+        }
+        for (&app, &steam_id) in &bundle.stats_steam_ids {
+            if self.stats_steam_ids.get(&app).copied() != Some(steam_id) {
+                self.stats_steam_ids.insert(app, steam_id);
+                changed = true;
+            }
+        }
+        for (&app, key) in &bundle.legacy_cd_keys {
+            if self.legacy_cd_keys.get(&app).map(String::as_str) != Some(key.as_str()) {
+                self.legacy_cd_keys.insert(app, key.clone());
                 changed = true;
             }
         }
@@ -320,5 +375,27 @@ mod tests {
         assert!(rules.is_forced_denuvo(42));
         rules.remove_app(42);
         assert!(!rules.is_forced_denuvo(42));
+    }
+
+    #[test]
+    fn stats_steam_id_and_legacy_key_merge_and_clear() {
+        let mut rules = AppRules::new();
+        let mut bundle = CatalogBundle::default();
+        bundle.apps.push(42);
+        bundle.stats_steam_ids.insert(42, 76561198028121353);
+        bundle
+            .legacy_cd_keys
+            .insert(42, "AAAA-BBBB-CCCC-DDDD".into());
+        rules.apply_catalog_bundle(&bundle);
+        assert_eq!(rules.stats_steam_id(42), Some(76561198028121353));
+        assert_eq!(rules.legacy_cd_key(42), Some("AAAA-BBBB-CCCC-DDDD"));
+
+        let epoch = rules.epoch();
+        rules.apply_catalog_bundle(&bundle);
+        assert_eq!(rules.epoch(), epoch, "identical re-apply is a no-op");
+
+        rules.remove_app(42);
+        assert_eq!(rules.stats_steam_id(42), None);
+        assert_eq!(rules.legacy_cd_key(42), None);
     }
 }

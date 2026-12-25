@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::intent::{CATALOG_MODES, IPC_FORGE_MODES, LOG_LEVELS, MANIFEST_SOURCES};
+use crate::intent::{CATALOG_MODES, CLOUD_MODES, IPC_FORGE_MODES, LOG_LEVELS, MANIFEST_SOURCES};
 use crate::tools::ToolId;
 use crate::ConfigState;
 
@@ -54,6 +54,18 @@ pub struct ConfigSnapshot {
     /// IPC 票据 forge 模式: off / record / forge.
     pub ipc_forge_mode: String,
     pub ipc_forge_modes: &'static [&'static str],
+    /// 成就统计是否允许外部 API.
+    pub stats_enable_api: bool,
+    /// 云存档重定向开关, 模式, 库路径与 native 仓库根目录.
+    pub cloud_enabled: bool,
+    pub cloud_mode: String,
+    pub cloud_modes: &'static [&'static str],
+    pub cloud_library: String,
+    pub cloud_root: String,
+    /// 游戏进程注入开关与库路径.
+    pub inject_enabled: bool,
+    pub inject_library_x64: String,
+    pub inject_library_x86: String,
     /// 额外目录, 默认目录单独放在 lua_dir.
     pub lua_paths: Vec<String>,
     pub lua_dir: String,
@@ -129,6 +141,15 @@ impl ConfigSnapshot {
             manifest_sources: MANIFEST_SOURCES,
             ipc_forge_mode: host.ticket.ipc_forge_mode,
             ipc_forge_modes: IPC_FORGE_MODES,
+            stats_enable_api: host.stats.enable_api,
+            cloud_enabled: host.cloud.enabled,
+            cloud_mode: host.cloud.mode,
+            cloud_modes: CLOUD_MODES,
+            cloud_library: host.cloud.library,
+            cloud_root: host.cloud.root,
+            inject_enabled: host.inject.enabled,
+            inject_library_x64: host.inject.library_x64,
+            inject_library_x86: host.inject.library_x86,
             lua_paths: host.lua.paths,
             lua_dir: ConfigState::default_lua_dir(steam_root)
                 .display()
@@ -291,6 +312,34 @@ mod tests {
         state.apply_host(HostConfig::parse_str("[ticket]\nipc_forge_mode = \"record\"\n").unwrap());
         let snap = ConfigSnapshot::from_state(&state, Path::new("C:/steam"), "pipe", "");
         assert_eq!(snap.ipc_forge_mode, "record");
+    }
+
+    #[test]
+    fn snapshot_reflects_ecosystem_sections() {
+        let state = ConfigState::new();
+        let snap = ConfigSnapshot::from_state(&state, Path::new("C:/steam"), "pipe", "");
+        assert!(snap.stats_enable_api);
+        assert!(!snap.cloud_enabled);
+        assert_eq!(snap.cloud_mode, "external");
+        assert_eq!(snap.cloud_modes, ["external", "native"]);
+        assert_eq!(snap.cloud_library, "cloud_redirect.dll");
+        assert!(snap.cloud_root.is_empty());
+        assert!(!snap.inject_enabled);
+
+        state.apply_host(
+            HostConfig::parse_str(
+                "[stats]\nenable_api = false\n\n[cloud]\nenabled = true\nmode = \"native\"\nroot = \"saves\"\n\n[inject]\nenabled = true\nlibrary_x64 = \"x64.dll\"\n",
+            )
+            .unwrap(),
+        );
+        let snap = ConfigSnapshot::from_state(&state, Path::new("C:/steam"), "pipe", "");
+        assert!(!snap.stats_enable_api);
+        assert!(snap.cloud_enabled);
+        assert_eq!(snap.cloud_mode, "native");
+        assert_eq!(snap.cloud_root, "saves");
+        assert_eq!(snap.cloud_library, "cloud_redirect.dll");
+        assert!(snap.inject_enabled);
+        assert_eq!(snap.inject_library_x64, "x64.dll");
     }
 
     #[test]
