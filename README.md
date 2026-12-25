@@ -84,11 +84,13 @@
 
 ## 自动更新
 
-每次 Steam 启动时，宿主会检查 GitHub 是否有新版本（`/releases/latest` 302 跳转取最新 tag，无需 API key）。发现更新的 `stbase.dll` 后，下载并用同一 Release 的 `checksums.sha256` 做 SHA-256 校验，校验通过后换入——重启 Steam 生效。配置页「运行状态」页会显示当前状态（「已是最新版本」/「新版本已就绪，重启 Steam 生效」）。
+每次 Steam 启动时，宿主会在后台检查 GitHub 是否有新版本（`/releases/latest` 302 跳转取最新 tag，无需 API key），并按同一 Release 的 `checksums.sha256` 校验 `stbase.dll` 与两个 loader（`dwmapi.dll` / `xinput1_4.dll`）。资产下载会安全跟随 GitHub 的重定向（仅 HTTPS + `github.com` / `*.githubusercontent.com`），校验通过后原子替换并保留 `.old` 备份——重启 Steam 生效。配置页「运行状态」页会显示当前状态（「已是最新版本」/「新版本已就绪，重启 Steam 生效」/「注入器已更新，重启 Steam 生效」）。
 
 - 在 `steamtools.toml` 里写 `[update] enabled = false` 可关闭（默认开）
-- 自动更新只换宿主 `stbase.dll`；两个 loader 是薄转发壳，由安装器负责更新
-- 更新中断可自愈：旧文件保留为 `stbase.dll.old`，下次启动发现新文件缺失时由 loader 或宿主自动回滚；loader 失败不阻塞 Steam，并记录到 `steamtools/loader.log`
+- 自动更新只更新 Steam 根目录里**已存在**的 loader，不会主动创建；同版本也会按 hash 修复 loader 漂移；开发构建（宿主 hash 与官方 release 不同）不会被覆盖
+- 下载后会预检 PE 架构与 loader 导出（拒绝 forwarder 导出），替换失败自动回滚；更新状态记录在 `steamtools/update/state.txt`
+- 更新中断可自愈：旧文件保留为 `*.old`，下次启动自动恢复/清理；loader 加载宿主失败时会尝试 `.old` 回滚并重试；所有错误都不阻塞 Steam，并记录到 `steamtools/loader.log` / `host.log`
+- 首次安装或 loader 已损坏导致 Steam 无法启动时，仍由安装器负责修复
 
 ## 配置（可选）
 

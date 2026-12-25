@@ -5,6 +5,21 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **自更新资产下载**: 修复 GitHub Release 资产 302 重定向导致 `checksums status=302` 的问题;
+  手动跟随 301/302/303/307/308, 仅允许 HTTPS + `github.com` / `*.githubusercontent.com`,
+  限制跳数与大小, 传输失败有限重试
+- **loader 漂移**: 同版本也按 `checksums.sha256` 修复已存在 loader 的 hash 漂移;
+  开发/手工修改的宿主（hash 不一致）不被覆盖
+- **loader 导出面**: `dwmapi.dll` 代理补齐系统命名导出（含 `DllGetClassObject`、
+  `DllCanUnloadNow`、`DwmTetherTextContact`、`Dwmp*`）, `xinput1_4.dll` 补 ordinal 109;
+  加载宿主失败时尝试 `.old` 回滚并重试
+- **落地与恢复**: 下载文件先校验 PE/导出（拒绝 forwarder）与 SHA-256, 再用 `ReplaceFileW`
+  原子替换并保留 `.old`; 单文件失败回滚, 状态写入 `steamtools/update/state.txt`,
+  启动时确认生效并清理; 增加更新互斥锁与共享冲突重试
+- **安装器**: 装完核对 3 个 DLL 大小, 卸载清理 loader 备份与中间文件
+
 ## [v0.3.2] - 2026-12-25
 
 ### Fixed
