@@ -620,15 +620,27 @@ fn spawn_update_worker(steam_root: &Path, state: &ConfigState) {
 
 /// 配置页显示的一行: 尽量用人话, 不暴露内部细节.
 fn status_for_panel(outcome: &stt_update::worker::UpdateOutcome) -> String {
+    use stt_update::worker::UpdateOutcome;
+
     match outcome {
-        stt_update::worker::UpdateOutcome::Applied { tag } => {
-            format!("{tag} 已就绪, 重启 Steam 生效")
+        UpdateOutcome::Applied {
+            tag,
+            files,
+            skipped,
+        } => {
+            let host_updated = files.iter().any(|name| name == stt_update::HOST_FILE_NAME);
+            let mut text = if host_updated {
+                format!("{tag} 已就绪, 重启 Steam 生效")
+            } else {
+                format!("注入器 {tag} 已更新, 重启 Steam 生效")
+            };
+            if !skipped.is_empty() {
+                text.push_str(" (部分组件未更新)");
+            }
+            text
         }
-        stt_update::worker::UpdateOutcome::AppliedPendingRestart { tag } => {
-            format!("{tag} 已就绪, 重启 Steam 生效")
-        }
-        stt_update::worker::UpdateOutcome::Latest => "已是最新版本".to_owned(),
-        stt_update::worker::UpdateOutcome::Failed(reason) => {
+        UpdateOutcome::Latest => "已是最新版本".to_owned(),
+        UpdateOutcome::Failed(reason) => {
             format!("更新检查失败 ({reason})")
         }
     }
@@ -1961,6 +1973,26 @@ fn log_module_hashes(steam_root: &Path) {
     }
 }
 
+fn same_root(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy())
+}
+
+/// 已加载模块来自 Steam 根目录还是 System32.
+fn module_origin(steam_root: &Path, name: &str) -> &'static str {
+    match stt_platform::module_path_by_name(name) {
+        Some(path)
+            if path
+                .parent()
+                .is_some_and(|parent| same_root(parent, steam_root)) =>
+        {
+            "root"
+        }
+        Some(_) => "system",
+        None => "none",
+    }
+}
+
 /// 安装环境体检: 旧宿主残留 / 外来注入模块, 混装时一眼能看出来.
 fn log_install_env(steam_root: &Path) {
     let mut foreign: Vec<String> = stt_platform::enumerate_modules()
@@ -1984,6 +2016,8 @@ fn log_install_env(steam_root: &Path) {
     let new_host = steam_root
         .join(format!("{}.new", stt_platform::HOST_DLL_NAME))
         .is_file();
+    let dwm_origin = module_origin(steam_root, stt_update::DWMAPI_FILE_NAME);
+    let xinput_origin = module_origin(steam_root, stt_update::XINPUT_FILE_NAME);
     let level = if foreign == "none" {
         HostLogLevel::Info
     } else {
@@ -1993,7 +2027,7 @@ fn log_install_env(steam_root: &Path) {
         steam_root,
         level,
         &format!(
-            "host_init=env legacy_dir={} stbase_old={old_host} stbase_new={new_host} foreign_modules={foreign}",
+            "host_init=env legacy_dir={} stbase_old={old_host} stbase_new={new_host} dwmapi_module={dwm_origin} xinput_module={xinput_origin} foreign_modules={foreign}",
             stt_platform::legacy_data_dir_exists(steam_root),
         ),
     );
