@@ -239,6 +239,34 @@ pub fn is_native_owned(app_id: AppId) -> bool {
     })
 }
 
+/// 家庭共享/借用的许可集合: CheckAppOwnership 原始结果里见过借用标记的 app.
+static SHARED_LICENSES: OnceLock<RwLock<HashSet<AppId>>> = OnceLock::new();
+
+fn shared_license_set() -> &'static RwLock<HashSet<AppId>> {
+    SHARED_LICENSES.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+/// 记一个家庭共享许可 app; 移除 lua 时不能把它从库里摘掉.
+pub fn mark_shared_license(app_id: AppId) {
+    shared_license_set()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(app_id);
+}
+
+pub fn is_shared_license(app_id: AppId) -> bool {
+    SHARED_LICENSES.get().is_some_and(|set| {
+        set.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&app_id)
+    })
+}
+
+/// 账号本身持有 (购买或家庭共享) 的许可, 与 lua 假入库无关.
+pub fn has_valid_license(app_id: AppId) -> bool {
+    is_native_owned(app_id) || is_shared_license(app_id)
+}
+
 fn emit_ui(action: UiLicenseAction) {
     if let Some(rt) = RUNTIME.get() {
         let g = rt
@@ -446,7 +474,24 @@ unsafe extern "C" fn hk_check_app_ownership(this: *mut c_void, app_id: u32, p_ow
 
     // 热路径里不初始化假 license, 怕重入.
 
-    if p_own.is_null() || !is_configured(app_id) {
+    if p_own.is_null() {
+        return result;
+    }
+
+    // 借用标记清掉后就认不出共享游戏了, 必须在改写前记录.
+    if result != 0 {
+        // # Safety
+        // p_own 非空, 偏移已确认.
+        let borrowed = unsafe {
+            read_u8(p_own, app_ownership::B_FAMILY_SHARED) != 0
+                || read_u8(p_own, app_ownership::B_BORROWED) != 0
+        };
+        if borrowed {
+            mark_shared_license(app_id);
+        }
+    }
+
+    if !is_configured(app_id) {
         return result;
     }
 
@@ -477,11 +522,18 @@ unsafe extern "C" fn hk_check_app_ownership(this: *mut c_void, app_id: u32, p_ow
                     app_ownership::B_OWNS_LICENSE,
                     u8::from(forged.owns_license),
                 );
+                write_u8(p_own, app_ownership::B_LICENSE_EXPIRED, 0);
                 write_u8(
                     p_own,
                     app_ownership::B_FREE_LICENSE,
                     u8::from(forged.free_license),
                 );
+                write_u8(p_own, app_ownership::B_LICENSE_LOCKED, 0);
+                write_u8(p_own, app_ownership::B_LICENSE_PENDING, 0);
+                write_u8(p_own, app_ownership::B_LICENSE_PERMANENT, 1);
+                write_u8(p_own, app_ownership::B_GUEST_PASS, 0);
+                write_u8(p_own, app_ownership::B_BORROWED, 0);
+                write_u8(p_own, app_ownership::B_FAMILY_SHARED, 0);
             }
             1
         }
@@ -753,6 +805,15 @@ unsafe fn write_u32(base: *mut u8, off: usize, v: u32) {
 }
 
 /// # Safety
+/// 同 write_u8.
+unsafe fn read_u8(base: *mut u8, off: usize) -> u8 {
+    if base.is_null() {
+        return 0;
+    }
+    *base.add(off)
+}
+
+/// # Safety
 /// 同 write_u32.
 unsafe fn write_u8(base: *mut u8, off: usize, v: u8) {
     if base.is_null() {
@@ -829,6 +890,16 @@ mod tests {
         mark_native_owned(0x5EED_0001);
         assert!(is_native_owned(0x5EED_0001));
         assert!(!is_native_owned(0x5EED_0002));
+    }
+
+    #[test]
+    fn shared_license_counts_as_valid_license() {
+        assert!(!is_shared_license(0x5EED_0101));
+        assert!(!has_valid_license(0x5EED_0101));
+        mark_shared_license(0x5EED_0101);
+        assert!(is_shared_license(0x5EED_0101));
+        assert!(has_valid_license(0x5EED_0101));
+        assert!(!has_valid_license(0x5EED_0102));
     }
 
     /// 模拟 grow 失败, 返回空指针.

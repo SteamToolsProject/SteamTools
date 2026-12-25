@@ -29,6 +29,12 @@ pub mod app_ownership {
     pub const B_IS_PERMANENT: usize = 0x26;
     pub const B_LOW_VIOLENCE: usize = 0x27;
     pub const B_FREE_LICENSE: usize = 0x28;
+    pub const B_LICENSE_LOCKED: usize = 0x2B;
+    pub const B_LICENSE_PENDING: usize = 0x2C;
+    pub const B_LICENSE_PERMANENT: usize = 0x2F;
+    pub const B_GUEST_PASS: usize = 0x30;
+    pub const B_BORROWED: usize = 0x31;
+    pub const B_FAMILY_SHARED: usize = 0x35;
 }
 
 pub mod package_info {
@@ -60,8 +66,15 @@ mod tests {
         assert_eq!(app_ownership::EXIST_IN_PACKAGE_NUMS, 0x14);
         assert_eq!(app_ownership::B_OWNS_LICENSE, 0x24);
         assert_eq!(app_ownership::B_FREE_LICENSE, 0x28);
+        assert_eq!(app_ownership::B_LICENSE_LOCKED, 0x2B);
+        assert_eq!(app_ownership::B_LICENSE_PENDING, 0x2C);
+        assert_eq!(app_ownership::B_LICENSE_PERMANENT, 0x2F);
+        assert_eq!(app_ownership::B_GUEST_PASS, 0x30);
+        assert_eq!(app_ownership::B_BORROWED, 0x31);
+        assert_eq!(app_ownership::B_FAMILY_SHARED, 0x35);
         const {
             assert!(app_ownership::B_FREE_LICENSE < APP_OWNERSHIP_SIZE);
+            assert!(app_ownership::B_FAMILY_SHARED < APP_OWNERSHIP_SIZE);
         }
     }
 
