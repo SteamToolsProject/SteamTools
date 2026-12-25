@@ -4,6 +4,7 @@
 
 mod child_pipe;
 mod credential_store;
+mod dynamic_library;
 mod hash;
 mod http;
 mod module;
@@ -24,6 +25,7 @@ pub use credential_store::{
     write_app_ticket, write_app_ticket_hex, write_eticket, write_eticket_hex, write_steam_id,
     CredentialError, CredentialStatus,
 };
+pub use dynamic_library::{DynamicLibrary, DynamicLibraryError};
 pub use hash::{sha256_bytes, sha256_file};
 pub use http::{
     winhttp_get, winhttp_post, winhttp_request, HttpError, HttpMethod, HttpResponse,
@@ -34,7 +36,8 @@ pub use module::{
     module_path, module_path_by_name, proc_address, read_module_bytes, ModuleInfo,
 };
 pub use process::{
-    process_creation_time, process_env_var, process_image_path, process_modules, ProcessModuleInfo,
+    inject_library, process_arch, process_creation_time, process_env_var, process_image_path,
+    process_modules, InjectError, ProcessArch, ProcessModuleInfo,
 };
 
 pub const DATA_DIR_NAME: &str = "steamtools";
