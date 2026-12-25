@@ -7,6 +7,7 @@ mod credential_store;
 mod hash;
 mod http;
 mod module;
+mod process;
 
 use std::path::{Path, PathBuf};
 
@@ -19,9 +20,9 @@ pub use child_pipe::{
     CHILD_WRITE_FD, EXTENDED_STARTUPINFO_PRESENT, STARTUPINFOW_SIZE,
 };
 pub use credential_store::{
-    decode_ticket_hex, enumerate_app_tickets, read_app_ticket, read_eticket, write_app_ticket,
-    write_app_ticket_hex, write_eticket, write_eticket_hex, write_steam_id, CredentialError,
-    CredentialStatus,
+    decode_ticket_hex, enumerate_app_tickets, read_app_ticket, read_eticket, read_steam_id,
+    write_app_ticket, write_app_ticket_hex, write_eticket, write_eticket_hex, write_steam_id,
+    CredentialError, CredentialStatus,
 };
 pub use hash::{sha256_bytes, sha256_file};
 pub use http::{
@@ -31,6 +32,9 @@ pub use http::{
 pub use module::{
     enumerate_modules, main_module_base, module_handle, module_info, module_info_by_handle,
     module_path, module_path_by_name, proc_address, read_module_bytes, ModuleInfo,
+};
+pub use process::{
+    process_creation_time, process_env_var, process_image_path, process_modules, ProcessModuleInfo,
 };
 
 pub const DATA_DIR_NAME: &str = "steamtools";

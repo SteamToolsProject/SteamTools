@@ -5,7 +5,7 @@ use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, WIN
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegEnumKeyW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_ENUMERATE_SUB_KEYS, KEY_READ, KEY_SET_VALUE, REG_BINARY,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
 };
 
 const VALUE_APP_TICKET: &str = "AppTicket";
@@ -277,6 +277,54 @@ pub fn enumerate_app_tickets(max_apps: usize) -> Vec<(u32, Vec<u8>)> {
     out
 }
 
+/// 读 per-app SteamID 凭据 (REG_SZ 十进制字符串).
+pub fn read_steam_id(app_id: u32) -> Option<u64> {
+    if app_id == 0 {
+        return None;
+    }
+    let path = app_key_path(app_id);
+    let path_w = to_wide(&path);
+    let name_w = to_wide(VALUE_STEAM_ID);
+
+    // SAFETY: 宽字符 NUL 结尾; 先取字节长度再读 REG_SZ.
+    unsafe {
+        let mut bytes: u32 = 0;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR(name_w.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        );
+        if status != windows::Win32::Foundation::ERROR_SUCCESS || bytes == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
+        let mut got = bytes;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR(name_w.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut got),
+        );
+        if status != windows::Win32::Foundation::ERROR_SUCCESS {
+            return None;
+        }
+        let len = (got as usize / 2).min(buffer.len());
+        let slice = &buffer[..len];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        String::from_utf16_lossy(&slice[..end])
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }
+}
+
 pub fn write_steam_id(app_id: u32, steam_id: u64) -> Result<(), CredentialError> {
     if app_id == 0 || steam_id == 0 {
         return Err(CredentialError::InvalidAppId);
@@ -359,5 +407,12 @@ mod tests {
         const APP: u32 = 4_000_000_002;
         write_eticket_hex(APP, "cafebabe").unwrap();
         assert_eq!(read_eticket(APP).unwrap(), vec![0xca, 0xfe, 0xba, 0xbe]);
+    }
+
+    #[test]
+    fn roundtrip_steam_id_credential() {
+        const APP: u32 = 4_000_000_003;
+        write_steam_id(APP, 76_561_197_960_265_728).unwrap();
+        assert_eq!(read_steam_id(APP), Some(76_561_197_960_265_728));
     }
 }
