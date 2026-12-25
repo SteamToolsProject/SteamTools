@@ -17,6 +17,7 @@ export interface ConfigSnapshot {
   catalog_status: string;
   catalog_auto_dlc: boolean;
   manifest_url: string;
+  manifest_failover: boolean;
   manifest_sources: string[];
   ipc_forge_mode: string;
   ipc_forge_modes: string[];
@@ -40,6 +41,7 @@ export type ConfigIntent =
   | { kind: "set_catalog_url_template"; value: string }
   | { kind: "set_catalog_auto_dlc"; on: boolean }
   | { kind: "set_manifest_url"; value: string }
+  | { kind: "set_manifest_failover"; on: boolean }
   | { kind: "set_ipc_forge_mode"; value: string }
   | { kind: "add_lua_path"; value: string }
   | { kind: "remove_lua_path"; value: string }
@@ -75,6 +77,7 @@ export const EMPTY_SNAPSHOT: ConfigSnapshot = {
   catalog_status: "Community 多源聚合",
   catalog_auto_dlc: true,
   manifest_url: "opensteamtool",
+  manifest_failover: true,
   manifest_sources: [],
   ipc_forge_mode: "forge",
   ipc_forge_modes: [],

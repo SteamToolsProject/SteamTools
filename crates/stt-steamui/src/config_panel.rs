@@ -771,6 +771,10 @@ fn parse_one(item: &Value) -> Option<ConfigIntent> {
             Some(ConfigIntent::set_catalog_auto_dlc(on))
         }
         "set_manifest_url" => ConfigIntent::set_manifest_url(value),
+        "set_manifest_failover" => {
+            let on = item.get("on")?.as_bool()?;
+            Some(ConfigIntent::set_manifest_failover(on))
+        }
         "set_ipc_forge_mode" => ConfigIntent::set_ipc_forge_mode(value),
         "add_lua_path" => ConfigIntent::add_lua_path(value),
         "remove_lua_path" => ConfigIntent::remove_lua_path(value),
@@ -1525,10 +1529,11 @@ mod tests {
         let tick = parse_panel_tick(&json!({"q":[
             {"kind":"set_catalog_url_template","value":"https://catalog.test/{app_id}"},
             {"kind":"set_catalog_mode","value":"custom_http"},
-            {"kind":"set_manifest_url","value":"wudrm"}
+            {"kind":"set_manifest_url","value":"wudrm"},
+            {"kind":"set_manifest_failover","on":false}
         ]}));
 
-        assert_eq!(tick.intents.len(), 3);
+        assert_eq!(tick.intents.len(), 4);
         assert!(matches!(
             tick.intents[1],
             ConfigIntent::SetCatalogMode(stt_config::CatalogMode::CustomHttp)
@@ -1537,6 +1542,7 @@ mod tests {
             tick.intents[2],
             ConfigIntent::SetManifestUrl("wudrm".into())
         );
+        assert_eq!(tick.intents[3], ConfigIntent::SetManifestFailover(false));
     }
 
     /// app_id 缺失 / 为 0 / 越界都不是合法目标.
