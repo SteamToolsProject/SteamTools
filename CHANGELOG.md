@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [v0.3.3] - 2026-12-25
+
 ### Fixed
 
 - **自更新资产下载**: 修复 GitHub Release 资产 302 重定向导致 `checksums status=302` 的问题;
