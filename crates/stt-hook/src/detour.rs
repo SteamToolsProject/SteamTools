@@ -335,38 +335,6 @@ fn fixup_stolen_for_call_frame(code: &mut [u8]) {
     }
 }
 
-#[cfg(test)]
-mod fixup_tests {
-    use super::fixup_stolen_for_call_frame;
-
-    #[test]
-    fn fixes_check_app_ownership_style_prologue() {
-        let mut code = [
-            0x48, 0x8B, 0xC4, // mov rax, rsp
-            0x89, 0x50, 0x10, // mov [rax+10h], edx
-            0x48, 0x89, 0x48, 0x08, // mov [rax+8], rcx
-            0x55, // push rbp
-            0x53, // push rbx
-        ];
-        fixup_stolen_for_call_frame(&mut code);
-        assert_eq!(code[5], 0x18, "[rax+10h] -> [rax+18h]");
-        assert_eq!(code[9], 0x10, "[rax+8] -> [rax+10h]");
-    }
-
-    #[test]
-    fn fixes_get_package_info_style_prologue() {
-        let mut code = [
-            0x48, 0x89, 0x5C, 0x24, 0x18, // mov [rsp+18h], rbx
-            0x89, 0x54, 0x24, 0x10, // mov [rsp+10h], edx
-            0x55, 0x56, 0x57, // push rbp/rsi/rdi
-            0x48, 0x83, 0xEC, 0x20, // sub rsp, 20h
-        ];
-        fixup_stolen_for_call_frame(&mut code);
-        assert_eq!(code[4], 0x20, "[rsp+18h] -> [rsp+20h]");
-        assert_eq!(code[8], 0x18, "[rsp+10h] -> [rsp+18h]");
-    }
-}
-
 unsafe fn with_rwx(addr: *mut u8, len: usize, f: impl FnOnce()) -> Result<()> {
     let mut old = PAGE_PROTECTION_FLAGS(0);
     VirtualProtect(addr as *const _, len, PAGE_EXECUTE_READWRITE, &mut old)
@@ -427,5 +395,37 @@ impl HookTransaction {
 
     pub fn into_hooks(self) -> Vec<InlineHook> {
         self.hooks
+    }
+}
+
+#[cfg(test)]
+mod fixup_tests {
+    use super::fixup_stolen_for_call_frame;
+
+    #[test]
+    fn fixes_check_app_ownership_style_prologue() {
+        let mut code = [
+            0x48, 0x8B, 0xC4, // mov rax, rsp
+            0x89, 0x50, 0x10, // mov [rax+10h], edx
+            0x48, 0x89, 0x48, 0x08, // mov [rax+8], rcx
+            0x55, // push rbp
+            0x53, // push rbx
+        ];
+        fixup_stolen_for_call_frame(&mut code);
+        assert_eq!(code[5], 0x18, "[rax+10h] -> [rax+18h]");
+        assert_eq!(code[9], 0x10, "[rax+8] -> [rax+10h]");
+    }
+
+    #[test]
+    fn fixes_get_package_info_style_prologue() {
+        let mut code = [
+            0x48, 0x89, 0x5C, 0x24, 0x18, // mov [rsp+18h], rbx
+            0x89, 0x54, 0x24, 0x10, // mov [rsp+10h], edx
+            0x55, 0x56, 0x57, // push rbp/rsi/rdi
+            0x48, 0x83, 0xEC, 0x20, // sub rsp, 20h
+        ];
+        fixup_stolen_for_call_frame(&mut code);
+        assert_eq!(code[4], 0x20, "[rsp+18h] -> [rsp+20h]");
+        assert_eq!(code[8], 0x18, "[rsp+10h] -> [rsp+18h]");
     }
 }
