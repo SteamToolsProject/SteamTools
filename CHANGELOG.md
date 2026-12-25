@@ -5,6 +5,39 @@
 
 ## [Unreleased]
 
+## [v0.2.7] - 2026-12-25
+
+启动失败修复与日志可读性: 加载器不再拖垮 Steam, hook 挂接前验签, 日志降噪.
+
+### Added
+
+- **加载器日志**: `steamtools/loader.log` 记录每次宿主加载结果
+  (`host_load ok/restored/win_err/...`), 256 KiB 轮转; 宿主起不来时也有痕迹
+- **宿主启动体检**: `host_init=starting` 带 `version/pid`, 新增
+  `host_init=env` (legacy 目录、`stbase.dll.old/.new`、外来 `opensteamtool*`/
+  `diversion*` 模块), `session_start` 带 `version=`
+- **入口签名校验**: steamui 库页 detour、package hooks、IPCProcessMessage
+  hook 统一按 pattern 的 `ByteSig` 校验入口签名; 缺签名或对不上不挂 detour,
+  工具中心显示「pattern 入口签名不匹配」
+
+### Changed
+
+- **日志降噪**: `*_stats` 统计日志改 30s 采样; rearm 等待类日志只在状态/原因
+  变化时写、同状态 60s 一条心跳; `ipc=rearm waiting` 输出真实 status/detail;
+  `cef_debug` 模块列表去重并带 IAT 统计; `store_cdp` 回退日志只在原因变化时
+  记一条 warn
+- **脱敏修正**: `download_kit` 摘要字段改名 `manifest_status/key_status/
+  token_status/request_code_status`, 不再被 `key=`/`token=` 脱敏规则误吞状态值
+
+### Fixed
+
+- **加载器失败阻断 Steam**: `dwmapi.dll` / `xinput1_4.dll` 的 `DllMain` 不再
+  因 `stbase.dll` 加载失败返回 0 (部分用户启动报 `Failed to load steamui.dll`
+  且无 host.log); 缺宿主时自动还原 `stbase.dll.old` / `.new`, 改用宽字符
+  绝对路径加载宿主
+- **自更新换宿主中断**: 先把新文件完整落 `.new` 再改名 target→`.old`,
+  最终改名失败回滚 `.old`; target 缺失也能安装, 清理残留 `.new`
+
 ## [v0.2.6] - 2026-12-24
 
 本机真票补全与 IPC 票据 forge: 假入库游戏启动不再 error 54, 配置页可控.
