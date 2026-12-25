@@ -5,6 +5,22 @@
 
 ## [Unreleased]
 
+## [v0.3.4] - 2026-12-25
+
+### Fixed
+
+- **新版 Steam 库显示**: 修正新版 `BuildCompleteAppOverviewChange` pattern 偏移与签名,
+  适配最新 Library UX 补推送 (`AddedOrCreated`)、宽限重试与移除保护, 修复新版 Steam
+  1797911173 下假入库游戏不显示或被误移除
+- **新旧 Steam 兼容**: `CNetPacket` 按运行时内存形态自动识别旧版/新版布局;
+  `BuildSpawnEnvBlock` 优先 `BuildSpawnEnvBlockV2` 并保留旧版 ABI 回退;
+  IPC 方法表同时支持旧版 `52ff` 与新版 `8673`; 旧版 `CSteamApp`/`AppOwnership`
+  偏移已核对一致, 兼顾 10.85 与 11.36 两代 Steam
+- **所有权与共享许可**: 补齐 `AppOwnership` 新字段清理, 跟踪原生/家庭共享许可,
+  移除假入库时不再误摘真实共享游戏
+- **pattern 缓存刷新**: 增加缓存版本标记, 升级后自动重新拉取并覆盖旧缓存 toml;
+  修复已存在缓存文件无法替换的问题
+
 ## [v0.3.3] - 2026-12-25
 
 ### Fixed
