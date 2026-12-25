@@ -108,7 +108,8 @@ mode = "community"        # 默认: community; disabled / custom_http / lua / co
 url_template = ""         # custom_http 时: https://example.com/catalog/{app_id}
 
 [manifest]
-url = "manifestdex"       # manifest request code 源: manifestdex / opensteamtool / steamrun / wudrm
+url = "manifestdex"       # manifest request code 源: 20770407 / manifestdex / opensteamtool / steamrun / wudrm
+failover = true           # 首选源失败时按顺位换源, 失败源冷却 60 秒
 
 [store_accel]
 egress = "disabled"       # disabled / direct_dns / local_cdn / http_connect
