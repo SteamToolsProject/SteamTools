@@ -109,11 +109,21 @@ fn package_ids_for_app(state: &ConfigState, app_id: AppId) -> Vec<AppId> {
     })
 }
 
-fn sync_configured_from_state(state: &ConfigState) {
+fn sync_configured_from_state(state: &ConfigState, steam_root: &Path) {
     // 先收集 id 再锁一次, 持写锁再调 set_configured_apps 会自死锁.
     let ids = package_ids_from_state(state);
     let forced_denuvo: Vec<AppId> = state.with_rules(|rules| rules.forced_denuvo_iter().collect());
     stt_steamclient::set_forced_denuvo_apps(forced_denuvo);
+    let stats_steam_ids: Vec<(AppId, u64)> =
+        state.with_rules(|rules| rules.stats_steam_ids_iter().collect());
+    stt_steamclient::replace_stats_steam_ids(stats_steam_ids);
+    let legacy_keys: Vec<(AppId, String)> = state.with_rules(|rules| {
+        rules
+            .legacy_cd_keys_iter()
+            .map(|(app_id, key)| (app_id, key.to_owned()))
+            .collect()
+    });
+    stt_steamclient::replace_legacy_cd_keys(legacy_keys);
     let host = state.host();
     stt_steamclient::set_presence_broadcast(host.presence.display != "none");
     let family_app_ids = if host.family_share.enabled {
@@ -122,6 +132,21 @@ fn sync_configured_from_state(state: &ConfigState) {
         Vec::new()
     };
     stt_steamclient::replace_family_share_apps(family_app_ids);
+    stt_steamclient::configure_stats(host.stats.enable_api, steam_root);
+    stt_steamclient::sync_cloud_apps(ids.iter().copied());
+    stt_steamclient::configure_cloud(
+        host.cloud.enabled,
+        &host.cloud.mode,
+        &host.cloud.library,
+        &host.cloud.root,
+        steam_root,
+    );
+    stt_steamclient::configure_inject(
+        host.inject.enabled,
+        &host.inject.library_x64,
+        &host.inject.library_x86,
+        steam_root,
+    );
     if let Some(set) = configured_apps() {
         {
             let mut g = set
@@ -338,7 +363,7 @@ fn spawn_request_code_preflight(
 /// 移除后用全量 id 做差, 顺带清孤儿 depot.
 fn on_library_removed(steam_root: &Path, state: &ConfigState, app_id: AppId) {
     sync_download_runtime(state);
-    sync_configured_from_state(state);
+    sync_configured_from_state(state, steam_root);
     state.with_rules(|rules| library_ux().sync_from_rules(rules));
     let Some(q) = license_queue() else {
         append_host_log(steam_root, "package=notify skip=no_license_queue");
@@ -367,7 +392,7 @@ fn on_rules_reloaded(
             build_download_report(state, patterns).summary_line()
         ),
     );
-    sync_configured_from_state(state);
+    sync_configured_from_state(state, steam_root);
     let Some(q) = license_queue() else {
         return;
     };
@@ -925,6 +950,7 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
     let package = setup_package_layer(steam_root, &state, &patterns);
     append_host_log(steam_root, "package=setup end");
     setup_ipc_layer(steam_root, &state, &patterns);
+    sync_configured_from_state(&state, steam_root);
     #[cfg(feature = "download-request-code")]
     manifest_code::spawn_resolver_worker(steam_root, &state);
     let download = plan_download_layer(steam_root, &state, &patterns);
@@ -1633,7 +1659,7 @@ impl HostPanel {
             }
             // 立刻对齐, 不等 watch. 只补缺禁止 reconcile 误删.
             sync_download_runtime(&self.state);
-            sync_configured_from_state(&self.state);
+            sync_configured_from_state(&self.state, &self.steam_root);
             if let Some(q) = license_queue() {
                 let package_ids = package_ids_from_state(&self.state);
                 q.ensure_configured(package_ids.iter().copied());
@@ -2406,6 +2432,12 @@ fn setup_ipc_layer(steam_root: &Path, state: &ConfigState, patterns: &stt_metada
             Ok(()) => append_host_log(steam_root, "presence_net=hook attached"),
             Err(error) => {
                 append_host_log(steam_root, &format!("presence_net=hook skipped {error}"))
+            }
+        }
+        match stt_steamclient::try_install_net_hooks(patterns) {
+            Ok(()) => append_host_log(steam_root, "net_consumers=hook attached"),
+            Err(error) => {
+                append_host_log(steam_root, &format!("net_consumers=hook skipped {error}"))
             }
         }
         let report = stt_steamclient::try_install_onlinefix_hooks(patterns);
@@ -3261,6 +3293,7 @@ fn run_watch_loop(
     let mut ipc_attached_logged = stt_steamclient::ipc_hooks::is_ipc_hook_attached();
     let mut onlinefix_ready_logged = stt_steamclient::is_onlinefix_hook_ready();
     let mut presence_ready_logged = stt_steamclient::is_presence_net_hook_attached();
+    let mut net_ready_logged = stt_steamclient::is_net_hooks_attached();
     let mut last_package_hook_stats = ((0, 0), (0, None));
     let mut last_library_stats = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut last_stats_log_at = Instant::now();
@@ -3398,6 +3431,10 @@ fn run_watch_loop(
                 {
                     presence_ready_logged = true;
                     append_host_log(steam_root, "presence_net=ready on rearm");
+                }
+                if !net_ready_logged && stt_steamclient::try_install_net_hooks(&patterns).is_ok() {
+                    net_ready_logged = true;
+                    append_host_log(steam_root, "net_consumers=ready on rearm");
                 }
             }
             if stt_steamclient::ipc_hooks::is_ipc_hook_attached() {
