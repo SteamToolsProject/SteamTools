@@ -1,17 +1,22 @@
 //! steamclient 的 package 与 ownership 逻辑.
 
+mod cloud;
 mod denuvo;
 mod download;
 mod hooks;
+mod inject;
 mod install;
 mod ipc;
 #[cfg(feature = "download-key")]
 mod key;
 mod layout;
+mod legacy_key;
 mod license;
 #[cfg(feature = "download-manifest")]
 mod manifest;
 mod manifest_code;
+mod net_consumers;
+mod net_queue;
 mod net_recv;
 mod net_send;
 mod onlinefix;
@@ -23,13 +28,20 @@ mod pipe;
 mod presence;
 mod protection;
 mod protection_process;
+mod proto;
 #[cfg(feature = "download-request-code")]
 mod request_code;
+mod stats;
+mod stats_schema;
 #[cfg(feature = "download-token")]
 mod token;
 mod verified;
 mod wire;
 
+pub use cloud::{
+    cloud_get_achievements, configure_cloud, is_cloud_active, notify_cloud_app_running,
+    notify_cloud_stats_stored, set_cloud_account_id, sync_cloud_apps, AchievementBlock,
+};
 pub use denuvo::{DenuvoAuthStage, DenuvoAuthState, END_DENUVO_VERIFICATION_HANDSHAKE};
 pub use download::{
     plan_download_kit, DownloadCapability, DownloadCapabilityReport, DownloadCapabilityStatus,
@@ -41,6 +53,7 @@ pub use hooks::{
     runtime_queue, set_configured_apps, set_forced_denuvo_apps, set_ui_action_handler,
     try_install_package_hooks,
 };
+pub use inject::configure_inject;
 pub use install::{
     plan_package_install, PackageInstallReport, PackageInstallStatus, PACKAGE_HOOK_SYMBOLS,
     PACKAGE_OPTIONAL_SYMBOLS, PACKAGE_P0_SYMBOLS,
@@ -56,6 +69,7 @@ pub use layout::{
     INJECTED_PACKAGE_ACCESS_TOKEN, INJECTED_PACKAGE_ID, PACKAGE_STATUS_AVAILABLE,
     PACKAGE_STATUS_INVALID,
 };
+pub use legacy_key::replace_legacy_cd_keys;
 pub use license::{plan_init_fake_license, LicenseNotifyPlan, LicenseQueue, UiLicenseAction};
 #[cfg(feature = "download-manifest")]
 pub use manifest::{
@@ -67,6 +81,7 @@ pub use manifest_code::{
     ManifestCodeResolution, ManifestCodeResolverChain, ManifestCodeStage, ManifestCodeTraceEntry,
     ManifestCodeTraceOutcome, ManifestCodeUnresolved,
 };
+pub use net_consumers::{is_net_hooks_attached, try_install_net_hooks};
 pub use onlinefix_hooks::{
     is_onlinefix_hook_ready, try_install_onlinefix_hooks, OnlineFixInstallReport,
 };
@@ -94,6 +109,7 @@ pub use request_code::{
     ManifestCodeJobTicket, ManifestCodeRegister, ManifestCodeResolveWork,
     ManifestCodeResponseRewrite,
 };
+pub use stats::{configure_stats, replace_stats_steam_ids, stats_steam_id_for};
 #[cfg(feature = "download-token")]
 pub use token::{
     access_token_hook_stats, is_access_token_hook_attached, replace_access_tokens,

@@ -20,6 +20,8 @@ stt-metadata = { workspace = true }
 stt-hook = { workspace = true }
 stt-platform = { workspace = true }
 thiserror = "2"
+# 解压 Steam 云端压缩封装 (单条目 z 的 ZIP), 复用 workspace 已锁定的 zip 版本.
+zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 # install plan tests write temp pattern TOML

@@ -26,6 +26,7 @@ static ATTACHED: AtomicBool = AtomicBool::new(false);
 static TOKEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static REQUEST_CODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PRESENCE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NET_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOK: Mutex<Option<InlineHook>> = Mutex::new(None);
 
 pub(crate) fn is_consumer_attached(capability: DownloadCapability) -> bool {
@@ -36,8 +37,24 @@ pub(crate) fn is_presence_attached() -> bool {
     ATTACHED.load(Ordering::SeqCst) && PRESENCE_ACTIVE.load(Ordering::SeqCst)
 }
 
+pub(crate) fn is_net_attached() -> bool {
+    ATTACHED.load(Ordering::SeqCst) && NET_ACTIVE.load(Ordering::SeqCst)
+}
+
 /// 安装/激活 presence 出站改写 consumer; 与 token/request_code 共用同一 hook.
 pub(crate) fn try_install_presence_consumer(patterns: &PatternStore) -> Result<(), String> {
+    install_shared_consumer(patterns, &PRESENCE_ACTIVE)
+}
+
+/// 安装/激活通用出站 consumer (stats/cloud/legacy).
+pub(crate) fn try_install_net_consumer(patterns: &PatternStore) -> Result<(), String> {
+    install_shared_consumer(patterns, &NET_ACTIVE)
+}
+
+fn install_shared_consumer(
+    patterns: &PatternStore,
+    active: &'static AtomicBool,
+) -> Result<(), String> {
     let mut slot = HOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -49,7 +66,7 @@ pub(crate) fn try_install_presence_consumer(patterns: &PatternStore) -> Result<(
                 .map_err(|error| format!("send hook reattach failed: {error}"))?;
         }
         ATTACHED.store(true, Ordering::SeqCst);
-        PRESENCE_ACTIVE.store(true, Ordering::SeqCst);
+        active.store(true, Ordering::SeqCst);
         return Ok(());
     }
     let target = resolve_verified_symbol(patterns, SYMBOL).map_err(|error| error.to_string())?;
@@ -66,7 +83,7 @@ pub(crate) fn try_install_presence_consumer(patterns: &PatternStore) -> Result<(
     }
     *slot = Some(hook);
     ATTACHED.store(true, Ordering::SeqCst);
-    PRESENCE_ACTIVE.store(true, Ordering::SeqCst);
+    active.store(true, Ordering::SeqCst);
     Ok(())
 }
 
@@ -225,6 +242,25 @@ unsafe extern "C" fn hk_send_frame(
     let target = TARGET.load(Ordering::SeqCst);
     if target.is_null() {
         return 0;
+    }
+
+    if NET_ACTIVE.load(Ordering::SeqCst) && !data.is_null() && size as usize <= MAX_PACKET_SIZE {
+        let packet = std::slice::from_raw_parts(data.cast_const(), size as usize);
+        match crate::net_consumers::rewrite_send_frame(u32::from(opcode), packet) {
+            crate::net_consumers::SendRewrite::Passthrough => {}
+            crate::net_consumers::SendRewrite::Replace(mut rewritten) => {
+                if let Ok(rewritten_size) = u32::try_from(rewritten.len()) {
+                    return call_original(
+                        target,
+                        object,
+                        opcode,
+                        rewritten.as_mut_ptr(),
+                        rewritten_size,
+                    );
+                }
+            }
+            crate::net_consumers::SendRewrite::Suppress => return 1,
+        }
     }
 
     if PRESENCE_ACTIVE.load(Ordering::SeqCst) && !data.is_null() && size as usize <= MAX_PACKET_SIZE

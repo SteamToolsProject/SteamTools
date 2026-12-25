@@ -729,6 +729,7 @@ dependencies = [
  "stt-platform",
  "tempfile",
  "thiserror",
+ "zip",
 ]
 
 [[package]]

@@ -270,6 +270,7 @@ fn on_handshake(pipe: u32, request: HandshakeRequest) {
         pid: snapshot.pid,
         creation_time: snapshot.creation_time,
     };
+    crate::inject::maybe_inject_game_process(snapshot.pid, snapshot.creation_time, app_id);
     let (forced_log, need_scan) = {
         let mut rt = lock_runtime();
         let (forced, scan) = {

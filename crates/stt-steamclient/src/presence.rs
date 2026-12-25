@@ -51,7 +51,6 @@ struct PresenceRuntime {
     rp_kvs: HashMap<AppId, Vec<(String, String)>>,
     self_header: Option<Vec<u8>>,
     self_body: Option<Vec<u8>>,
-    inject_packet: Option<Vec<u8>>,
     shortcuts: Option<Option<u64>>,
 }
 
@@ -233,7 +232,16 @@ fn handle_games_played_send(packet: &[u8], frame: ProtoFrame<'_>) -> PresenceRew
         rt.playing_app_id = new_tracked;
         (new_tracked, old)
     };
+    if let Some(steam_id) = header_steam_id {
+        crate::cloud::set_cloud_account_id((steam_id & 0xFFFF_FFFF) as u32);
+    }
     if old_tracked != new_tracked {
+        if old_tracked != 0 {
+            crate::cloud::notify_cloud_app_running(old_tracked, false);
+        }
+        if new_tracked != 0 {
+            crate::cloud::notify_cloud_app_running(new_tracked, true);
+        }
         emit_log(&format!(
             "presence_tracking app={new_tracked} previous={old_tracked}"
         ));
@@ -390,25 +398,21 @@ fn schedule_inject(app_id: AppId, game_name: Option<String>) {
     let Some(packet) = build_persona_packet(&self_header, &self_body, friend_id, &state) else {
         return;
     };
-    {
-        let mut rt = presence_runtime()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        rt.inject_packet = Some(packet);
+    if crate::net_queue::enqueue(packet, Some("presence_inject_delivered")) {
+        emit_log(&format!("presence_inject_built app={app_id}"));
     }
-    emit_log(&format!("presence_inject_built app={app_id}"));
-}
-
-/// 取走待注入的 PersonaState 帧 (由 RecvPkt hook 借用当前包投递).
-pub(crate) fn take_pending_inject() -> Option<Vec<u8>> {
-    let mut rt = presence_runtime()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    rt.inject_packet.take()
 }
 
 pub(crate) fn log_inject_delivered(bytes: usize) {
     emit_log(&format!("presence_inject_delivered bytes={bytes}"));
+}
+
+/// 当前跟踪中的假入库游戏 AppID; 未跟踪返回 0.
+pub(crate) fn playing_app_id() -> AppId {
+    presence_runtime()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .playing_app_id
 }
 
 /// 处理入站帧: 缓存自身 PersonaState 模板, 跟踪中的游戏存在时回写游戏字段;
@@ -1645,7 +1649,11 @@ mod tests {
             rewrite_presence_frame(BINARY_OPCODE, &upload),
             PresenceRewrite::Passthrough
         );
-        let pending = take_pending_inject().expect("upload should stage persona inject");
+        let pending = crate::net_queue::drain()
+            .into_iter()
+            .next()
+            .expect("upload should stage persona inject")
+            .packet;
         let inject = unpack_proto_frame(&pending).unwrap();
         assert_eq!(inject.emsg, EMSG_CLIENT_PERSONA_STATE);
         assert_eq!(inject.header, header);

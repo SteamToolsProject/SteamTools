@@ -37,6 +37,7 @@ static TARGET: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ATTACHED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PRESENCE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NET_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOK: Mutex<Option<InlineHook>> = Mutex::new(None);
 
 pub(crate) fn is_attached() -> bool {
@@ -55,6 +56,13 @@ pub(crate) fn set_active(active: bool) {
 pub(crate) fn try_install_presence_consumer(patterns: &PatternStore) -> Result<(), String> {
     try_install(patterns)?;
     PRESENCE_ACTIVE.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// 激活通用入站 consumer (stats/cloud/legacy 应答投递与改写).
+pub(crate) fn try_install_net_consumer(patterns: &PatternStore) -> Result<(), String> {
+    try_install(patterns)?;
+    NET_ACTIVE.store(true, Ordering::SeqCst);
     Ok(())
 }
 
@@ -105,26 +113,52 @@ unsafe extern "C" fn hk_recv_packet(object: *mut c_void, packet: *mut NetPacket)
         return call_original(target, object, packet);
     };
     let presence_active = PRESENCE_ACTIVE.load(Ordering::SeqCst);
-    if (!is_active() && !presence_active)
+    let net_active = NET_ACTIVE.load(Ordering::SeqCst);
+    if (!is_active() && !presence_active && !net_active)
         || packet.data.is_null()
         || packet.size as usize > MAX_PACKET_SIZE
     {
         return call_original(target, object, packet);
     }
 
-    if presence_active {
-        // 借用当前 carrier packet 投递缓存的自身 PersonaState, 调完还原.
-        if let Some(mut inject) = crate::presence::take_pending_inject() {
-            let inject_len = inject.len();
-            if let Ok(inject_size) = u32::try_from(inject_len) {
-                let _ = call_with_rewritten_packet(packet, &mut inject, inject_size, |packet| {
-                    call_original(target, object, packet)
-                });
-                crate::presence::log_inject_delivered(inject_len);
+    if presence_active || net_active {
+        // 借用当前 carrier packet 逐个投递缓存的入站包, 调完还原.
+        for pending in crate::net_queue::drain() {
+            let mut data = pending.packet;
+            let Ok(size) = u32::try_from(data.len()) else {
+                continue;
+            };
+            let _ = call_with_rewritten_packet(packet, &mut data, size, |packet| {
+                call_original(target, object, packet)
+            });
+            if let Some(tag) = pending.log_tag {
+                if tag == "presence_inject_delivered" {
+                    crate::presence::log_inject_delivered(data.len());
+                } else {
+                    crate::ipc::hooks::emit_log(&format!("{tag} bytes={}", data.len()));
+                }
             }
         }
+    }
+
+    if presence_active {
         let input = std::slice::from_raw_parts(packet.data.cast_const(), packet.size as usize);
         if let Some(mut rewritten) = crate::presence::rewrite_incoming_frame(input) {
+            if let Ok(rewritten_size) = u32::try_from(rewritten.len()) {
+                return call_with_rewritten_packet(
+                    packet,
+                    &mut rewritten,
+                    rewritten_size,
+                    |packet| call_original(target, object, packet),
+                );
+            }
+            return call_original(target, object, packet);
+        }
+    }
+
+    if net_active {
+        let input = std::slice::from_raw_parts(packet.data.cast_const(), packet.size as usize);
+        if let Some(mut rewritten) = crate::net_consumers::rewrite_incoming_frame(input) {
             if let Ok(rewritten_size) = u32::try_from(rewritten.len()) {
                 return call_with_rewritten_packet(
                     packet,
@@ -204,6 +238,7 @@ unsafe fn call_original_while_unhooked(call: impl FnOnce() -> *mut c_void) -> Op
         ATTACHED.store(false, Ordering::SeqCst);
         ACTIVE.store(false, Ordering::SeqCst);
         PRESENCE_ACTIVE.store(false, Ordering::SeqCst);
+        NET_ACTIVE.store(false, Ordering::SeqCst);
         #[cfg(feature = "download-request-code")]
         crate::net_send::deactivate_consumer(crate::DownloadCapability::RequestCode);
     }
