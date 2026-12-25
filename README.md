@@ -17,7 +17,7 @@
 
 ## 关于
 
-**SteamTools** 是 Windows 下 Steam 进程内的 Rust 工具箱：商店一键入库、库右键增强、内嵌配置面板、下载清单与商店加速。
+**SteamTools** 是 Windows 下 Steam 进程内的 Rust 工具箱：商店一键入库、库右键增强、内嵌配置面板、下载清单与商店加速，并内置成就统计、好友播报、家庭共享、在线修复、云存档、游戏进程注入、Legacy CD Key 与票据 forge 等生态能力。
 
 主路径：商店详情页点「入库」→ 上游 Catalog 链拉元数据 → 原子落盘 `config/lua/stt_{id}.lua` → 库内可刷新 / 移除。
 
@@ -28,23 +28,30 @@
 ### 入库 / 清单 `catalog_add`（默认开）
 
 - 商店详情页「入库」按钮：AppId → 上游 Catalog 链（CustomHttp / Lua / 社区多源聚合）→ 集中校验 → 元数据**原子落盘** `config/lua/stt_{id}.lua`
+- 自动补全 DLC（默认全量，`max_dlc` 上限 64）；配置页管理列表审计缺失 DLC 并可一键「补全 DLC」
 - 失败可重试 / 降级：按钮文案、配置页 note、host.log 三处反馈口径一致，并区分已添加入库 / 缺下载数据 / 未同步 / 失败
 - 库内管理：受管 App 可一键刷新清单 / 移除入库
-
-### 配置页 `config_ui`（默认开）
-
-- Steam 内嵌配置面板（Preact + TSX，单 IIFE 38 KB，无运行时外部资源）
-- 工具开关 / Catalog 源 / Manifest 源 / 日志级别 / Lua 目录，改动写 `steamtools.toml` 即热生效
-- 支持 Esc / 遮罩点击 / 关闭按钮三条关闭路径，焦点不穿透到 Steam 背景
 
 ### 库 UX `library_ux`（默认开）
 
 - 受管 App 右键追加「刷新清单 / 移除入库」，**Steam 原菜单完整保留**，操作只追加在底部
 - 非受管 App 一律不拦，Steam 行为不变
 
+### 配置页 `config_ui`（默认开）
+
+- Steam 内嵌配置面板（Preact + TSX，单 IIFE，无运行时外部资源）
+- 工具开关 / 数据源（Catalog 与 Manifest 换源）/ 票据模式 / 成就统计 / 云存档 / 游戏进程注入 / 日志级别 / Lua 目录，改动写 `steamtools.toml` 即热生效
+- 支持 Esc / 遮罩点击 / 关闭按钮三条关闭路径，焦点不穿透到 Steam 背景
+
+### 拖放导入 `lua_drop`（默认开）
+
+- 配置页「脚本」页拖入 `.lua` 文件 / 文件夹或点「选择文件」，导入 `config/lua` 并热重载；可同时识别旁路 manifest 与 `UserGameStatsSchema_*.bin` 成就 schema
+- 「脚本目录」支持额外 Lua 目录（最多 8 个），按顺序加载
+
 ### 下载清单 `download_kit`（默认开）
 
 - 为 Steam 下载提供所需数据：manifest 固定（GID/size）、depot key、access token、manifest request code——**不加速下载，也不代你下载**
+- Manifest 请求码默认使用 `manifestdex`，可选 `20770407` / `opensteamtool` / `steamrun` / `wudrm`；`[manifest] failover = true`（默认）时首选源失败按顺位换源，失败源冷却 60 秒（单次总预算 15 秒）
 - 全部**精确 SHA + 入口签名匹配**才挂载，缺符号 / 缺 pattern 时对应能力单独降级，其余不受影响
 - 每项有独立运行时开关与工具中心状态（Ready / DataMissing / PatternMissing / EnvDisabled）
 
@@ -54,11 +61,51 @@
 - 可选用户本机 Clash loopback 回退（本地候选失败最多回退一次）；`http_connect` 保留为自有中继可选出口
 - PAC 保存与回滚；**不装根证书、不 HTTPS MITM、不写 Hosts、不加载 WinDivert**；`egress = "disabled"` 时完全不动系统代理
 
+### 在线修复 `-onlinefix`
+
+- 游戏启动参数带 `-onlinefix` 时，将其按 480 启动以匹配 P2P 证书，并把 CGameID / 游戏名称 / 所有权票请求映射回真实 AppID
+- 同时带 `-realappid` 时不再翻转 AppID；普通启动不触碰 CGameID
+
+### 票据 / SteamStub / Denuvo
+
+- 入库时从本机 `localconfig.vdf` 与 HKCU 已有 AppTicket 按当前账号补真票；支持 `ConfigStoreGetBinary` 的 appticket 读取拦截、SteamStub 补票与 Denuvo 授权状态机
+- `[ticket] ipc_forge_mode = "off" | "record" | "forge"`（默认 `forge`）：IPC 所有权票 forge 三态开关，`record` 只写脱敏摘要不改写；修改后重启 Steam 生效
+- Lua `forcedenuvo(appid)` 可强制按 Denuvo 处理并跳过保护扫描
+
+### 好友播报与家庭共享
+
+- `[presence] display = "spacewar" | "none"`（默认 `spacewar`）：入库游戏运行时向好友侧播报真实游戏名，改写 Rich Presence 尾条目为 shortcut/480 GameID，并缓存 Rich Presence KV / PersonaState 模板做本地注入与入站改写；`none` 保留 Steam 原生上报
+- `[family_share] enabled = false; appids = []`：出站 GamesPlayed 摘除名单内 AppID，并清理入站停玩 / 共享占用通知中的对应条目
+
+### 成就与统计 `[stats]`
+
+- 解析 Lua `setStat(appid, "steamid")` 写入的 SteamID，优先级 `setStat` > 外部 stats API 后台预取 > 预设回退；`[stats] enable_api = false` 可关闭外部 API 解析
+- 本地缓存并解析 Steam 二进制 KeyValues 成就 schema（也可通过拖放导入 `UserGameStatsSchema_*.bin`）
+- 改写 `GetUserStats` / `GetAchievementsProgress` / `GetGameAchievements` / `GetUserAchievements`（151/147）与 818/819 统计包，返回成就定义、解锁状态与进度
+
+### 云存档 `[cloud]`
+
+- `[cloud] enabled = false`（默认关闭）；`mode = "external" | "native"`
+- `external`：加载 `cloud_redirect.dll`（`library` 可绝对路径或相对 Steam 根目录），接管配置 app 的 Cloud.* 请求
+- `native`：内置本地仓库 + `127.0.0.1` 回环 HTTP，本地应答 Cloud.* 请求（changelist、上传批次、上传 / 提交、下载、删除、配额）；存档存在 `<root>/<account>/<app>/`（文本 manifest + 内容寻址 blob，默认根目录 `steamtools/cloud`）
+- 仅拦截规则内（入库）app；暂不支持多设备冲突解决、待同步操作日志、本地存档预恢复与远端对象存储 provider
+
+### 游戏进程注入 `[inject]`
+
+- `[inject] enabled = false`（默认关闭）；`library_x64` / `library_x86` 填绝对路径或相对 Steam 根目录
+- 识别到已配置游戏进程后按架构注入一次（每进程 key 最多一次）；文件缺失、架构不匹配或注入失败只记日志，不阻断游戏启动
+- 仅对 Steam pipe 识别到的游戏进程生效；反作弊兼容性请自行评估
+
+### Legacy CD Key
+
+- Lua `setlegacycdkey(appid, "KEY")` 覆盖该 app 的 legacy CD key；未覆盖时按 appid / 账号确定性合成 `XXXX-XXXX-XXXX-XXXX`
+- 拦截受管 app 的非 proto 730 请求并在本地生成 785 响应；未命中或超长则透传 Steam 原生流程
+
 ## 使用
 
 ### 一键安装（推荐）
 
-从 [Releases](https://github.com/SteamToolsProject/SteamTools/releases) 下载 `SteamTools-Setup-<版本>.exe` 并运行。安装器自动检测 Steam 根目录（读注册表）、复制 DLL，并注册卸载器（卸载时删除文件与 `steamtools/` 数据目录）。
+从 [Releases](https://github.com/SteamToolsProject/SteamTools/releases) 下载 `SteamTools-Setup-<版本>.exe` 并运行。安装器自动检测 Steam 根目录（读注册表）、复制 3 个 DLL、装完逐个核对替换结果，并注册卸载器（卸载时删除文件、`steamtools/` 数据目录与更新备份）。
 
 ### 源码构建（手动）
 
@@ -74,8 +121,8 @@
    | 产物 | 说明 |
    |------|------|
    | `stbase.dll` | 宿主：配置 / 状态 / 全部能力（含内嵌商店加速线程，无需独立 helper） |
-   | `dwmapi.dll` | 加载器（纯 Rust 转发 + 加载宿主） |
-   | `xinput1_4.dll` | 加载器备选通道（同上） |
+   | `dwmapi.dll` | 加载器（纯 Rust 转发 + 加载宿主；补齐系统命名导出，失败时可回滚 `.old`） |
+   | `xinput1_4.dll` | 加载器备选通道（同上，含 ordinal 109） |
 
 3. 重启 Steam，检查 `steamtools/host.log` 出现 `status=init complete`；商店详情页出现「入库」按钮，导航栏出现 SteamTools 入口。
 
@@ -92,9 +139,16 @@
 - 更新中断可自愈：旧文件保留为 `*.old`，下次启动自动恢复/清理；loader 加载宿主失败时会尝试 `.old` 回滚并重试；所有错误都不阻塞 Steam，并记录到 `steamtools/loader.log` / `host.log`
 - 首次安装或 loader 已损坏导致 Steam 无法启动时，仍由安装器负责修复
 
+## 日志与排查
+
+- `steamtools/host.log`：宿主初始化、pattern 匹配、hook、生态能力、更新等运行日志；级别由 `[log] level` 控制（默认 `debug`）
+- `steamtools/loader.log`：loader 加载宿主结果、`loader_version` 与 `.old` 回滚记录（256 KiB 轮转）
+- 更新状态记录在 `steamtools/update/state.txt`；更新失败或组件 `skipped` 会写入 `host.log`，不阻塞 Steam
+- 缺少 pattern、入口签名不匹配或外部依赖缺失时仅对应能力降级，日志与配置页面会给出原因
+
 ## 配置（可选）
 
-`steamtools.toml` 放在 Steam 根目录（与 `steam.exe` 同级）。不创建则使用内置默认（四工具默认开）。文件被监视，改动热生效：
+`steamtools.toml` 放在 Steam 根目录（与 `steam.exe` 同级）。不创建则使用内置默认（`catalog_add` / `library_ux` / `config_ui` / `download_kit` / `lua_drop` 默认开，`store_accel`、`cloud`、`inject`、`family_share` 默认关）。文件被监视，改动热生效：
 
 ```toml
 [tools.enabled]
@@ -103,14 +157,26 @@ library_ux = true         # 库 UX
 config_ui = true          # 配置页
 download_kit = true       # 下载清单（默认开）
 store_accel = false       # 商店加速（默认关）
+lua_drop = true           # 拖放导入（默认开）
 
 [catalog]
 mode = "community"        # 默认: community; disabled / custom_http / lua / community / mock
 url_template = ""         # custom_http 时: https://example.com/catalog/{app_id}
+auto_dlc = true           # 入库后自动补全 DLC
+max_dlc = 64              # 单应用自动补全 DLC 上限
 
 [manifest]
 url = "manifestdex"       # manifest request code 源: 20770407 / manifestdex / opensteamtool / steamrun / wudrm
 failover = true           # 首选源失败时按顺位换源, 失败源冷却 60 秒
+
+[log]
+level = "debug"           # trace / debug / info / warn / error
+
+[lua]
+paths = []                # 额外脚本目录 (最多 8 个, 绝对路径)
+
+[ticket]
+ipc_forge_mode = "forge"  # 所有权票 forge: off / record / forge (修改后重启 Steam)
 
 [store_accel]
 egress = "disabled"       # disabled / direct_dns / local_cdn / http_connect
@@ -139,11 +205,14 @@ library_x86 = ""
 
 [update]
 enabled = true            # 启动时自动检查更新（默认开）
+channel = "stable"        # 目前只有 stable
 ```
 
-Lua DSL 补充: `setStat(appid, "steamid")` 同时进入成就 SteamID 解析; `setlegacycdkey(appid, "KEY")` 覆盖该 app 的 legacy CD key 合成结果.
+Lua 常用指令：
 
-内置云存档 (`[cloud] mode = "native"`) 本地应答 `Cloud.*` 请求 (changelist、上传批次、下载、删除、配额), 存档存在 `<root>/<account>/<app>/` (文本 manifest + 内容寻址 blob), 文件通过 `127.0.0.1` 回环 HTTP 传输. 暂未实现多设备冲突界面、待同步操作日志和本地存档预恢复, 文件同步由 Steam 按 app 自身 UFS 规则驱动.
+- `addappid(appid [, purchase_time, "depot_key"])` 声明入库 / depot 密钥；`setappdepots(appid, { ... })`、`addtoken(appid, "token")`、`setmanifestid(depot_id, "gid" [, size])`
+- `setappticket(appid, "hex")` / `seteticket(appid, "hex")` 写本地票据
+- 生态扩展：`setStat(appid, "steamid")` 进入成就 SteamID 解析，`setlegacycdkey(appid, "KEY")` 覆盖 legacy CD key，`forcedenuvo(appid)` 强制按 Denuvo 处理
 
 ## Steam 版本兼容
 
@@ -178,16 +247,20 @@ dwmapi.dll / xinput1_4.dll        # 纯 Rust 加载器 → LoadLibrary(stbase.dl
              ├─ stt-core           入库状态 / AppRules 唯一状态源
              ├─ stt-catalog        CatalogProvider 链（多源聚合、集中校验）
              ├─ stt-steamui        CDP 注入：入库按钮 / 配置面板 / 库右键菜单
-             ├─ stt-steamclient    拥有权 / 清单 / key / token / request code
-             └─ stt-store-accel    商店加速（DLL 内线程，PAC + CONNECT）
+             ├─ stt-steamclient    拥有权 / 下载数据 / 网络管线 / 成就 / 云存档 / 注入 / 票据 / 在线修复
+             ├─ stt-store-accel    商店加速（DLL 内线程，PAC + CONNECT）
+             └─ stt-update         组件级自更新（宿主 + loader）
 ```
 
-配套：`stt-metadata`（pattern 解析）· `stt-hook`（可卸载 detour）· `stt-platform`（受限 WinHTTP / 文件系统）。
+配套：`stt-metadata`（pattern 解析）· `stt-hook`（可卸载 detour）· `stt-platform`（WinHTTP / 文件系统 / 进程与 DLL 平台 API）。
 
 ## 边界与声明
 
 - **「添加入库」= 把清单与下载数据写入 SteamTools 管理并落盘**，能否下载取决于下载数据是否齐全：数据齐全时可在 Steam 库中下载；缺 Depot 密钥/访问令牌时暂时无法下载，可在库中右键该游戏「刷新清单」重试。下载数据由默认开启的独立能力 `download_kit` 提供，它不加速也不代下载
 - `store_accel` 只处理商店 / 社区 / 创意工坊网页流量，不代理下载、游戏、P2P 与票据
+- 生态能力按配置启用：`presence` 默认 `spacewar`，`family_share` / `cloud` / `inject` 默认关闭；缺配置、缺外部 DLL、缺 pattern 时降级为原生行为
+- 云存档 `native` 仅提供本地仓库 + 回环传输，不支持多设备冲突解决、待同步操作日志与本地存档预恢复；`external` 需自备 `cloud_redirect.dll`
+- `inject` 仅对 Steam pipe 识别到的游戏进程生效，反作弊游戏请自行评估；`-onlinefix` / 票据 forge / Legacy CD Key 等仅用于兼容研究，不保证联机、DRM 或反作弊环境表现
 - 能力随 Steam 版本漂移：pattern 失效时对应能力单独降级，其余工具不受影响
 
 ## 免责声明
@@ -205,7 +278,7 @@ dwmapi.dll / xinput1_4.dll        # 纯 Rust 加载器 → LoadLibrary(stbase.dl
 
 本项目在设计与实现中借鉴了多个开源项目，并遵循它们的许可证进行实现；外来内容均保持在原许可证允许的范围内：
 
-- [OpenSteamTool](https://github.com/OpenSteam001/OpenSteamTool) 与 [huanyuejue/OpenSteamTool](https://github.com/huanyuejue/OpenSteamTool)（GPL-3.0）— 能力划分与 Lua 配置生态参考，元数据、Cloud 重定向、注入、ticket 等模块的协议与行为对照；本项目同采用 GPL-3.0-or-later，与上游许可证兼容，相关实现以 Rust 重写
+- [OpenSteamTool](https://github.com/OpenSteam001/OpenSteamTool) 与 [huanyuejue/OpenSteamTool](https://github.com/huanyuejue/OpenSteamTool)（GPL-3.0）— 能力划分与 Lua 配置生态参考，元数据、Cloud 重定向、注入、ticket、成就统计、好友播报 / 家庭共享、Legacy CD Key 等模块的协议与行为对照；本项目同采用 GPL-3.0-or-later，与上游许可证兼容，相关实现以 Rust 重写
 - [Steamcommunity 302](https://www.dogfight360.com/blog/18682/) — 商店及社区解锁思路
 - [Feather Icons](https://feathericons.com/)（MIT）— logo 入库图标基础
 - 社区清单数据源（ManifestAutoUpdate、ManifestHub 等）— 仅作为公开数据源 URL 使用，未复制其代码
