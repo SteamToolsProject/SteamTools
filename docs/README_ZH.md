@@ -122,9 +122,27 @@ display = "spacewar"      # spacewar: 好友侧播报真实游戏名; none: 保�
 enabled = false           # 出站 GamesPlayed 摘掉列出的 AppID, 并清理共享占用/停玩通知
 appids = []               # 普通 AppID 列表, 例如 [1234567]
 
+[stats]
+enable_api = true         # 允许从外部 stats API 解析成就 SteamID; false = 只用 setStat / 预设回退
+
+[cloud]
+enabled = false           # 接管配置 app 的 Cloud.* 请求
+mode = "external"         # external: 加载 cloud_redirect.dll; native: 内置本地仓库 + 回环 HTTP
+library = "cloud_redirect.dll"   # external 模式: 绝对路径或相对 Steam 根目录
+root = ""                 # native 模式仓库根目录; 留空用 Steam 根下 steamtools/cloud
+
+[inject]
+enabled = false           # 对已识别的游戏进程注入 DLL (每进程一次)
+library_x64 = ""          # 绝对路径或相对 Steam 根目录
+library_x86 = ""
+
 [update]
 enabled = true            # 启动时自动检查更新（默认开）
 ```
+
+Lua DSL 补充: `setStat(appid, "steamid")` 同时进入成就 SteamID 解析; `setlegacycdkey(appid, "KEY")` 覆盖该 app 的 legacy CD key 合成结果.
+
+内置云存档 (`[cloud] mode = "native"`) 本地应答 `Cloud.*` 请求 (changelist、上传批次、下载、删除、配额), 存档存在 `<root>/<account>/<app>/` (文本 manifest + 内容寻址 blob), 文件通过 `127.0.0.1` 回环 HTTP 传输. 暂未实现多设备冲突界面、待同步操作日志和本地存档预恢复, 文件同步由 Steam 按 app 自身 UFS 规则驱动.
 
 ## Steam 版本兼容
 

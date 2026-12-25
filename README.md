@@ -121,9 +121,27 @@ display = "spacewar"      # spacewar: broadcast real game name; none: keep nativ
 enabled = false           # omit listed AppIDs from outbound GamesPlayed and clear shared-lock notices
 appids = []               # plain AppIDs, e.g. [1234567]
 
+[stats]
+enable_api = true         # resolve achievement SteamID from external stats API; false = setStat / fallback only
+
+[cloud]
+enabled = false           # take over Cloud.* RPC for configured apps
+mode = "external"         # external: host cloud_redirect.dll; native: built-in local folder store + loopback HTTP
+library = "cloud_redirect.dll"   # external mode: absolute path or relative to Steam root
+root = ""                 # native mode store root; empty = steamtools/cloud under Steam root
+
+[inject]
+enabled = false           # inject a DLL into recognized game processes (once per process)
+library_x64 = ""          # absolute path or relative to Steam root
+library_x86 = ""
+
 [update]
 enabled = true            # auto-update on launch (default on)
 ```
+
+Lua DSL additions: `setStat(appid, "steamid")` also feeds the achievement SteamID resolver; `setlegacycdkey(appid, "KEY")` overrides the synthesized legacy CD key for that app.
+
+Native cloud (`[cloud] mode = "native"`) answers `Cloud.*` RPCs locally (changelist, upload batch, download, delete, quota) and stores saves under `<root>/<account>/<app>/` as a small manifest plus content-addressed blobs; file transfer goes through a loopback `127.0.0.1` HTTP server. It does not implement multi-device conflict UI, pending-op journal or local save pre-restore, so Steam drives file sync with the app's own UFS rules.
 
 ## Steam version compatibility
 
