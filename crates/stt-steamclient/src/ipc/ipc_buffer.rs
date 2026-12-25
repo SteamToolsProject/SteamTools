@@ -240,6 +240,33 @@ impl WriteView {
     }
 }
 
+/// 取 CUtlBuffer 已写入长度 (m_Put).
+///
+/// # Safety
+/// `buffer` 须指向有效 CUtlBuffer.
+pub unsafe fn written_len(buffer: *const u8) -> Option<usize> {
+    if buffer.is_null() {
+        return None;
+    }
+    let put = unsafe { read_i32(buffer, PUT_OFFSET) }?;
+    usize::try_from(put).ok()
+}
+
+/// 设置 CUtlBuffer 已写入长度 (m_Put).
+///
+/// # Safety
+/// `buffer` 须指向有效 CUtlBuffer.
+pub unsafe fn set_written_len(buffer: *mut u8, len: usize) -> bool {
+    if buffer.is_null() {
+        return false;
+    }
+    let Ok(len) = i32::try_from(len) else {
+        return false;
+    };
+    unsafe { write_i32(buffer, PUT_OFFSET, len) };
+    true
+}
+
 /// 从 CUtlBuffer 提取 [0, put) 字节的副本 (record 摘要用).
 ///
 /// 只给 `ipc_message::summarize_record_*` 做派生统计, 调用方不得把原始字节

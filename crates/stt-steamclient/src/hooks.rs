@@ -107,6 +107,28 @@ pub fn runtime_queue() -> Option<Arc<LicenseQueue>> {
 /// 热路径先看这个, 空了就直接跳过.
 static CONFIGURED_NONEMPTY: AtomicBool = AtomicBool::new(false);
 
+/// 配置里 `forcedenuvo(appid)` 的 app 集合; host 同步配置时刷新.
+static FORCED_DENUVO: OnceLock<RwLock<HashSet<AppId>>> = OnceLock::new();
+
+fn forced_denuvo_set() -> &'static RwLock<HashSet<AppId>> {
+    FORCED_DENUVO.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+pub fn set_forced_denuvo_apps(apps: impl IntoIterator<Item = AppId>) {
+    let mut guard = forced_denuvo_set()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.clear();
+    guard.extend(apps);
+}
+
+pub(crate) fn is_forced_denuvo(app_id: AppId) -> bool {
+    forced_denuvo_set()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&app_id)
+}
+
 fn refresh_configured_nonempty() {
     let nonempty = RUNTIME
         .get()

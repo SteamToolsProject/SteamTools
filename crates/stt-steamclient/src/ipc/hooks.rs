@@ -3,7 +3,9 @@
 //! 三级模式 (配置 `[ticket] ipc_forge_mode`):
 //!   off    — 不装 hook (配置默认 forge, 手动可切 off).
 //!   record — 装 hook, 命中 funcHash 表只记日志不改写, 用于取证响应布局.
-//!   forge  — 装 hook, 命中表后 forge 票写响应 + spoof SteamID.
+//!   forge  — 装 hook, 命中表后 forge 票写响应 + spoof SteamID + 抄加密票.
+//!
+//! 握手消息先喂给 pipe 层识别进程/AppID, 再按授权窗口决定票据与身份来源.
 //!
 //! 调原函数用 call_while_unhooked (卸补丁直接调原入口), 对齐现有 package hook;
 //! 不用 trampoline, 避免多压栈写坏调用方栈.
@@ -23,8 +25,11 @@ use crate::ipc::ticket_forge;
 
 /// IPCProcessMessage(void* pServer, HSteamPipe, CUtlBuffer* pRead, CUtlBuffer* pWrite) -> bool
 type IpcProcessMessageFn = unsafe extern "C" fn(*mut c_void, u32, *mut u8, *mut u8) -> u8;
+/// CUtlBufferEnsureCapacity(CUtlBuffer* this, uint32 newCapacity)
+type EnsureCapacityFn = unsafe extern "C" fn(*mut u8, u32) -> *mut c_void;
 
 static FN_IPC_PROCESS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static FN_ENSURE_CAPACITY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ATTACHED: AtomicBool = AtomicBool::new(false);
 static HOOK_HITS: AtomicU64 = AtomicU64::new(0);
 static TICKET_REWRITES: AtomicU64 = AtomicU64::new(0);
@@ -93,11 +98,81 @@ fn donor_pool() -> &'static [(stt_core::AppId, Vec<u8>)] {
     DONORS.get().map_or(&[], |p| p.as_slice())
 }
 
+/// 内存 donor 候选: 7 (本地 appticket 源) 与 228980 (Steamworks 公共运行库).
+const MEMORY_DONOR_APPS: [stt_core::AppId; 2] = [7, 228_980];
+
+#[cfg(feature = "download-key")]
+fn memory_local_ticket(app_id: stt_core::AppId) -> Option<Vec<u8>> {
+    crate::key::read_local_app_ticket(app_id)
+}
+
+#[cfg(not(feature = "download-key"))]
+fn memory_local_ticket(_app_id: stt_core::AppId) -> Option<Vec<u8>> {
+    None
+}
+
+/// 先用内存 donor (7 -> 228980), 再回退静态票池.
+fn forge_with_donors(
+    target_app: stt_core::AppId,
+) -> Option<(ticket_forge::ForgedTicket, &'static str)> {
+    let account = current_account();
+    if let Some(forged) = forge_with_memory_donors(target_app, account, memory_local_ticket) {
+        return Some((forged, "memory"));
+    }
+    ticket_forge::forge_from_pool(target_app, donor_pool(), account).map(|f| (f, "pool"))
+}
+
+/// ConfigStore 的 `apptickets\<appid>` 缺票路径: 回传可写入缓存的整票字节.
+pub(crate) fn forge_config_store_ticket(target_app: stt_core::AppId) -> Option<Vec<u8>> {
+    let (forged, _) = forge_with_donors(target_app)?;
+    Some(ticket_forge::patch_config_store_app_id(
+        target_app,
+        forged.bytes,
+    ))
+}
+
+fn forge_with_memory_donors(
+    target_app: stt_core::AppId,
+    account: Option<u32>,
+    mut fetch: impl FnMut(stt_core::AppId) -> Option<Vec<u8>>,
+) -> Option<ticket_forge::ForgedTicket> {
+    for app_id in MEMORY_DONOR_APPS {
+        if app_id == target_app {
+            continue;
+        }
+        let Some(bytes) = fetch(app_id) else { continue };
+        let donors = [(app_id, bytes)];
+        if let Some(forged) = ticket_forge::forge_from_pool(target_app, &donors, account) {
+            return Some(forged);
+        }
+    }
+    None
+}
+
+fn usable_donor_bytes() -> Option<Vec<u8>> {
+    let account = current_account();
+    let matches = |bytes: &[u8]| {
+        ticket_forge::is_usable_donor(bytes)
+            && account.is_none_or(|acc| ticket_forge::account_id(bytes) == Some(acc))
+    };
+    for app_id in MEMORY_DONOR_APPS {
+        if let Some(bytes) = memory_local_ticket(app_id) {
+            if matches(&bytes) {
+                return Some(bytes);
+            }
+        }
+    }
+    donor_pool()
+        .iter()
+        .find(|(_, bytes)| matches(bytes))
+        .map(|(_, bytes)| bytes.clone())
+}
+
 fn current_account() -> Option<u32> {
     ACCOUNT.get().copied()
 }
 
-fn emit_log(line: &str) {
+pub(crate) fn emit_log(line: &str) {
     if let Some(sink) = LOG_SINK.get() {
         sink(line);
     }
@@ -157,6 +232,12 @@ pub fn try_install_ipc_hooks(patterns: &PatternStore, sha256: &str) -> IpcInstal
         }
     };
     FN_IPC_PROCESS.store(addr, Ordering::SeqCst);
+    // 可选: ETicket 回放需要扩容 CUtlBuffer; 缺 pattern 时退化为只写现有容量.
+    if let Ok(capacity_addr) =
+        crate::verified::resolve_verified_symbol(patterns, "CUtlBufferEnsureCapacity")
+    {
+        FN_ENSURE_CAPACITY.store(capacity_addr, Ordering::SeqCst);
+    }
 
     let mut slot = HOOKS
         .lock()
@@ -268,6 +349,9 @@ unsafe extern "C" fn hk_ipc_process_message(
     HOOK_HITS.fetch_add(1, Ordering::Relaxed);
     let mode = mode();
 
+    // 握手消息先喂 pipe 层, 识别进程/AppID 并驱动 Denuvo 授权状态机.
+    unsafe { crate::pipe::handle_ipc_message(pipe, p_read) };
+
     // 先调原函数让 steamclient 正常处理 (含写响应).
     // record/forge 都在原函数返回后检查响应, 不改请求.
     let result = unsafe { call_original(p_server, pipe, p_read, p_write) };
@@ -293,7 +377,7 @@ unsafe extern "C" fn hk_ipc_process_message(
 
     // forge 模式: 命中表后改写响应.
     if mode == IpcForgeMode::Forge {
-        unsafe { forge_response(p_read, p_write) };
+        unsafe { forge_response(p_read, p_write, pipe) };
     }
     result
 }
@@ -306,7 +390,7 @@ unsafe extern "C" fn hk_ipc_process_message(
 ///
 /// # Safety
 /// p_read/p_write 须指向有效 CUtlBuffer; 只改已分配字节, 不增长.
-unsafe fn forge_response(p_read: *mut u8, p_write: *mut u8) {
+unsafe fn forge_response(p_read: *mut u8, p_write: *mut u8, pipe: u32) {
     let methods = match ipc_table::active_methods() {
         Some(m) => m,
         None => return,
@@ -342,9 +426,15 @@ unsafe fn forge_response(p_read: *mut u8, p_write: *mut u8) {
     };
 
     if method.func_hash == ipc_table::M_GET_APP_OWNERSHIP_TICKET.func_hash {
-        forge_ticket_response(&mut read, p_write);
+        forge_ticket_response(&mut read, p_write, pipe);
     } else if method.func_hash == ipc_table::M_GET_STEAM_ID.func_hash {
-        forge_steamid_response(p_write);
+        forge_steamid_response(p_write, pipe);
+    } else if method.func_hash == ipc_table::M_REQUEST_ENCRYPTED_APP_TICKET.func_hash {
+        record_pending_request_encrypted_ticket(p_write, pipe);
+    } else if method.func_hash == ipc_table::M_GET_ENCRYPTED_APP_TICKET.func_hash {
+        handle_encrypted_ticket_response(p_write, pipe);
+    } else if method.func_hash == ipc_table::M_GET_API_CALL_RESULT.func_hash {
+        handle_get_api_call_result(&mut read, p_write);
     }
 }
 
@@ -352,7 +442,7 @@ unsafe fn forge_response(p_read: *mut u8, p_write: *mut u8) {
 ///
 /// # Safety
 /// 见 forge_response.
-unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8) {
+unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8, pipe: u32) {
     let req = match ipc_message::parse_ownership_ticket_request(read) {
         Some(r) => r,
         None => return,
@@ -389,9 +479,24 @@ unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8) {
         ));
         return;
     }
-    // 从票池 forge; 账号过滤.
-    let forged = match ticket_forge::forge_from_pool(req.app_id, donor_pool(), current_account()) {
-        Some(f) => f,
+    // 已绑定管道的进程按 Denuvo 授权窗口分流: 窗口内只给凭据库原生票,
+    // 窗口外真游戏才 forge, 外部工具保持原生票.
+    if crate::pipe::is_pipe_known(pipe) {
+        if crate::pipe::is_authorized_pipe(pipe) {
+            unsafe { write_credential_ticket_response(p_write, req.app_id, cb_max) };
+            return;
+        }
+        if !crate::pipe::is_game_pipe(pipe) {
+            emit_log(&format!(
+                "ipc_forge_skip app={} reason=external_pipe",
+                req.app_id
+            ));
+            return;
+        }
+    }
+    // 内存 donor 优先, 再回退静态票池; 账号过滤.
+    let (forged, donor_source) = match forge_with_donors(req.app_id) {
+        Some(pair) => pair,
         None => {
             let account = current_account();
             let pool = donor_pool();
@@ -460,7 +565,7 @@ unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8) {
         ipc_message::ResponseRewrite::RewrittenTicket { ticket_len, .. } => {
             TICKET_REWRITES.fetch_add(1, Ordering::Relaxed);
             emit_log(&format!(
-                "ipc_forge app={} ticket_len={}",
+                "ipc_forge app={} ticket_len={} donor={donor_source}",
                 req.app_id, ticket_len
             ));
         }
@@ -473,28 +578,292 @@ unsafe fn forge_ticket_response(read: &mut ReadView<'_>, p_write: *mut u8) {
     }
 }
 
-/// spoof GetSteamID 响应: 用 donor 票里的 SteamID 覆盖 returnValue.
+/// 授权窗口内用凭据库里的原生 AppTicket 回写响应 (不再伪造).
 ///
-/// GetSteamID 响应布局: result(1) + SteamID u64. 直接 patch 偏移 1 的 u64.
+/// 票布局按 fork 语义: totalSize = 票长, appIdOffset = 16, steamIdOffset = 8,
+/// signatureOffset 取票头 u32, signatureSize = 128.
+///
+/// # Safety
+/// p_write 须指向有效 CUtlBuffer; 只改已分配字节, 不增长.
+unsafe fn write_credential_ticket_response(p_write: *mut u8, app_id: u32, cb_max: usize) {
+    let Ok(ticket) = stt_platform::read_app_ticket(app_id) else {
+        emit_log(&format!(
+            "ipc_cred_ticket_skip app={} reason=no_credential_ticket",
+            app_id
+        ));
+        return;
+    };
+    if ticket.len() < 4 || ticket.len() > cb_max {
+        emit_log(&format!(
+            "ipc_cred_ticket_skip app={} reason=size len={} cbmax={}",
+            app_id,
+            ticket.len(),
+            cb_max
+        ));
+        return;
+    }
+    let Some(signature_offset) = ticket
+        .get(..4)
+        .and_then(|slice| slice.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
+        return;
+    };
+    let Ok(total_size) = u32::try_from(ticket.len()) else {
+        return;
+    };
+    let Some(write_end) = (unsafe { buffer_capacity(p_write) }) else {
+        return;
+    };
+    let Some(mut write) = (unsafe { WriteView::from_buffer(p_write, write_end) }) else {
+        return;
+    };
+    let rewrite = ipc_message::write_ownership_ticket_response(
+        &mut write,
+        1,
+        cb_max,
+        total_size,
+        &ticket,
+        16,
+        8,
+        signature_offset,
+        128,
+    );
+    match rewrite {
+        ipc_message::ResponseRewrite::RewrittenTicket { ticket_len, .. } => {
+            TICKET_REWRITES.fetch_add(1, Ordering::Relaxed);
+            emit_log(&format!(
+                "ipc_forge app={app_id} ticket_len={ticket_len} source=credential_store"
+            ));
+        }
+        ipc_message::ResponseRewrite::Passthrough => {
+            emit_log(&format!(
+                "ipc_cred_ticket_skip app={app_id} reason=write_passthrough"
+            ));
+        }
+    }
+}
+
+/// 授权窗口内的身份伪装: 凭据库 SteamID 优先, 其次凭据库票里的 SteamID.
+fn spoof_steam_id(app_id: u32) -> Option<u64> {
+    if !crate::hooks::is_configured(app_id) || crate::hooks::is_native_owned(app_id) {
+        return None;
+    }
+    if let Some(steam_id) = stt_platform::read_steam_id(app_id) {
+        if steam_id != 0 {
+            return Some(steam_id);
+        }
+    }
+    let ticket = stt_platform::read_app_ticket(app_id).ok()?;
+    ticket_steam_id(&ticket)
+}
+
+fn ticket_steam_id(ticket: &[u8]) -> Option<u64> {
+    const OFFSET: usize = 8;
+    let slice = ticket.get(OFFSET..OFFSET + 8)?;
+    let steam_id = u64::from_le_bytes(slice.try_into().ok()?);
+    (steam_id != 0).then_some(steam_id)
+}
+
+/// 记下 RequestEncryptedAppTicket 响应的 hAsyncCall, 供回调时替换成缓存票.
+///
+/// # Safety
+/// p_write 须指向有效 CUtlBuffer.
+unsafe fn record_pending_request_encrypted_ticket(p_write: *mut u8, pipe: u32) {
+    let Some(app_id) = crate::pipe::pipe_app_id(pipe).filter(|&id| crate::hooks::is_configured(id))
+    else {
+        return;
+    };
+    // 没有缓存 ETicket 时不用记, 免得回调被误改成 OK 却拿不到票.
+    let Ok(ticket) = stt_platform::read_eticket(app_id) else {
+        return;
+    };
+    if ticket.is_empty() {
+        return;
+    }
+    let bytes = unsafe { crate::ipc::ipc_buffer::read_buffer_written(p_write, 16) };
+    let Some(call) = ipc_message::parse_request_encrypted_ticket_response(&bytes) else {
+        return;
+    };
+    crate::pending_tickets::record_pending_encrypted_ticket(call, app_id);
+    emit_log(&format!(
+        "ipc_eticket_request_recorded app={app_id} call=0x{call:x}"
+    ));
+}
+
+/// GetAPICallResult: 命中 EncryptedAppTicketResponse_t 时把缓存票回调置为 OK.
+///
+/// # Safety
+/// p_write 须指向有效 CUtlBuffer; 只覆盖已写入的响应字节.
+unsafe fn handle_get_api_call_result(read: &mut ReadView<'_>, p_write: *mut u8) {
+    let Some(req) = ipc_message::parse_api_call_result_request(read) else {
+        return;
+    };
+    if req.callback_id != ipc_message::ENCRYPTED_APP_TICKET_RESPONSE_CALLBACK {
+        return;
+    }
+    let Some(app_id) = crate::pending_tickets::take_pending_encrypted_ticket(req.api_call) else {
+        return;
+    };
+    let requeue = |reason: &str| {
+        crate::pending_tickets::record_pending_encrypted_ticket(req.api_call, app_id);
+        emit_log(&format!(
+            "ipc_apicall_skip app={app_id} call=0x{:x} reason={reason}",
+            req.api_call
+        ));
+    };
+    let Some(cub) = usize::try_from(req.callback_capacity)
+        .ok()
+        .filter(|&value| (4..=ipc_message::MAX_ETICKET_BYTES).contains(&value))
+    else {
+        requeue("callback_size");
+        return;
+    };
+    let need = 3 + cub;
+    let written = unsafe { crate::ipc::ipc_buffer::written_len(p_write) }.unwrap_or(0);
+    let Some(capacity) = (unsafe { buffer_capacity(p_write) }) else {
+        requeue("no_capacity");
+        return;
+    };
+    if written < need || capacity < need {
+        requeue("short_response");
+        return;
+    }
+    let Some(view) = (unsafe { WriteView::from_buffer(p_write, capacity) }) else {
+        requeue("no_write_view");
+        return;
+    };
+    let mut response = vec![0u8; need];
+    response[0] = RESULT_OK;
+    if !ipc_message::apply_api_call_result_ok(&mut response, cub) || !view.patch_bytes(0, &response)
+    {
+        requeue("write_failed");
+        return;
+    }
+    emit_log(&format!(
+        "ipc_apicall_ok app={app_id} call=0x{:x} cub={cub}",
+        req.api_call
+    ));
+}
+
+/// 需要时用 CUtlBufferEnsureCapacity 扩容; 返回扩容后的容量.
+///
+/// # Safety
+/// p_write 须指向有效 CUtlBuffer.
+unsafe fn ensure_encrypted_ticket_capacity(p_write: *mut u8, needed: usize) -> Option<usize> {
+    let current = unsafe { buffer_capacity(p_write) }?;
+    if current >= needed {
+        return Some(current);
+    }
+    let target = FN_ENSURE_CAPACITY.load(Ordering::SeqCst);
+    if target.is_null() {
+        return None;
+    }
+    let new_capacity = u32::try_from(needed).ok()?;
+    // # Safety: 地址来自已验签 pattern; 签名对齐 CUtlBufferEnsureCapacity(this, uint32).
+    unsafe {
+        let func: EnsureCapacityFn = std::mem::transmute(target);
+        func(p_write, new_capacity);
+    }
+    let grown = unsafe { buffer_capacity(p_write) }?;
+    (grown >= needed).then_some(grown)
+}
+
+/// GetEncryptedAppTicket: 原生票抄进凭据库; 原生为空时回放缓存 ETicket.
+///
+/// 响应布局: result u8 + returnValue u8 + pcbTicket u32 + pTicket[pcbTicket].
+///
+/// # Safety
+/// p_write 须指向有效 CUtlBuffer.
+unsafe fn handle_encrypted_ticket_response(p_write: *mut u8, pipe: u32) {
+    let Some(app_id) = crate::pipe::pipe_app_id(pipe) else {
+        return;
+    };
+    let bytes = unsafe { crate::ipc::ipc_buffer::read_buffer_written(p_write, 8192) };
+    if let Some(native) = ipc_message::parse_encrypted_ticket_response(&bytes) {
+        if crate::hooks::is_configured(app_id) {
+            match stt_platform::write_eticket(app_id, native) {
+                Ok(()) => emit_log(&format!(
+                    "eticket_captured app={app_id} size={}",
+                    native.len()
+                )),
+                Err(error) => emit_log(&format!(
+                    "eticket_capture_failed app={app_id} error={error}"
+                )),
+            }
+        }
+        return;
+    }
+    if !crate::hooks::is_configured(app_id) {
+        return;
+    }
+    let Ok(ticket) = stt_platform::read_eticket(app_id) else {
+        return;
+    };
+    if ticket.is_empty() || ticket.len() > ipc_message::MAX_ETICKET_BYTES {
+        return;
+    }
+    let need = ipc_message::ETICKET_RESPONSE_HEADER_LEN + ticket.len();
+    let old_capacity = unsafe { buffer_capacity(p_write) }.unwrap_or(0);
+    let Some(capacity) = (unsafe { ensure_encrypted_ticket_capacity(p_write, need) }) else {
+        emit_log(&format!(
+            "eticket_replay_skip app={app_id} reason=no_capacity need={need} cap={old_capacity}"
+        ));
+        return;
+    };
+    let Some(view) = (unsafe { WriteView::from_buffer(p_write, capacity) }) else {
+        return;
+    };
+    let mut response = vec![0u8; need];
+    response[0] = RESULT_OK;
+    if !ipc_message::apply_encrypted_ticket_replay(&mut response, &ticket)
+        || !view.patch_bytes(0, &response)
+    {
+        return;
+    }
+    if !unsafe { crate::ipc::ipc_buffer::set_written_len(p_write, need) } {
+        return;
+    }
+    emit_log(&format!(
+        "eticket_replayed app={app_id} size={} grown={}",
+        ticket.len(),
+        capacity > old_capacity
+    ));
+}
+
+/// spoof GetSteamID 响应: 用目标账号 SteamID 覆盖 returnValue.
+///
+/// 已跟踪管道仅在授权窗口内 spoof (身份取凭据库); 未跟踪管道退回 donor 票兜底.
 ///
 /// # Safety
 /// 见 forge_response.
-unsafe fn forge_steamid_response(p_write: *mut u8) {
-    // donor 票里的 SteamID 即当前账号应显示的 SteamID; 必须同账号.
-    let account = current_account();
-    let (_, bytes) = match donor_pool().iter().find(|(_, b)| {
-        ticket_forge::is_usable_donor(b)
-            && match account {
-                Some(acc) => ticket_forge::account_id(b) == Some(acc),
-                None => true,
+unsafe fn forge_steamid_response(p_write: *mut u8, pipe: u32) {
+    let steam_id = if crate::pipe::is_pipe_known(pipe) {
+        if !crate::pipe::is_authorized_pipe(pipe) {
+            return;
+        }
+        let Some(app_id) = crate::pipe::pipe_app_id(pipe) else {
+            return;
+        };
+        match spoof_steam_id(app_id) {
+            Some(id) => id,
+            None => {
+                emit_log(&format!(
+                    "ipc_steamid_skip app={} reason=no_identity",
+                    app_id
+                ));
+                return;
             }
-    }) {
-        Some(pair) => pair,
-        None => return,
-    };
-    let steam_id = match ticket_forge::read_steam_id(bytes) {
-        Some(id) => id,
-        None => return,
+        }
+    } else {
+        // 未跟踪管道: 用 donor 票里的 SteamID 兜底; 必须同账号.
+        let Some(bytes) = usable_donor_bytes() else {
+            return;
+        };
+        match ticket_forge::read_steam_id(&bytes) {
+            Some(id) => id,
+            None => return,
+        }
     };
     let write_end = match unsafe { buffer_capacity(p_write) } {
         Some(n) => n,
@@ -568,5 +937,68 @@ mod tests {
             detail: Some("ipc_forge_mode=off".into()),
         };
         assert!(r.summary_line().contains("Disabled"));
+    }
+
+    /// 造一张合法 donor 票: [Size][Version][SteamID][填充 64B][签名 128B].
+    fn donor_ticket(account: u32, fill: u8) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&u64::from(account).to_le_bytes());
+        bytes.extend_from_slice(&[fill; 64]);
+        bytes.extend_from_slice(&[0xBB; 128]);
+        bytes
+    }
+
+    #[test]
+    fn ticket_steam_id_reads_offset_8() {
+        let mut ticket = vec![0u8; 24];
+        ticket[8..16].copy_from_slice(&76561198000000000u64.to_le_bytes());
+        assert_eq!(ticket_steam_id(&ticket), Some(76_561_198_000_000_000));
+        assert_eq!(ticket_steam_id(&ticket[..15]), None);
+        assert_eq!(ticket_steam_id(&[0u8; 24]), None);
+    }
+
+    #[test]
+    fn memory_donor_prefers_appid_7() {
+        let fetch = |app_id: stt_core::AppId| match app_id {
+            7 => Some(donor_ticket(123, 0x11)),
+            228_980 => Some(donor_ticket(123, 0x22)),
+            _ => None,
+        };
+        let forged = forge_with_memory_donors(1_903_340, Some(123), fetch).unwrap();
+        assert_eq!(forged.bytes[16], 0x11, "应优先用 appid 7 的票");
+    }
+
+    #[test]
+    fn memory_donor_falls_through_to_sysverify() {
+        let fetch = |app_id: stt_core::AppId| match app_id {
+            7 => Some(vec![0xAA; 64]),
+            228_980 => Some(donor_ticket(123, 0x22)),
+            _ => None,
+        };
+        let forged = forge_with_memory_donors(1_903_340, Some(123), fetch).unwrap();
+        assert_eq!(forged.bytes[16], 0x22, "7 不可用时回退 228980");
+    }
+
+    #[test]
+    fn memory_donor_filters_by_account() {
+        let fetch = |app_id: stt_core::AppId| match app_id {
+            7 => Some(donor_ticket(999, 0x11)),
+            _ => None,
+        };
+        assert!(forge_with_memory_donors(1_903_340, Some(123), fetch).is_none());
+        assert!(forge_with_memory_donors(1_903_340, Some(999), fetch).is_some());
+    }
+
+    #[test]
+    fn memory_donor_skips_target_app() {
+        let fetch = |app_id: stt_core::AppId| match app_id {
+            7 => Some(donor_ticket(123, 0x11)),
+            228_980 => Some(donor_ticket(123, 0x22)),
+            _ => None,
+        };
+        let forged = forge_with_memory_donors(7, Some(123), fetch).unwrap();
+        assert_eq!(forged.bytes[16], 0x22, "目标 app 自己的票不能当 donor");
     }
 }

@@ -1,5 +1,6 @@
 //! steamclient 的 package 与 ownership 逻辑.
 
+mod denuvo;
 mod download;
 mod hooks;
 mod install;
@@ -16,6 +17,10 @@ mod net_recv;
 #[cfg(any(feature = "download-token", feature = "download-request-code"))]
 mod net_send;
 mod ownership;
+mod pending_tickets;
+mod pipe;
+mod protection;
+mod protection_process;
 #[cfg(feature = "download-request-code")]
 mod request_code;
 #[cfg(feature = "download-token")]
@@ -24,6 +29,7 @@ mod verified;
 #[cfg(any(feature = "download-token", feature = "download-request-code"))]
 mod wire;
 
+pub use denuvo::{DenuvoAuthStage, DenuvoAuthState, END_DENUVO_VERIFICATION_HANDSHAKE};
 pub use download::{
     plan_download_kit, DownloadCapability, DownloadCapabilityReport, DownloadCapabilityStatus,
     DownloadDataAvailability, DownloadFeatureSet, DownloadKitReport, DownloadRuntimeSwitches,
@@ -31,7 +37,8 @@ pub use download::{
 pub use hooks::{
     add_configured_app, apply_ui_actions, hook_stats, is_attached, notify_license_changed,
     package_info_stats, refresh_configured_gate, register_runtime, remove_configured_app,
-    runtime_queue, set_configured_apps, set_ui_action_handler, try_install_package_hooks,
+    runtime_queue, set_configured_apps, set_forced_denuvo_apps, set_ui_action_handler,
+    try_install_package_hooks,
 };
 pub use install::{
     plan_package_install, PackageInstallReport, PackageInstallStatus, PACKAGE_HOOK_SYMBOLS,
@@ -41,7 +48,7 @@ pub use ipc::{hooks as ipc_hooks, ipc_buffer, ipc_message, ipc_table, ticket_for
 #[cfg(feature = "download-key")]
 pub use key::{
     depot_key_hook_stats, is_depot_key_hook_attached, replace_depot_keys,
-    try_install_depot_key_hook, DepotKeySnapshotReport,
+    try_install_config_store_ticket_hook, try_install_depot_key_hook, DepotKeySnapshotReport,
 };
 pub use layout::{
     app_ownership, package_info, utl_vector, APP_OWNERSHIP_SIZE, APP_RELEASE_STATE_RELEASED,
@@ -62,6 +69,12 @@ pub use manifest_code::{
 pub use ownership::{
     app_is_configured, configured_in_rules, decide_ownership_rewrite, ForgedOwnershipFields,
     OwnershipRewrite,
+};
+pub use protection::{
+    scan_protection_bytes, scan_protection_file, DetectionMethod, ProtectionScan, OEP_PATTERN,
+};
+pub use protection_process::{
+    scan_process_protection, select_candidates, ModuleCandidate, ProtectionScanReport,
 };
 #[cfg(feature = "download-request-code")]
 pub use request_code::{

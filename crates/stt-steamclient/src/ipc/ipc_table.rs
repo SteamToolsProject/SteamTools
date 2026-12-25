@@ -45,6 +45,13 @@ pub const M_GET_ENCRYPTED_APP_TICKET: IpcMethod = IpcMethod {
     fencepost: 0xE0B80200,
 };
 
+/// GetAPICallResult (IClientUtils).
+pub const M_GET_API_CALL_RESULT: IpcMethod = IpcMethod {
+    interface: INTERFACE_CLIENT_UTILS,
+    func_hash: 0x2D3D3947,
+    fencepost: 0x2EDF5EE6,
+};
+
 /// 本机已验证 SHA (52ff7a51...) 的方法集合.
 ///
 /// 返回 None 表示该 SHA 不在表内, 调用方应降级 (不 forge).
@@ -58,6 +65,7 @@ pub fn methods_for_sha(sha256_hex: &str) -> Option<&'static [IpcMethod]> {
         M_GET_STEAM_ID,
         M_REQUEST_ENCRYPTED_APP_TICKET,
         M_GET_ENCRYPTED_APP_TICKET,
+        M_GET_API_CALL_RESULT,
     ])
 }
 
@@ -92,7 +100,7 @@ mod tests {
     fn known_sha_returns_methods() {
         let m = methods_for_sha("52FF7A513F8D5913A185AC8820EADB17D6E8E4144CD8FFF36CC5BAE6FA9D3FEE");
         assert!(m.is_some());
-        assert_eq!(m.unwrap().len(), 4);
+        assert_eq!(m.unwrap().len(), 5);
     }
 
     #[test]
