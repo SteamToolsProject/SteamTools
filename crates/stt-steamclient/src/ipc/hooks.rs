@@ -123,6 +123,7 @@ fn forge_with_donors(
 }
 
 /// ConfigStore 的 `apptickets\<appid>` 缺票路径: 回传可写入缓存的整票字节.
+#[cfg(feature = "download-key")]
 pub(crate) fn forge_config_store_ticket(target_app: stt_core::AppId) -> Option<Vec<u8>> {
     let (forged, _) = forge_with_donors(target_app)?;
     Some(ticket_forge::patch_config_store_app_id(
