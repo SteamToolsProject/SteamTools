@@ -88,7 +88,7 @@ On every Steam launch, the host checks GitHub for a newer release (302 redirect 
 
 - Toggle via `[update] enabled = false` in `steamtools.toml` (default on)
 - Only the host `stbase.dll` is auto-updated; the two loaders are thin forwarding shims and are updated by the installer instead
-- A failed or interrupted swap self-heals: the previous file is kept as `stbase.dll.old` and restored on the next launch if the new one is missing
+- A failed or interrupted swap self-heals: the previous file is kept as `stbase.dll.old` and restored by the loader or host on the next launch if `stbase.dll` is missing; a loader failure never blocks Steam and is recorded in `steamtools/loader.log`
 
 ## Configuration (optional)
 
@@ -122,6 +122,7 @@ enabled = true            # auto-update on launch (default on)
 - No hardcoded offsets: on every launch, the SHA-256 of `steamclient64.dll` / `steamui.dll` is matched against external patterns
 - Patterns are fetched from `SteamTools-Patterns` first (atomically cached per DLL SHA at `steamtools/pattern/{component}/{sha}.toml`); when the remote is unavailable or mismatched, fall back to the local cache and the `opensteamtool/pattern` legacy path
 - A missing pattern disables only the affected capability (UI contribution / hook); everything else keeps working, and host.log / the tool center state the degradation reason
+- Pattern symbols are entry-signature verified before any detour is attached; a mismatched signature (e.g. stale pattern for a newer Steam build) is rejected and logged instead of patching a wrong address
 
 ## Build
 
@@ -166,7 +167,7 @@ Companion crates: `stt-metadata` (pattern parsing) · `stt-hook` (detachable det
 1. **Research use** — for engineering / research / learning only; no commercial, abusive, or otherwise unauthorized use
 2. **Account risk** — import and download-kit capabilities may violate the Steam Terms of Service and carry account risk; **strongly use an alt account for testing**; any bans or losses are the user's own responsibility
 3. **Not affiliated** — this project has no affiliation with Valve / Steam and is not an official product
-4. **Data & privacy** — no account data, keys, or tickets are uploaded; logs are written locally to `steamtools/host.log` and redacted
+4. **Data & privacy** — no account data, keys, or tickets are uploaded; logs are written locally to `steamtools/host.log` (host) and `steamtools/loader.log` (loader) and redacted
 5. **No warranty** — use at your own risk
 
 > [!CAUTION]
