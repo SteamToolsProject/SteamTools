@@ -1,10 +1,12 @@
 //! 把本地 lua 和旁路文件导入 Steam 配置目录.
 
 use std::collections::BTreeSet;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use stt_catalog::ManifestBlob;
 use stt_core::AppId;
+use zip::ZipArchive;
 
 use crate::catalog_add::write_manifest_blobs;
 use crate::error::{ConfigError, Result};
@@ -19,6 +21,8 @@ const MAX_LUA_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_STATS_SCHEMA_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DIR_DEPTH: usize = 2;
+const MAX_PACKAGE_ENTRIES: usize = 512;
+const MAX_PACKAGE_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct ImportLocalReport {
@@ -361,6 +365,176 @@ pub fn import_local_texts(
     Ok(report)
 }
 
+/// 导入清单包 zip: 读取 lua 与 manifest 条目并按现有规则落盘.
+pub fn import_local_package(
+    state: &ConfigState,
+    steam_root: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<ImportLocalReport> {
+    if !state.tools().is_enabled(ToolId::LuaDrop) {
+        return Err(ConfigError::Invalid("lua_drop tool is disabled".into()));
+    }
+    if bytes.is_empty() {
+        return Err(ConfigError::Invalid("空清单包".into()));
+    }
+    let label = sanitize_package_name(name).unwrap_or_else(|| "清单包".to_owned());
+    let mut archive = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| ConfigError::Invalid(format!("{label} 不是有效 zip: {e}")))?;
+    if archive.is_empty() {
+        return Err(ConfigError::Invalid(format!("{label} 没有文件")));
+    }
+    if archive.len() > MAX_PACKAGE_ENTRIES {
+        return Err(ConfigError::Invalid(format!(
+            "{label} 条目过多 (最多 {MAX_PACKAGE_ENTRIES})"
+        )));
+    }
+
+    let lua_dir = default_lua_dir(steam_root);
+    std::fs::create_dir_all(&lua_dir).map_err(|source| ConfigError::Io {
+        path: lua_dir.clone(),
+        source,
+    })?;
+
+    let mut report = ImportLocalReport::default();
+    let mut app_set = BTreeSet::new();
+    let mut manifest_blobs: Vec<ManifestBlob> = Vec::new();
+    let mut unpacked = 0u64;
+    let mut lua_count = 0usize;
+
+    for index in 0..archive.len() {
+        let mut entry = match archive.by_index(index) {
+            Ok(entry) => entry,
+            Err(e) => {
+                report.errors.push(format!("读条目失败: {e}"));
+                continue;
+            }
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().to_owned();
+        let leaf = raw_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if leaf.is_empty() || leaf.eq_ignore_ascii_case("package.json") {
+            continue;
+        }
+        if entry.size() > MAX_PACKAGE_UNPACKED_BYTES.saturating_sub(unpacked) {
+            report.errors.push(format!(
+                "清单包解压总量超限 ({MAX_PACKAGE_UNPACKED_BYTES} B)"
+            ));
+            break;
+        }
+        let leaf_path = Path::new(&leaf);
+        if is_lua_path(leaf_path) {
+            if lua_count >= MAX_LUA_FILES {
+                report
+                    .errors
+                    .push(format!("一次最多导入 {MAX_LUA_FILES} 个 lua"));
+                continue;
+            }
+            if entry.size() > MAX_LUA_BYTES {
+                report
+                    .skipped
+                    .push(format!("lua 过大 ({} B) {leaf}", entry.size()));
+                continue;
+            }
+            let mut data = Vec::with_capacity(entry.size() as usize);
+            if let Err(e) = entry
+                .by_ref()
+                .take(MAX_LUA_BYTES + 1)
+                .read_to_end(&mut data)
+            {
+                report.errors.push(format!("{leaf}: 读取失败 {e}"));
+                continue;
+            }
+            if data.len() as u64 > MAX_LUA_BYTES
+                || data.len() as u64 > MAX_PACKAGE_UNPACKED_BYTES.saturating_sub(unpacked)
+            {
+                report.skipped.push(format!("lua 过大 {leaf}"));
+                continue;
+            }
+            unpacked += data.len() as u64;
+            let Ok(text) = String::from_utf8(data) else {
+                report.errors.push(format!("{leaf}: 不是 UTF-8 文本"));
+                continue;
+            };
+            match import_one_lua_text(&lua_dir, leaf_path, &text) {
+                Ok((dest, apps)) => {
+                    report.lua_written.push(dest);
+                    for id in apps {
+                        if id != 0 {
+                            app_set.insert(id);
+                        }
+                    }
+                    lua_count += 1;
+                }
+                Err(e) => report.errors.push(format!("{leaf}: {e}")),
+            }
+        } else if is_manifest_path(leaf_path) {
+            if entry.size() > MAX_MANIFEST_BYTES {
+                report
+                    .skipped
+                    .push(format!("manifest 过大 ({} B) {leaf}", entry.size()));
+                continue;
+            }
+            let mut data = Vec::with_capacity(entry.size() as usize);
+            if let Err(e) = entry
+                .by_ref()
+                .take(MAX_MANIFEST_BYTES + 1)
+                .read_to_end(&mut data)
+            {
+                report.errors.push(format!("{leaf}: 读取失败 {e}"));
+                continue;
+            }
+            if data.len() as u64 > MAX_MANIFEST_BYTES
+                || data.len() as u64 > MAX_PACKAGE_UNPACKED_BYTES.saturating_sub(unpacked)
+            {
+                report.skipped.push(format!("manifest 过大 {leaf}"));
+                continue;
+            }
+            unpacked += data.len() as u64;
+            match parse_manifest_blob_bytes(&leaf, data) {
+                Ok(blob) => manifest_blobs.push(blob),
+                Err(e) => report.skipped.push(format!("{leaf}: {e}")),
+            }
+        } else {
+            report
+                .skipped
+                .push(format!("不是 lua/manifest: {raw_name}"));
+        }
+    }
+
+    if !manifest_blobs.is_empty() {
+        match write_manifest_blobs(steam_root, &manifest_blobs) {
+            Ok(n) => report.manifests_written = n,
+            Err(e) => report.errors.push(format!("manifest: {e}")),
+        }
+    }
+
+    if report.lua_written.is_empty() && report.manifests_written == 0 {
+        report.apps = app_set.into_iter().collect();
+        return Ok(report);
+    }
+    if !report.lua_written.is_empty() {
+        let _ = state.reload_lua_dirs(steam_root);
+    }
+    report.apps = app_set.into_iter().collect();
+    Ok(report)
+}
+
+fn sanitize_package_name(name: &str) -> Option<String> {
+    let leaf = name.rsplit(['/', '\\']).next()?.trim();
+    if leaf.is_empty() || leaf.len() > 180 || leaf.contains(['\0', '\n', '\r']) {
+        return None;
+    }
+    Some(leaf.to_owned())
+}
+
 fn import_one_lua_text(lua_dir: &Path, src: &Path, text: &str) -> Result<(PathBuf, Vec<AppId>)> {
     if text.trim().is_empty() {
         return Err(ConfigError::Invalid("空文件".into()));
@@ -512,9 +686,27 @@ fn parse_manifest_file(path: &Path) -> Result<ManifestBlob> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| ConfigError::Invalid("manifest 文件名无效".into()))?;
-    let stem = name
+    let meta = std::fs::metadata(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.len() == 0 {
+        return Err(ConfigError::Invalid("空 manifest".into()));
+    }
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(ConfigError::Invalid("manifest 过大".into()));
+    }
+    let bytes = std::fs::read(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    parse_manifest_blob_bytes(name, bytes)
+}
+
+fn parse_manifest_blob_bytes(name: &str, bytes: Vec<u8>) -> Result<ManifestBlob> {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower
         .strip_suffix(".manifest")
-        .or_else(|| name.strip_suffix(".Manifest"))
         .ok_or_else(|| ConfigError::Invalid("不是 .manifest".into()))?;
     let (depot_s, gid_s) = stem
         .split_once('_')
@@ -528,10 +720,6 @@ fn parse_manifest_file(path: &Path) -> Result<ManifestBlob> {
     if depot_id == 0 || manifest_gid == 0 {
         return Err(ConfigError::Invalid("depot/gid 不能为 0".into()));
     }
-    let bytes = std::fs::read(path).map_err(|source| ConfigError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
     if bytes.is_empty() {
         return Err(ConfigError::Invalid("空 manifest".into()));
     }
@@ -792,6 +980,72 @@ mod tests {
         assert_eq!(report.lua_written.len(), 1, "{report:?}");
         assert!(report.apps.contains(&570), "{report:?}");
         assert!(state.with_rules(|r| r.is_owned(570)));
+    }
+
+    fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, bytes) in entries {
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn imports_package_zip_lua_and_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let state = ConfigState::new();
+        enable_lua_drop(&state);
+        let zip = build_zip(&[
+            (
+                "package.json",
+                br#"{"format":"steamtools-manifest-package/1"}"#,
+            ),
+            (
+                "570.lua",
+                b"addappid(570)\nsetmanifestid(571, \"123\", 9)\n",
+            ),
+            ("manifests/571_123.manifest", b"manifest-bytes"),
+        ]);
+        let report = import_local_package(&state, root.path(), "570_pack.zip", &zip).unwrap();
+        assert_eq!(report.lua_written.len(), 1, "{report:?}");
+        assert_eq!(report.manifests_written, 1, "{report:?}");
+        assert!(report.apps.contains(&570), "{report:?}");
+        assert!(state.with_rules(|rules| rules.is_owned(570)));
+        let primary = root.path().join("depotcache").join("571_123.manifest");
+        assert_eq!(std::fs::read(primary).unwrap(), b"manifest-bytes");
+    }
+
+    #[test]
+    fn package_zip_rejects_invalid_and_disabled() {
+        let root = tempfile::tempdir().unwrap();
+        let state = ConfigState::new();
+        assert!(import_local_package(&state, root.path(), "x.zip", b"PK").is_err());
+        enable_lua_drop(&state);
+        let err = import_local_package(&state, root.path(), "x.zip", b"not a zip").unwrap_err();
+        assert!(err.to_string().contains("不是有效 zip"), "{err}");
+    }
+
+    #[test]
+    fn package_zip_leaf_only_blocks_path_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let state = ConfigState::new();
+        enable_lua_drop(&state);
+        let zip = build_zip(&[("../../evil.lua", b"addappid(700)\n")]);
+        let report = import_local_package(&state, root.path(), "evil.zip", &zip).unwrap();
+        assert_eq!(report.lua_written.len(), 1, "{report:?}");
+        assert_eq!(
+            report.lua_written[0],
+            root.path().join("config").join("lua").join("evil.lua")
+        );
+        assert!(!root.path().join("evil.lua").exists());
     }
 
     #[test]

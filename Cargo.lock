@@ -658,6 +658,7 @@ dependencies = [
  "thiserror",
  "toml",
  "toml_edit",
+ "zip",
 ]
 
 [[package]]

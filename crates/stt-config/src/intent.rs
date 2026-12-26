@@ -33,6 +33,12 @@ const MAX_LUA_PATHS: usize = 8;
 
 const MAX_PATH_LEN: usize = 260;
 
+/// 清单包 zip 体积上限与分块上限 (分块按 base64 传输).
+pub const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PACKAGE_CHUNKS: u32 = 512;
+pub const MAX_PACKAGE_CHUNK_BYTES: usize = 512 * 1024;
+const MAX_PACKAGE_CHUNK_B64: usize = (MAX_PACKAGE_CHUNK_BYTES / 3 + 1) * 4;
+
 /// 页面能提出的改动; 构造函数就是白名单.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigIntent {
@@ -62,9 +68,22 @@ pub enum ConfigIntent {
     CompleteDlc(u32),
     /// 撤掉入库: 删我们写的那个 lua.
     RemoveApp(u32),
+    /// 导出该 app 的入库清单包 (zip), 不写 toml.
+    ExportPackage(u32),
+    /// 在资源管理器定位刚导出的清单包, 不写 toml.
+    OpenExportFolder(u32),
     /// 面板拖入的 lua 文本: (文件名, 内容). 不写 toml, 由宿主导入.
     ImportLua {
         files: Vec<(String, String)>,
+    },
+    /// 面板分块上传的清单包 zip, 宿主重组后导入.
+    ImportPackageChunk {
+        upload_id: String,
+        name: String,
+        index: u32,
+        total: u32,
+        total_bytes: u64,
+        data: String,
     },
 }
 
@@ -164,6 +183,64 @@ impl ConfigIntent {
         (app_id > 0).then_some(Self::RemoveApp(app_id))
     }
 
+    pub fn export_package(app_id: u32) -> Option<Self> {
+        (app_id > 0).then_some(Self::ExportPackage(app_id))
+    }
+
+    pub fn open_export_folder(app_id: u32) -> Option<Self> {
+        (app_id > 0).then_some(Self::OpenExportFolder(app_id))
+    }
+
+    /// 校验并规整一块清单包上传.
+    pub fn import_package_chunk(
+        upload_id: &str,
+        name: &str,
+        index: u32,
+        total: u32,
+        total_bytes: u64,
+        data: &str,
+    ) -> Option<Self> {
+        if upload_id.is_empty()
+            || upload_id.len() > 64
+            || !upload_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        let leaf = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+        let is_zip = leaf
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("zip"));
+        if leaf.is_empty() || leaf.len() > 180 || !is_zip || leaf.contains(['\0', '\n', '\r']) {
+            return None;
+        }
+        if total == 0
+            || total > MAX_PACKAGE_CHUNKS
+            || index >= total
+            || total_bytes == 0
+            || total_bytes > MAX_PACKAGE_BYTES
+        {
+            return None;
+        }
+        if data.is_empty()
+            || data.len() > MAX_PACKAGE_CHUNK_B64
+            || !data
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+        {
+            return None;
+        }
+        Some(Self::ImportPackageChunk {
+            upload_id: upload_id.to_owned(),
+            name: leaf.to_owned(),
+            index,
+            total,
+            total_bytes,
+            data: data.to_owned(),
+        })
+    }
+
     pub fn import_lua(files: Vec<(String, String)>) -> Option<Self> {
         const MAX_FILES: usize = 16;
         const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -187,13 +264,20 @@ impl ConfigIntent {
     /// 针对某个 app 的意图不改 toml, 由宿主拿 provider 去执行.
     pub fn app_target(&self) -> Option<u32> {
         match self {
-            Self::RefreshApp(id) | Self::CompleteDlc(id) | Self::RemoveApp(id) => Some(*id),
+            Self::RefreshApp(id)
+            | Self::CompleteDlc(id)
+            | Self::RemoveApp(id)
+            | Self::ExportPackage(id)
+            | Self::OpenExportFolder(id) => Some(*id),
             _ => None,
         }
     }
 
     pub fn is_import(&self) -> bool {
-        matches!(self, Self::ImportLua { .. })
+        matches!(
+            self,
+            Self::ImportLua { .. } | Self::ImportPackageChunk { .. }
+        )
     }
 
     fn apply_to(&self, host: &mut HostConfig) -> Result<String> {
@@ -292,7 +376,10 @@ impl ConfigIntent {
             Self::RefreshApp(_)
             | Self::CompleteDlc(_)
             | Self::RemoveApp(_)
-            | Self::ImportLua { .. } => {
+            | Self::ExportPackage(_)
+            | Self::OpenExportFolder(_)
+            | Self::ImportLua { .. }
+            | Self::ImportPackageChunk { .. } => {
                 Err(ConfigError::Invalid("该意图不写 toml, 应由宿主处理".into()))
             }
         }
@@ -409,7 +496,10 @@ pub fn save_host_change(
         ConfigIntent::RefreshApp(_)
         | ConfigIntent::CompleteDlc(_)
         | ConfigIntent::RemoveApp(_)
-        | ConfigIntent::ImportLua { .. } => {
+        | ConfigIntent::ExportPackage(_)
+        | ConfigIntent::OpenExportFolder(_)
+        | ConfigIntent::ImportLua { .. }
+        | ConfigIntent::ImportPackageChunk { .. } => {
             return Err(ConfigError::Invalid("该意图不写 toml".into()))
         }
         ConfigIntent::AddLuaPath(_) | ConfigIntent::RemoveLuaPath(_) => {
@@ -608,6 +698,65 @@ mod tests {
             ));
         }
         assert!(!root.path().join(HOST_TOML_NAME).exists());
+    }
+
+    #[test]
+    fn export_and_package_chunk_intents_are_not_toml_writes() {
+        let export = ConfigIntent::export_package(730).unwrap();
+        assert_eq!(export.app_target(), Some(730));
+        assert!(!export.is_import());
+        assert!(ConfigIntent::export_package(0).is_none());
+
+        let chunk = ConfigIntent::import_package_chunk("u1", "pack.zip", 0, 2, 10, "QUJD")
+            .expect("valid chunk");
+        assert!(chunk.is_import());
+        assert_eq!(chunk.app_target(), None);
+
+        let open = ConfigIntent::open_export_folder(730).unwrap();
+        assert_eq!(open.app_target(), Some(730));
+        assert!(ConfigIntent::open_export_folder(0).is_none());
+
+        let root = tempfile::tempdir().unwrap();
+        let mut host = HostConfig::default();
+        for intent in [export, open, chunk] {
+            assert!(matches!(
+                intent.apply_to(&mut host),
+                Err(ConfigError::Invalid(_))
+            ));
+            assert!(matches!(
+                save_host_change(root.path(), &host, &intent),
+                Err(ConfigError::Invalid(_))
+            ));
+        }
+        assert!(!root.path().join(HOST_TOML_NAME).exists());
+    }
+
+    #[test]
+    fn package_chunk_constructor_validates_bounds() {
+        assert!(ConfigIntent::import_package_chunk("u1", "pack.zip", 0, 1, 1, "QQ==").is_some());
+        assert!(
+            ConfigIntent::import_package_chunk("u1", "dir\\pack.ZIP", 1, 2, 2, "QQ==").is_some()
+        );
+        assert!(ConfigIntent::import_package_chunk("", "pack.zip", 0, 1, 1, "QQ==").is_none());
+        assert!(
+            ConfigIntent::import_package_chunk("bad id", "pack.zip", 0, 1, 1, "QQ==").is_none()
+        );
+        assert!(ConfigIntent::import_package_chunk("u1", "pack.txt", 0, 1, 1, "QQ==").is_none());
+        assert!(ConfigIntent::import_package_chunk("u1", "pack.zip", 1, 1, 1, "QQ==").is_none());
+        assert!(ConfigIntent::import_package_chunk(
+            "u1",
+            "pack.zip",
+            0,
+            1,
+            MAX_PACKAGE_BYTES + 1,
+            "QQ=="
+        )
+        .is_none());
+        assert!(
+            ConfigIntent::import_package_chunk("u1", "pack.zip", 0, 1, 1, "not base64!").is_none()
+        );
+        let too_long = "A".repeat(MAX_PACKAGE_CHUNK_B64 + 1);
+        assert!(ConfigIntent::import_package_chunk("u1", "pack.zip", 0, 1, 1, &too_long).is_none());
     }
 
     #[test]

@@ -21,19 +21,25 @@ pub fn apply_lua_chunk(rules: &mut AppRules, source: &str) -> Result<()> {
 }
 
 pub fn eval_lua_to_bundle(source: &str) -> Result<CatalogBundle> {
-    eval_lua_to_bundle_inner(source, None)
+    eval_lua_to_bundle_inner(source, None, true)
+}
+
+/// 只解析 bundle, 不写注册表等副作用; 供导出复读已有 lua 用.
+pub fn eval_lua_to_bundle_readonly(source: &str) -> Result<CatalogBundle> {
+    eval_lua_to_bundle_inner(source, None, false)
 }
 
 pub fn eval_lua_to_bundle_with_http(
     source: &str,
     client: Arc<dyn LuaHttpClient>,
 ) -> Result<CatalogBundle> {
-    eval_lua_to_bundle_inner(source, Some(client))
+    eval_lua_to_bundle_inner(source, Some(client), true)
 }
 
 fn eval_lua_to_bundle_inner(
     source: &str,
     http_client: Option<Arc<dyn LuaHttpClient>>,
+    side_effects: bool,
 ) -> Result<CatalogBundle> {
     let lua = new_sandboxed().map_err(lua_err)?;
     let bundle = Arc::new(Mutex::new(CatalogBundle::default()));
@@ -166,8 +172,11 @@ fn eval_lua_to_bundle_inner(
     {
         let f = lua
             .create_function(move |_, (app_id, hex): (u32, String)| {
-                stt_platform::write_app_ticket_hex(app_id, &hex)
-                    .map_err(|e| mlua::Error::external(format!("setappticket: {e}")))
+                if side_effects {
+                    stt_platform::write_app_ticket_hex(app_id, &hex)
+                        .map_err(|e| mlua::Error::external(format!("setappticket: {e}")))?;
+                }
+                Ok(())
             })
             .map_err(lua_err)?;
         set_global_aliases(
@@ -186,8 +195,11 @@ fn eval_lua_to_bundle_inner(
     {
         let f = lua
             .create_function(move |_, (app_id, hex): (u32, String)| {
-                stt_platform::write_eticket_hex(app_id, &hex)
-                    .map_err(|e| mlua::Error::external(format!("seteticket: {e}")))
+                if side_effects {
+                    stt_platform::write_eticket_hex(app_id, &hex)
+                        .map_err(|e| mlua::Error::external(format!("seteticket: {e}")))?;
+                }
+                Ok(())
             })
             .map_err(lua_err)?;
         set_global_aliases(
@@ -216,8 +228,10 @@ fn eval_lua_to_bundle_inner(
                 if steam_id == 0 {
                     return Err(mlua::Error::external("setstat: steamId must not be 0"));
                 }
-                stt_platform::write_steam_id(app_id, steam_id)
-                    .map_err(|e| mlua::Error::external(format!("setstat: {e}")))?;
+                if side_effects {
+                    stt_platform::write_steam_id(app_id, steam_id)
+                        .map_err(|e| mlua::Error::external(format!("setstat: {e}")))?;
+                }
                 lock_bundle(&b).stats_steam_ids.insert(app_id, steam_id);
                 Ok(())
             })
