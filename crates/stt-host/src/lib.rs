@@ -10,7 +10,8 @@ mod manifest_code;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
-use std::path::Path;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -1489,6 +1490,61 @@ fn spawn_dlc_audit_worker(
     tx
 }
 
+fn decode_package_chunk(data: &str) -> Option<Vec<u8>> {
+    if data.is_empty() || data.len() % 4 != 0 {
+        return None;
+    }
+    let bytes = data.as_bytes();
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let total_chunks = chunks.len();
+    let mut out = Vec::with_capacity(total_chunks * 3);
+    for (chunk_index, chunk) in chunks.iter().enumerate() {
+        let b0 = base64_digit(chunk[0])?;
+        let b1 = base64_digit(chunk[1])?;
+        let last = chunk_index + 1 == total_chunks;
+        if !last && (chunk[2] == b'=' || chunk[3] == b'=') {
+            return None;
+        }
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') => out.push((b0 << 2) | (b1 >> 4)),
+            (x, b'=') => {
+                let b2 = base64_digit(x)?;
+                out.push((b0 << 2) | (b1 >> 4));
+                out.push((b1 << 4) | (b2 >> 2));
+            }
+            (x, y) => {
+                let b2 = base64_digit(x)?;
+                let b3 = base64_digit(y)?;
+                out.push((b0 << 2) | (b1 >> 4));
+                out.push((b1 << 4) | (b2 >> 2));
+                out.push((b2 << 6) | b3);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn base64_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+struct PendingPackageUpload {
+    upload_id: String,
+    name: String,
+    total: u32,
+    total_bytes: u64,
+    chunks: Vec<Option<Vec<u8>>>,
+    received: usize,
+    last_activity: std::time::Instant,
+}
+
 struct HostPanel {
     steam_root: std::path::PathBuf,
     state: ConfigState,
@@ -1508,6 +1564,12 @@ struct HostPanel {
     managed_epoch: Option<u64>,
     dlc_audits: Arc<Mutex<DlcAuditState>>,
     dlc_audit_tx: Sender<DlcAuditRequest>,
+    /// 面板正在分块上传的清单包.
+    pending_package: Option<PendingPackageUpload>,
+    /// 待 Steam UI 弹出的提示.
+    notice: Arc<Mutex<Option<stt_steamui::UiNotice>>>,
+    /// 最近导出的清单包路径, 供弹窗按钮定位.
+    export_paths: Arc<Mutex<HashMap<u32, PathBuf>>>,
 }
 
 fn set_shared_note(note: &Arc<Mutex<String>>, text: impl Into<String>) {
@@ -1659,14 +1721,148 @@ impl HostPanel {
                 self.clear_dlc_audit(app_id);
                 Ok(format!("已移除 {app_id} (owned={})", out.owned_count))
             }
+            ConfigIntent::ExportPackage(_) => self.start_package_export(app_id),
+            ConfigIntent::OpenExportFolder(_) => self.open_export_folder(app_id),
             _ => Err(stt_config::ConfigError::Invalid("不是 app 意图".into())),
         }
     }
 
-    fn apply_import_intent(&self, intent: &ConfigIntent) -> stt_config::Result<String> {
-        let ConfigIntent::ImportLua { files } = intent else {
-            return Err(stt_config::ConfigError::Invalid("不是导入意图".into()));
-        };
+    fn start_package_export(&self, app_id: u32) -> stt_config::Result<String> {
+        let managed = self
+            .state
+            .with_rules(|rules| stt_steamclient::configured_in_rules(rules, app_id));
+        let prefer_local = stt_steamclient::has_valid_license(app_id) || !managed;
+        let lua_dirs = ConfigState::lua_search_dirs(&self.steam_root, &self.state.host());
+        set_shared_note(&self.note, format!("正在导出 {app_id} 的清单包…"));
+        let root = self.steam_root.clone();
+        let note = Arc::clone(&self.note);
+        let notice = Arc::clone(&self.notice);
+        let export_paths = Arc::clone(&self.export_paths);
+        let spawn = std::thread::Builder::new()
+            .name(format!("stt-export-{app_id}"))
+            .spawn(move || {
+                #[cfg(feature = "download-key")]
+                let key_lookup: Option<fn(u32) -> Option<String>> =
+                    Some(stt_steamclient::real_depot_key);
+                #[cfg(not(feature = "download-key"))]
+                let key_lookup: Option<fn(u32) -> Option<String>> = None;
+                match stt_config::export_app_package(
+                    &root,
+                    app_id,
+                    &lua_dirs,
+                    prefer_local,
+                    key_lookup,
+                ) {
+                    Ok(outcome) => {
+                        append_host_log(&root, &outcome.summary_line());
+                        set_shared_note(&note, outcome.note_line());
+                        let mut meta = Vec::new();
+                        if outcome.manifest_files > 0 {
+                            meta.push(format!("{} 个 manifest", outcome.manifest_files));
+                        }
+                        if outcome.keys_from_real > 0 {
+                            meta.push(format!("{} 个本机密钥", outcome.keys_from_real));
+                        }
+                        let mut warnings = Vec::new();
+                        if !outcome.missing_keys.is_empty() {
+                            let ids = outcome
+                                .missing_keys
+                                .iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            warnings.push(format!("缺少密钥: {ids}"));
+                        }
+                        if !outcome.missing_manifests.is_empty() {
+                            let ids = outcome
+                                .missing_manifests
+                                .iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            warnings.push(format!("缺少 manifest: {ids}"));
+                        }
+                        export_paths
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(app_id, outcome.path.clone());
+                        *notice
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(stt_steamui::UiNotice {
+                                app_id,
+                                title: "导出完成".into(),
+                                headline: outcome.name.clone(),
+                                subtitle: format!("清单包已保存 · {}", outcome.source_label()),
+                                path: outcome.path.display().to_string(),
+                                meta,
+                                warning: warnings.join("\n"),
+                            });
+                    }
+                    Err(error) => {
+                        append_host_log(&root, &format!("package_export=err app={app_id} {error}"));
+                        set_shared_note(&note, format!("失败: {error}"));
+                    }
+                }
+            });
+        if let Err(error) = spawn {
+            append_host_log(
+                &self.steam_root,
+                &format!("package_export=spawn_err app={app_id} {error}"),
+            );
+            set_shared_note(&self.note, format!("失败: 导出线程启动失败 {error}"));
+            return Err(stt_config::ConfigError::Invalid(format!(
+                "导出线程启动失败: {error}"
+            )));
+        }
+        Ok(format!("正在导出 {app_id} 的清单包"))
+    }
+
+    fn export_folder_path(&self, app_id: u32) -> stt_config::Result<PathBuf> {
+        let path = self
+            .export_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&app_id)
+            .cloned()
+            .ok_or_else(|| stt_config::ConfigError::Invalid(format!("没有 {app_id} 的导出记录")))?;
+        let exports_dir = stt_platform::data_dir(&self.steam_root).join("exports");
+        if !path.starts_with(&exports_dir) || !path.is_file() {
+            return Err(stt_config::ConfigError::Invalid(format!(
+                "导出文件不存在: {}",
+                path.display()
+            )));
+        }
+        Ok(path)
+    }
+
+    fn open_export_folder(&self, app_id: u32) -> stt_config::Result<String> {
+        let path = self.export_folder_path(app_id)?;
+        let mut command = std::process::Command::new("explorer.exe");
+        // 只给路径本身加引号, 避免 explorer 把 /select, 与路径一起当成一个带引号参数.
+        command.raw_arg(format!("/select,\"{}\"", path.display()));
+        command.spawn().map_err(|error| {
+            stt_config::ConfigError::Invalid(format!("打开资源管理器失败: {error}"))
+        })?;
+        append_host_log(
+            &self.steam_root,
+            &format!(
+                "package_export=open_folder app={app_id} path={}",
+                path.display()
+            ),
+        );
+        Ok(format!("已打开导出目录 {}", path.display()))
+    }
+
+    fn apply_import_intent(&mut self, intent: &ConfigIntent) -> stt_config::Result<String> {
+        match intent {
+            ConfigIntent::ImportLua { files } => self.import_lua_files(files),
+            ConfigIntent::ImportPackageChunk { .. } => self.accept_package_chunk(intent),
+            _ => Err(stt_config::ConfigError::Invalid("不是导入意图".into())),
+        }
+    }
+
+    fn import_lua_files(&self, files: &[(String, String)]) -> stt_config::Result<String> {
         if !self.state.tools().is_enabled(ToolId::LuaDrop) {
             return Err(stt_config::ConfigError::Invalid(
                 "lua_drop tool is disabled".into(),
@@ -1674,9 +1870,17 @@ impl HostPanel {
         }
         set_shared_note(&self.note, "正在导入本地 lua…");
         let report = import_local_texts(&self.state, &self.steam_root, files)?;
+        self.finish_import_report(report, "lua_drop=panel")
+    }
+
+    fn finish_import_report(
+        &self,
+        report: stt_config::ImportLocalReport,
+        log_tag: &str,
+    ) -> stt_config::Result<String> {
         append_host_log(
             &self.steam_root,
-            &format!("lua_drop=panel {}", report.summary_line()),
+            &format!("{log_tag} {}", report.summary_line()),
         );
         if !report.lua_written.is_empty() {
             // 面板线程没有 pattern store, 先触库 present, 热重载走 watch.
@@ -1703,6 +1907,134 @@ impl HostPanel {
         let note = report.note_line();
         set_shared_note(&self.note, note.clone());
         Ok(note)
+    }
+
+    fn accept_package_chunk(&mut self, intent: &ConfigIntent) -> stt_config::Result<String> {
+        let ConfigIntent::ImportPackageChunk {
+            upload_id,
+            name,
+            index,
+            total,
+            total_bytes,
+            data,
+        } = intent
+        else {
+            return Err(stt_config::ConfigError::Invalid("不是清单包分块".into()));
+        };
+        if !self.state.tools().is_enabled(ToolId::LuaDrop) {
+            self.pending_package = None;
+            return Err(stt_config::ConfigError::Invalid(
+                "lua_drop tool is disabled".into(),
+            ));
+        }
+        if *total == 0
+            || *total > stt_config::MAX_PACKAGE_CHUNKS
+            || *index >= *total
+            || *total_bytes == 0
+            || *total_bytes > stt_config::MAX_PACKAGE_BYTES
+        {
+            self.pending_package = None;
+            return Err(stt_config::ConfigError::Invalid(
+                "清单包分块参数无效".into(),
+            ));
+        }
+        if self.pending_package.as_ref().is_some_and(|pending| {
+            pending.last_activity.elapsed() > std::time::Duration::from_secs(180)
+        }) {
+            self.pending_package = None;
+        }
+        let fresh = match self.pending_package.as_ref() {
+            Some(pending) => {
+                pending.upload_id != *upload_id
+                    || pending.total != *total
+                    || pending.total_bytes != *total_bytes
+                    || pending.name != *name
+            }
+            None => true,
+        };
+        if fresh {
+            if let Some(old) = self.pending_package.take() {
+                append_host_log(
+                    &self.steam_root,
+                    &format!("package_import=reset old={} new={upload_id}", old.upload_id),
+                );
+            }
+            self.pending_package = Some(PendingPackageUpload {
+                upload_id: upload_id.clone(),
+                name: name.clone(),
+                total: *total,
+                total_bytes: *total_bytes,
+                chunks: vec![None; *total as usize],
+                received: 0,
+                last_activity: std::time::Instant::now(),
+            });
+        }
+        let decoded = match decode_package_chunk(data) {
+            Some(bytes) => bytes,
+            None => {
+                self.pending_package = None;
+                return Err(stt_config::ConfigError::Invalid(
+                    "清单包分块 base64 无效".into(),
+                ));
+            }
+        };
+        if decoded.is_empty() || decoded.len() > stt_config::MAX_PACKAGE_CHUNK_BYTES {
+            self.pending_package = None;
+            return Err(stt_config::ConfigError::Invalid(
+                "清单包分块大小无效".into(),
+            ));
+        }
+        {
+            let Some(pending) = self.pending_package.as_mut() else {
+                return Err(stt_config::ConfigError::Invalid(
+                    "清单包上传状态丢失".into(),
+                ));
+            };
+            let slot = &mut pending.chunks[*index as usize];
+            if slot.is_some() {
+                return Ok(format!("清单包分块 {}/{} 重复", *index + 1, total));
+            }
+            *slot = Some(decoded);
+            pending.received += 1;
+            pending.last_activity = std::time::Instant::now();
+            if pending.received < pending.total as usize {
+                return Ok(format!("清单包分块 {}/{}", pending.received, pending.total));
+            }
+        }
+        let Some(pending) = self.pending_package.take() else {
+            return Err(stt_config::ConfigError::Invalid(
+                "清单包上传状态丢失".into(),
+            ));
+        };
+        let mut bytes = Vec::with_capacity(pending.total_bytes as usize);
+        for (chunk_index, chunk) in pending.chunks.into_iter().enumerate() {
+            let Some(chunk) = chunk else {
+                return Err(stt_config::ConfigError::Invalid(format!(
+                    "清单包缺少分块 {}",
+                    chunk_index + 1
+                )));
+            };
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() as u64 != pending.total_bytes {
+            return Err(stt_config::ConfigError::Invalid(format!(
+                "清单包大小不符: 期望 {} 收到 {}",
+                pending.total_bytes,
+                bytes.len()
+            )));
+        }
+        append_host_log(
+            &self.steam_root,
+            &format!(
+                "package_import=zip name={} bytes={}",
+                pending.name,
+                bytes.len()
+            ),
+        );
+        set_shared_note(&self.note, "正在导入清单包…");
+        let report =
+            stt_config::import_local_package(&self.state, &self.steam_root, &pending.name, &bytes)?;
+        self.finish_import_report(report, "lua_drop=package")
     }
 }
 
@@ -1738,8 +2070,32 @@ impl stt_steamui::PanelBridge for HostPanel {
         self.managed_cached().to_vec()
     }
 
+    fn pending_notice(&mut self) -> Option<stt_steamui::UiNotice> {
+        self.notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn on_notice_shown(&mut self, app_id: u32) {
+        let mut slot = self
+            .notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|notice| notice.app_id == app_id) {
+            *slot = None;
+        }
+    }
+
     fn on_intents(&mut self, intents: &[ConfigIntent]) {
         for intent in intents {
+            if matches!(intent, ConfigIntent::ImportPackageChunk { .. }) {
+                if let Err(e) = self.apply_import_intent(intent) {
+                    append_host_log(&self.steam_root, &format!("package_import=err {e}"));
+                    set_shared_note(&self.note, format!("失败: {e}"));
+                }
+                continue;
+            }
             let was_store_accel = self.state.tools().is_enabled(ToolId::StoreAccel);
             let previous_store_accel = self.state.host().store_accel;
             // app / 导入意图不写 toml, 只有宿主这儿能处理.
@@ -1765,6 +2121,8 @@ impl stt_steamui::PanelBridge for HostPanel {
                         intent,
                         ConfigIntent::RefreshApp(_)
                             | ConfigIntent::CompleteDlc(_)
+                            | ConfigIntent::ExportPackage(_)
+                            | ConfigIntent::OpenExportFolder(_)
                             | ConfigIntent::ImportLua { .. }
                     ) {
                         set_shared_note(&self.note, format!("已保存 {done}"));
@@ -1844,6 +2202,9 @@ fn spawn_store_cdp_bridge(
                 managed_epoch: None,
                 dlc_audits,
                 dlc_audit_tx,
+                pending_package: None,
+                notice: Arc::new(Mutex::new(None)),
+                export_paths: Arc::new(Mutex::new(HashMap::new())),
             };
             // 短脚本: 大脚本在 CEF evaluate 上易挂起. 关掉工具就摘按钮.
             let mut make_js = || {
@@ -4159,8 +4520,73 @@ mod tests {
             managed_epoch: None,
             dlc_audits: Arc::new(Mutex::new(DlcAuditState::default())),
             dlc_audit_tx,
+            pending_package: None,
+            notice: Arc::new(Mutex::new(None)),
+            export_paths: Arc::new(Mutex::new(HashMap::new())),
         };
         (panel, jobs_rx, audit_rx)
+    }
+
+    #[test]
+    fn package_chunk_base64_decodes_and_rejects_bad_padding() {
+        assert_eq!(decode_package_chunk("QUJD").unwrap(), b"ABC");
+        assert_eq!(decode_package_chunk("QQ==").unwrap(), b"A");
+        assert_eq!(decode_package_chunk("QUI=").unwrap(), b"AB");
+        assert!(decode_package_chunk("").is_none());
+        assert!(decode_package_chunk("QUJ").is_none());
+        assert!(decode_package_chunk("Q=JD").is_none());
+        assert!(decode_package_chunk("QUJD====").is_none());
+    }
+
+    #[test]
+    fn package_chunks_reassemble_and_reject_invalid_zip() {
+        let root =
+            std::env::temp_dir().join(format!("steamtools-host-package-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (mut panel, _jobs_rx, _audit_rx) = test_panel(&root);
+        let mut host = panel.state.host();
+        host.tools
+            .enabled
+            .insert(stt_config::ToolId::LuaDrop.as_str().to_owned(), true);
+        panel.state.apply_host(host);
+
+        let first = ConfigIntent::import_package_chunk("u1", "pack.zip", 0, 2, 9, "bm90").unwrap();
+        let partial = panel.apply_import_intent(&first).unwrap();
+        assert!(partial.contains("1/2"), "{partial}");
+        assert!(panel.pending_package.is_some());
+        let duplicate = panel.apply_import_intent(&first).unwrap();
+        assert!(duplicate.contains("重复"), "{duplicate}");
+
+        let second =
+            ConfigIntent::import_package_chunk("u1", "pack.zip", 1, 2, 9, "IGEgemlw").unwrap();
+        let err = panel.apply_import_intent(&second).unwrap_err();
+        assert!(err.to_string().contains("不是有效 zip"), "{err}");
+        assert!(panel.pending_package.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_folder_path_validates_record_and_file() {
+        let root =
+            std::env::temp_dir().join(format!("steamtools-host-export-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (panel, _jobs_rx, _audit_rx) = test_panel(&root);
+
+        assert!(panel.export_folder_path(730).is_err());
+        let exports = root.join("steamtools").join("exports");
+        fs::create_dir_all(&exports).unwrap();
+        let file = exports.join("730_test.zip");
+        fs::write(&file, b"zip").unwrap();
+        panel.export_paths.lock().unwrap().insert(730, file.clone());
+        assert_eq!(panel.export_folder_path(730).unwrap(), file);
+
+        let outside = root.join("outside.zip");
+        fs::write(&outside, b"x").unwrap();
+        panel.export_paths.lock().unwrap().insert(731, outside);
+        assert!(panel.export_folder_path(731).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
