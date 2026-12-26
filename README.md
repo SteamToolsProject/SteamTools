@@ -34,8 +34,10 @@
 
 ### 库 UX `library_ux`（默认开）
 
-- 受管 App 右键追加「刷新清单 / 移除入库」，**Steam 原菜单完整保留**，操作只追加在底部
-- 非受管 App 一律不拦，Steam 行为不变
+- 库内任意 App 右键追加「导出清单包」；受管 App 另追加「刷新清单 / 移除入库」，**Steam 原菜单完整保留**，操作只追加在底部
+- 导出包写入 `steamtools/exports/<appid>_<游戏名>.zip`，含规范化 lua、manifest 与 `package.json`；本机已安装且能读到真实 Steam 数据时优先提取 `appmanifest` / `depotcache` / `config.vdf` 的真实 depot key，缺失回退现有入库 lua
+- 导出完成后在 Steam 内弹出 UI 提示，点「打开文件夹」在资源管理器定位到导出的 zip
+- 非受管 App 不拦原菜单，仅追加导出项
 
 ### 配置页 `config_ui`（默认开）
 
@@ -45,7 +47,8 @@
 
 ### 拖放导入 `lua_drop`（默认开）
 
-- 配置页「脚本」页拖入 `.lua` 文件 / 文件夹或点「选择文件」，导入 `config/lua` 并热重载；可同时识别旁路 manifest 与 `UserGameStatsSchema_*.bin` 成就 schema
+- 配置页「脚本」页拖入 `.lua` 文件 / 文件夹 / 清单包 `.zip` 或点「选择文件」，导入 `config/lua` 并热重载；可同时识别旁路 manifest 与 `UserGameStatsSchema_*.bin` 成就 schema
+- 清单包 `.zip` 按分块上传到宿主重组，导入其中的 lua 与 `manifests/*.manifest`；仍受 `lua_drop` 开关限制
 - 「脚本目录」支持额外 Lua 目录（最多 8 个），按顺序加载
 
 ### 下载清单 `download_kit`（默认开）
@@ -256,6 +259,7 @@ dwmapi.dll / xinput1_4.dll        # 纯 Rust 加载器 → LoadLibrary(stbase.dl
 ## 边界与声明
 
 - **「添加入库」= 把清单与下载数据写入 SteamTools 管理并落盘**，能否下载取决于下载数据是否齐全：数据齐全时可在 Steam 库中下载；缺 Depot 密钥/访问令牌时暂时无法下载，可在库中右键该游戏「刷新清单」重试。下载数据由默认开启的独立能力 `download_kit` 提供，它不加速也不代下载
+- **「导出清单包」** 只打包本机已有数据：优先本机真实安装的 `appmanifest` / `depotcache` / `config.vdf` depot key，缺失回退现有入库 lua；不会联网补全，缺失项会写入 `package.json` 并在 Steam 内导出完成提示中提示；点「打开文件夹」定位到 zip
 - `store_accel` 只处理商店 / 社区 / 创意工坊网页流量，不代理下载、游戏、P2P 与票据
 - 生态能力按配置启用：`presence` 默认 `spacewar`，`cloud` 默认开（`mode = "steam760"`），`family_share` / `inject` 默认关闭；缺配置、缺 pattern 时降级为原生行为
 - 云存档 `steam760` 写入当前账号 AppID 760 云存储（与截图共用配额，需 Steam 运行并已登录），冲突处理、待同步重试与启动前恢复由 Steam 原生同步机制负责；`local` 仅提供本地仓库 + 回环传输，不含多设备冲突 / 待同步操作日志 / 本地存档预恢复

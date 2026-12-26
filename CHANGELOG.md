@@ -7,6 +7,12 @@
 
 ### Added
 
+- **入库清单包导出/导入**: 库内任意 App 右键新增「导出清单包」, 输出
+  `steamtools/exports/<appid>_<游戏名>.zip` (规范化 lua + `manifests/*.manifest` +
+  `package.json`); 本机已安装且能读到真实 Steam 数据时优先提取 `appmanifest` /
+  `depotcache` / `config.vdf` 的真实 depot key, 缺失回退现有入库 lua; 导出完成后在
+  Steam 内弹出 UI 提示, 点「打开文件夹」在资源管理器定位到 zip; 配置页「脚本」
+  支持拖入/选择 `.zip` 清单包, 前端分块上传由宿主重组导入并复用 lua 导入后处理
 - **云存档 Steam 760 后端**: `[cloud] mode = "steam760"` 把规则内 app 的 Cloud.* 请求改写为
   AppID 760 并经 Steam 现有连接转发, 存档写入当前账号 760 云存储的 `fsl/<appId>/`,
   响应按 jobid 回写; 无需第三方 DLL 或网盘账号, 配额与 760 其他数据 (如截图) 共用;
