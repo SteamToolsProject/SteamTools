@@ -5,6 +5,24 @@
 
 ## [Unreleased]
 
+### Added
+
+- **云存档 Steam 760 后端**: `[cloud] mode = "steam760"` 把规则内 app 的 Cloud.* 请求改写为
+  AppID 760 并经 Steam 现有连接转发, 存档写入当前账号 760 云存储的 `fsl/<appId>/`,
+  响应按 jobid 回写; 无需第三方 DLL 或网盘账号, 配额与 760 其他数据 (如截图) 共用;
+  冲突处理、待同步重试与启动前恢复由 Steam 原生同步机制负责
+
+### Changed
+
+- **云存档默认开启**: `[cloud] enabled` 默认 `true`, 缺省后端 `steam760` (不写 `[cloud]`
+  或只写 `mode` 也生效); 面板初始 snapshot 同步默认值
+
+### Removed
+
+- **云存档外部 DLL 宿主**: 移除 `cloud_redirect.dll` 加载与 `cloud.library` 配置;
+  `mode = "external"` / `"native"` 分别按 `"steam760"` / `"local"` 兼容,
+  `local` 保留原本地仓库 + 回环 HTTP 后端
+
 ## [v0.3.4] - 2026-12-25
 
 ### Fixed

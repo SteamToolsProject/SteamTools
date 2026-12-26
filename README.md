@@ -85,10 +85,10 @@
 
 ### 云存档 `[cloud]`
 
-- `[cloud] enabled = false`（默认关闭）；`mode = "external" | "native"`
-- `external`：加载 `cloud_redirect.dll`（`library` 可绝对路径或相对 Steam 根目录），接管配置 app 的 Cloud.* 请求
-- `native`：内置本地仓库 + `127.0.0.1` 回环 HTTP，本地应答 Cloud.* 请求（changelist、上传批次、上传 / 提交、下载、删除、配额）；存档存在 `<root>/<account>/<app>/`（文本 manifest + 内容寻址 blob，默认根目录 `steamtools/cloud`）
-- 仅拦截规则内（入库）app；暂不支持多设备冲突解决、待同步操作日志、本地存档预恢复与远端对象存储 provider
+- `[cloud] enabled = true`（默认开启）；`mode = "steam760" | "local"`
+- `steam760`：把规则内 app 的 Cloud.* 请求改写为 AppID 760 并经 Steam 现有连接转发，存档写入当前账号 760 云存储的 `fsl/<appId>/`，响应按 jobid 回写；无需第三方 DLL 或网盘账号，需 Steam 运行并已登录，配额与 760 其他数据（如截图）共用；冲突处理、待同步重试与启动前恢复由 Steam 原生同步机制负责
+- `local`：内置本地仓库 + `127.0.0.1` 回环 HTTP，本地应答 Cloud.* 请求（changelist、上传批次、上传 / 提交、下载、删除、配额）；存档存在 `<root>/<account>/<app>/`（文本 manifest + 内容寻址 blob，默认根目录 `steamtools/cloud`）；不含多设备冲突 / 待同步操作日志 / 本地存档预恢复
+- 仅拦截规则内（入库）app；旧配置 `mode = "native"` / `"external"` 分别按 `local` / `steam760` 兼容
 
 ### 游戏进程注入 `[inject]`
 
@@ -148,7 +148,7 @@
 
 ## 配置（可选）
 
-`steamtools.toml` 放在 Steam 根目录（与 `steam.exe` 同级）。不创建则使用内置默认（`catalog_add` / `library_ux` / `config_ui` / `download_kit` / `lua_drop` 默认开，`store_accel`、`cloud`、`inject`、`family_share` 默认关）。文件被监视，改动热生效：
+`steamtools.toml` 放在 Steam 根目录（与 `steam.exe` 同级）。不创建则使用内置默认（`catalog_add` / `library_ux` / `config_ui` / `download_kit` / `lua_drop` 默认开，`store_accel`、`inject`、`family_share` 默认关；`cloud` 默认开，`mode = "steam760"`）。文件被监视，改动热生效：
 
 ```toml
 [tools.enabled]
@@ -193,10 +193,9 @@ appids = []               # 普通 AppID 列表, 例如 [1234567]
 enable_api = true         # 允许从外部 stats API 解析成就 SteamID; false = 只用 setStat / 预设回退
 
 [cloud]
-enabled = false           # 接管配置 app 的 Cloud.* 请求
-mode = "external"         # external: 加载 cloud_redirect.dll; native: 内置本地仓库 + 回环 HTTP
-library = "cloud_redirect.dll"   # external 模式: 绝对路径或相对 Steam 根目录
-root = ""                 # native 模式仓库根目录; 留空用 Steam 根下 steamtools/cloud
+enabled = true            # 接管配置 app 的 Cloud.* 请求（默认开）
+mode = "steam760"         # steam760: 写入 AppID 760 云存储; local: 本地仓库 + 回环 HTTP
+root = ""                 # local 模式仓库根目录; 留空用 Steam 根下 steamtools/cloud
 
 [inject]
 enabled = false           # 对已识别的游戏进程注入 DLL (每进程一次)
@@ -258,8 +257,8 @@ dwmapi.dll / xinput1_4.dll        # 纯 Rust 加载器 → LoadLibrary(stbase.dl
 
 - **「添加入库」= 把清单与下载数据写入 SteamTools 管理并落盘**，能否下载取决于下载数据是否齐全：数据齐全时可在 Steam 库中下载；缺 Depot 密钥/访问令牌时暂时无法下载，可在库中右键该游戏「刷新清单」重试。下载数据由默认开启的独立能力 `download_kit` 提供，它不加速也不代下载
 - `store_accel` 只处理商店 / 社区 / 创意工坊网页流量，不代理下载、游戏、P2P 与票据
-- 生态能力按配置启用：`presence` 默认 `spacewar`，`family_share` / `cloud` / `inject` 默认关闭；缺配置、缺外部 DLL、缺 pattern 时降级为原生行为
-- 云存档 `native` 仅提供本地仓库 + 回环传输，不支持多设备冲突解决、待同步操作日志与本地存档预恢复；`external` 需自备 `cloud_redirect.dll`
+- 生态能力按配置启用：`presence` 默认 `spacewar`，`cloud` 默认开（`mode = "steam760"`），`family_share` / `inject` 默认关闭；缺配置、缺 pattern 时降级为原生行为
+- 云存档 `steam760` 写入当前账号 AppID 760 云存储（与截图共用配额，需 Steam 运行并已登录），冲突处理、待同步重试与启动前恢复由 Steam 原生同步机制负责；`local` 仅提供本地仓库 + 回环传输，不含多设备冲突 / 待同步操作日志 / 本地存档预恢复
 - `inject` 仅对 Steam pipe 识别到的游戏进程生效，反作弊游戏请自行评估；`-onlinefix` / 票据 forge / Legacy CD Key 等仅用于兼容研究，不保证联机、DRM 或反作弊环境表现
 - 能力随 Steam 版本漂移：pattern 失效时对应能力单独降级，其余工具不受影响
 
@@ -280,6 +279,7 @@ dwmapi.dll / xinput1_4.dll        # 纯 Rust 加载器 → LoadLibrary(stbase.dl
 
 - [OpenSteamTool](https://github.com/OpenSteam001/OpenSteamTool) 与 [huanyuejue/OpenSteamTool](https://github.com/huanyuejue/OpenSteamTool)（GPL-3.0）— 能力划分与 Lua 配置生态参考，元数据、Cloud 重定向、注入、ticket、成就统计、好友播报 / 家庭共享、Legacy CD Key 等模块的协议与行为对照；本项目同采用 GPL-3.0-or-later，与上游许可证兼容，相关实现以 Rust 重写
 - [Steamcommunity 302](https://www.dogfight360.com/blog/18682/) — 商店及社区解锁思路
+- [CloudRedirect](https://github.com/huanyuejue/CloudRedirect)（MIT）— Steam 760 云存档改写的协议行为对照（760 命名空间、请求与响应改写），以 Rust 重写
 - [Feather Icons](https://feathericons.com/)（MIT）— logo 入库图标基础
 - 社区清单数据源（ManifestAutoUpdate、ManifestHub 等）— 仅作为公开数据源 URL 使用，未复制其代码
 - OpenList（AGPL-3.0）— 云存档同步仅参考其公开驱动流程，未复制其源码
