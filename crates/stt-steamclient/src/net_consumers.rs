@@ -36,5 +36,8 @@ pub(crate) fn rewrite_send_frame(opcode: u32, packet: &[u8]) -> SendRewrite {
 }
 
 pub(crate) fn rewrite_incoming_frame(packet: &[u8]) -> Option<Vec<u8>> {
+    if let Some(rewritten) = crate::cloud::handle_recv_frame(packet) {
+        return Some(rewritten);
+    }
     crate::stats::handle_recv_frame(packet)
 }

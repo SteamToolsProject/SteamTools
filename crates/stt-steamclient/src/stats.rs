@@ -21,7 +21,6 @@ use crate::wire::{decode_varint, parse_field, WireValue};
 
 const EMSG_CLIENT_GET_USER_STATS: u32 = 818;
 const EMSG_CLIENT_GET_USER_STATS_RESPONSE: u32 = 819;
-const EMSG_CLIENT_STORE_USER_STATS2: u32 = 5466;
 const ERESULT_OK: u64 = 1;
 const DEFAULT_STAT_STEAM_ID: u64 = 76561198028121353;
 const STATS_API_BASE: &str = "https://stats.luastools.xyz";
@@ -196,13 +195,6 @@ fn handle_send_frame_with(
     match frame.emsg {
         EMSG_SERVICE_METHOD_REQUEST => handle_service_send(frame, managed),
         EMSG_CLIENT_GET_USER_STATS => handle_client_get_user_stats_send(frame, managed),
-        EMSG_CLIENT_STORE_USER_STATS2 => {
-            let app_id = crate::presence::playing_app_id();
-            if app_id != 0 {
-                crate::cloud::notify_cloud_stats_stored(app_id);
-            }
-            SendRewrite::Passthrough
-        }
         _ => SendRewrite::Passthrough,
     }
 }
@@ -474,7 +466,7 @@ fn handle_progress_recv(frame: ProtoFrame<'_>, hdr: ServiceHeader<'_>) -> Option
         let Some(total) = stats_schema::achievement_total(&steam_root, app_id) else {
             continue;
         };
-        let unlocked = progress_unlocked(app_id, total);
+        let unlocked = total;
         let entry = build_progress_entry(app_id, unlocked, total, now);
         if let Some(existing) = entries.iter_mut().find(|(id, _)| *id == app_id) {
             existing.1 = entry;
@@ -495,24 +487,6 @@ fn handle_progress_recv(frame: ProtoFrame<'_>, hdr: ServiceHeader<'_>) -> Option
     }
     let new_header = replace_varint_field(frame.header, 13, ERESULT_OK)?;
     build_proto_frame(frame.emsg, &new_header, &body)
-}
-
-fn progress_unlocked(app_id: AppId, total: u32) -> u32 {
-    if crate::cloud::is_cloud_active() {
-        let blocks = crate::cloud::cloud_get_achievements(app_id);
-        if !blocks.is_empty() {
-            let mut count = 0u32;
-            for block in blocks {
-                let mut bits = block.bits;
-                while bits != 0 {
-                    count += bits & 1;
-                    bits >>= 1;
-                }
-            }
-            return count.min(total);
-        }
-    }
-    total
 }
 
 fn build_progress_entry(app_id: AppId, unlocked: u32, total: u32, now: u32) -> Vec<u8> {
@@ -724,27 +698,8 @@ fn handle_client_get_user_stats_recv(
     let mut body = remove_field(frame.body, 5)?;
     body = remove_field(&body, 6)?;
     body = replace_varint_field(&body, 2, ERESULT_OK)?;
-    let blocks = crate::cloud::cloud_get_achievements(app_id);
-    if !blocks.is_empty() {
-        let mut crc = 0u32;
-        for block in &blocks {
-            let mut stat = Vec::new();
-            write_varint_field(1, u64::from(block.stat_id), &mut stat);
-            write_varint_field(2, u64::from(block.bits), &mut stat);
-            write_bytes_field(5, &stat, &mut body);
-            let mut ach = Vec::new();
-            write_varint_field(1, u64::from(block.stat_id), &mut ach);
-            for time in block.unlock_times {
-                write_fixed32_field(2, time, &mut ach);
-            }
-            write_bytes_field(6, &ach, &mut body);
-            crc ^= block.bits ^ block.stat_id;
-        }
-        body = replace_varint_field(&body, 3, u64::from(crc))?;
-    }
     emit_log(&format!(
-        "stats_client_get_user_stats_response app={app_id} cr_blocks={}",
-        blocks.len()
+        "stats_client_get_user_stats_response app={app_id}"
     ));
     build_proto_frame(frame.emsg, frame.header, &body)
 }

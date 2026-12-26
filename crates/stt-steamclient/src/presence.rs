@@ -236,12 +236,6 @@ fn handle_games_played_send(packet: &[u8], frame: ProtoFrame<'_>) -> PresenceRew
         crate::cloud::set_cloud_account_id((steam_id & 0xFFFF_FFFF) as u32);
     }
     if old_tracked != new_tracked {
-        if old_tracked != 0 {
-            crate::cloud::notify_cloud_app_running(old_tracked, false);
-        }
-        if new_tracked != 0 {
-            crate::cloud::notify_cloud_app_running(new_tracked, true);
-        }
         emit_log(&format!(
             "presence_tracking app={new_tracked} previous={old_tracked}"
         ));
@@ -405,14 +399,6 @@ fn schedule_inject(app_id: AppId, game_name: Option<String>) {
 
 pub(crate) fn log_inject_delivered(bytes: usize) {
     emit_log(&format!("presence_inject_delivered bytes={bytes}"));
-}
-
-/// 当前跟踪中的假入库游戏 AppID; 未跟踪返回 0.
-pub(crate) fn playing_app_id() -> AppId {
-    presence_runtime()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .playing_app_id
 }
 
 /// 处理入站帧: 缓存自身 PersonaState 模板, 跟踪中的游戏存在时回写游戏字段;

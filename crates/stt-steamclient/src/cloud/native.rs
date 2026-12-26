@@ -1,7 +1,7 @@
-//! 原生内置云存档: Cloud.* RPC 本地应答 + 本地文件夹仓库.
+//! 本地仓库云存档: Cloud.* RPC 本地应答 + 本地文件夹仓库.
 //!
-//! 仅在 `[cloud] mode = "native"` 且启用时激活; 存档存放在本地 root 下,
-//! 文件传输走回环 HTTP, 不依赖外部 DLL.
+//! 仅在 `[cloud] mode = "local"` 且启用时激活; 存档存放在本地 root 下,
+//! 文件传输走回环 HTTP.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};

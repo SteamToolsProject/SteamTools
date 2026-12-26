@@ -38,10 +38,7 @@ mod token;
 mod verified;
 mod wire;
 
-pub use cloud::{
-    cloud_get_achievements, configure_cloud, is_cloud_active, notify_cloud_app_running,
-    notify_cloud_stats_stored, set_cloud_account_id, sync_cloud_apps, AchievementBlock,
-};
+pub use cloud::{configure_cloud, is_cloud_active, set_cloud_account_id, sync_cloud_apps};
 pub use denuvo::{DenuvoAuthStage, DenuvoAuthState, END_DENUVO_VERIFICATION_HANDSHAKE};
 pub use download::{
     plan_download_kit, DownloadCapability, DownloadCapabilityReport, DownloadCapabilityStatus,
