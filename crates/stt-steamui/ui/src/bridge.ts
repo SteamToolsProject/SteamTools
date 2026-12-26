@@ -25,7 +25,6 @@ export interface ConfigSnapshot {
   cloud_enabled: boolean;
   cloud_mode: string;
   cloud_modes: string[];
-  cloud_library: string;
   cloud_root: string;
   inject_enabled: boolean;
   inject_library_x64: string;
@@ -55,7 +54,6 @@ export type ConfigIntent =
   | { kind: "set_stats_enable_api"; on: boolean }
   | { kind: "set_cloud_enabled"; on: boolean }
   | { kind: "set_cloud_mode"; value: string }
-  | { kind: "set_cloud_library"; value: string }
   | { kind: "set_cloud_root"; value: string }
   | { kind: "set_inject_enabled"; on: boolean }
   | { kind: "set_inject_library_x64"; value: string }
@@ -99,10 +97,9 @@ export const EMPTY_SNAPSHOT: ConfigSnapshot = {
   ipc_forge_mode: "forge",
   ipc_forge_modes: [],
   stats_enable_api: true,
-  cloud_enabled: false,
-  cloud_mode: "external",
+  cloud_enabled: true,
+  cloud_mode: "steam760",
   cloud_modes: [],
-  cloud_library: "cloud_redirect.dll",
   cloud_root: "",
   inject_enabled: false,
   inject_library_x64: "",

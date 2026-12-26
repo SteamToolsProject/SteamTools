@@ -785,7 +785,6 @@ fn parse_one(item: &Value) -> Option<ConfigIntent> {
             Some(ConfigIntent::set_cloud_enabled(on))
         }
         "set_cloud_mode" => ConfigIntent::set_cloud_mode(value),
-        "set_cloud_library" => ConfigIntent::set_cloud_library(value),
         "set_cloud_root" => ConfigIntent::set_cloud_root(value),
         "set_inject_enabled" => {
             let on = item.get("on")?.as_bool()?;
@@ -984,8 +983,7 @@ mod tests {
         let tick = parse_panel_tick(&json!({"q":[
             {"kind":"set_stats_enable_api","on":false},
             {"kind":"set_cloud_enabled","on":true},
-            {"kind":"set_cloud_mode","value":"native"},
-            {"kind":"set_cloud_library","value":"cr/cloud_redirect.dll"},
+            {"kind":"set_cloud_mode","value":"local"},
             {"kind":"set_cloud_root","value":"steamtools/saves"},
             {"kind":"set_inject_enabled","on":true},
             {"kind":"set_inject_library_x64","value":"mods/x64.dll"},
@@ -996,8 +994,7 @@ mod tests {
             vec![
                 ConfigIntent::SetStatsEnableApi(false),
                 ConfigIntent::SetCloudEnabled(true),
-                ConfigIntent::SetCloudMode("native".into()),
-                ConfigIntent::SetCloudLibrary("cr/cloud_redirect.dll".into()),
+                ConfigIntent::SetCloudMode("local".into()),
                 ConfigIntent::SetCloudRoot("steamtools/saves".into()),
                 ConfigIntent::SetInjectEnabled(true),
                 ConfigIntent::SetInjectLibraryX64("mods/x64.dll".into()),
@@ -1005,9 +1002,11 @@ mod tests {
             ]
         );
         assert_eq!(tick.dropped, 0);
-        let bad = parse_panel_tick(&json!({"q":[{"kind":"set_cloud_library","value":""}]}));
-        assert!(bad.intents.is_empty());
-        assert_eq!(bad.dropped, 1);
+        let bad_legacy = parse_panel_tick(
+            &json!({"q":[{"kind":"set_cloud_library","value":"cr/cloud_redirect.dll"}]}),
+        );
+        assert!(bad_legacy.intents.is_empty());
+        assert_eq!(bad_legacy.dropped, 1);
         let bad_mode = parse_panel_tick(&json!({"q":[{"kind":"set_cloud_mode","value":"ftp"}]}));
         assert_eq!(bad_mode.dropped, 1);
         // 空 root 表示恢复默认目录, 允许清空.
