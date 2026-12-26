@@ -36,7 +36,7 @@ pub struct HostConfig {
     /// 成就与统计.
     #[serde(default)]
     pub stats: StatsSection,
-    /// 云存档重定向 (外部 cloud_redirect.dll 或内置本地仓库).
+    /// 云存档重定向 (本地仓库或 Steam 760 云存储).
     #[serde(default)]
     pub cloud: CloudSection,
     /// 游戏进程库注入.
@@ -98,15 +98,13 @@ fn default_stats_enable_api() -> bool {
 /// 云存档重定向设置.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudSection {
-    #[serde(default)]
+    /// 是否接管规则内 app 的云存档; 默认开.
+    #[serde(default = "default_cloud_enabled")]
     pub enabled: bool,
-    /// 后端模式: `external` 加载外部 cloud_redirect.dll, `native` 用内置本地仓库.
+    /// 后端: `local` 本地仓库 + 回环 HTTP, `steam760` 走 760 云存储.
     #[serde(default = "default_cloud_mode")]
     pub mode: String,
-    /// 绝对路径或相对 Steam 根目录的 DLL 路径.
-    #[serde(default = "default_cloud_library")]
-    pub library: String,
-    /// native 模式仓库根目录; 空则用 Steam 根目录下 `steamtools/cloud`.
+    /// 本地仓库根目录; 空则用 Steam 根目录下 `steamtools/cloud`.
     #[serde(default)]
     pub root: String,
 }
@@ -114,36 +112,36 @@ pub struct CloudSection {
 impl Default for CloudSection {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: default_cloud_enabled(),
             mode: default_cloud_mode(),
-            library: default_cloud_library(),
             root: String::new(),
         }
     }
 }
 
-fn default_cloud_mode() -> String {
-    "external".into()
+fn default_cloud_enabled() -> bool {
+    true
 }
 
-fn default_cloud_library() -> String {
-    "cloud_redirect.dll".into()
+fn default_cloud_mode() -> String {
+    "steam760".into()
 }
 
 impl CloudSection {
-    pub fn is_native(&self) -> bool {
-        self.mode.trim().eq_ignore_ascii_case("native")
+    /// 归一化后端名; 兼容旧值 `native` -> local, `external` -> steam760.
+    pub fn normalized_mode(&self) -> &'static str {
+        match self.mode.trim().to_ascii_lowercase().as_str() {
+            "steam760" | "external" => "steam760",
+            _ => "local",
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
-        let mode = self.mode.trim();
-        if !mode.eq_ignore_ascii_case("external") && !mode.eq_ignore_ascii_case("native") {
+        let mode = self.mode.trim().to_ascii_lowercase();
+        if !matches!(mode.as_str(), "local" | "native" | "steam760" | "external") {
             return Err(ConfigError::Invalid(
-                "cloud.mode must be external or native".into(),
+                "cloud.mode must be local or steam760".into(),
             ));
-        }
-        if !self.is_native() && (self.enabled || !self.library.trim().is_empty()) {
-            validate_library_path("cloud.library", &self.library)?;
         }
         if !self.root.trim().is_empty() {
             validate_library_path("cloud.root", &self.root)?;
@@ -837,7 +835,6 @@ paths = ["D:/extra/lua"]
             "[presence]\ndisplay = \"spacewar\"",
             "[family_share]\nenabled = false",
             "[inject]\nenabled = false",
-            "[cloud]\nenabled = false",
             "[remote]\norder = \"gh-proxy-first\"",
         ];
         for section in sections {
@@ -1016,10 +1013,12 @@ timeout_recv_ms = 2000
     fn stats_cloud_inject_defaults() {
         let parsed = HostConfig::parse_str("").unwrap();
         assert!(parsed.stats.enable_api);
-        assert!(!parsed.cloud.enabled);
-        assert_eq!(parsed.cloud.mode, "external");
-        assert_eq!(parsed.cloud.library, "cloud_redirect.dll");
+        assert!(parsed.cloud.enabled);
+        assert_eq!(parsed.cloud.mode, "steam760");
         assert!(parsed.cloud.root.is_empty());
+        // 只写 mode 时 enabled 仍走默认开的 serde default.
+        let mode_only = HostConfig::parse_str("[cloud]\nmode = \"local\"\n").unwrap();
+        assert!(mode_only.cloud.enabled);
         assert!(!parsed.inject.enabled);
         assert!(parsed.inject.library_x64.is_empty());
         assert!(parsed.inject.library_x86.is_empty());
@@ -1028,41 +1027,43 @@ timeout_recv_ms = 2000
     #[test]
     fn stats_cloud_inject_parse_values() {
         let parsed = HostConfig::parse_str(
-            "[stats]\nenable_api = false\n\n[cloud]\nenabled = true\nlibrary = \"cr/cloud_redirect.dll\"\n\n[inject]\nenabled = true\nlibrary_x64 = \"mods/x64.dll\"\nlibrary_x86 = \"mods/x86.dll\"\n",
+            "[stats]\nenable_api = false\n\n[cloud]\nenabled = false\nmode = \"local\"\n\n[inject]\nenabled = true\nlibrary_x64 = \"mods/x64.dll\"\nlibrary_x86 = \"mods/x86.dll\"\n",
         )
         .unwrap();
         assert!(!parsed.stats.enable_api);
-        assert!(parsed.cloud.enabled);
-        assert_eq!(parsed.cloud.mode, "external");
-        assert_eq!(parsed.cloud.library, "cr/cloud_redirect.dll");
+        assert!(!parsed.cloud.enabled);
+        assert_eq!(parsed.cloud.normalized_mode(), "local");
         assert!(parsed.inject.enabled);
         assert_eq!(parsed.inject.library_x64, "mods/x64.dll");
         assert_eq!(parsed.inject.library_x86, "mods/x86.dll");
     }
 
     #[test]
-    fn cloud_native_mode_parses_with_root() {
+    fn cloud_modes_and_legacy_aliases_parse_with_root() {
         let parsed = HostConfig::parse_str(
-            "[cloud]\nenabled = true\nmode = \"native\"\nroot = \"steamtools/saves\"\n",
+            "[cloud]\nenabled = true\nmode = \"local\"\nroot = \"steamtools/saves\"\n",
         )
         .unwrap();
         assert!(parsed.cloud.enabled);
-        assert!(parsed.cloud.is_native());
+        assert_eq!(parsed.cloud.normalized_mode(), "local");
         assert_eq!(parsed.cloud.root, "steamtools/saves");
-        // native 模式不依赖 DLL 路径, 允许空 library.
-        let parsed = HostConfig::parse_str("[cloud]\nmode = \"native\"\nlibrary = \"\"\n").unwrap();
-        assert!(parsed.cloud.is_native());
-        assert!(parsed.cloud.library.is_empty());
+
+        // 旧 mode 值兼容: native -> local, external -> steam760; 旧 library 键被忽略.
+        let legacy = HostConfig::parse_str(
+            "[cloud]\nenabled = true\nmode = \"native\"\nlibrary = \"cloud_redirect.dll\"\n",
+        )
+        .unwrap();
+        assert_eq!(legacy.cloud.normalized_mode(), "local");
+        let legacy = HostConfig::parse_str("[cloud]\nmode = \"external\"\n").unwrap();
+        assert_eq!(legacy.cloud.normalized_mode(), "steam760");
+        let parsed = HostConfig::parse_str("[cloud]\nmode = \"steam760\"\n").unwrap();
+        assert_eq!(parsed.cloud.normalized_mode(), "steam760");
     }
 
     #[test]
     fn cloud_and_inject_reject_bad_paths() {
-        assert!(HostConfig::parse_str("[cloud]\nenabled = true\nlibrary = \"\"\n").is_err());
-        assert!(
-            HostConfig::parse_str("[cloud]\nenabled = true\nlibrary = \"a\\u0000b\"\n").is_err()
-        );
         assert!(HostConfig::parse_str("[cloud]\nmode = \"ftp\"\n").is_err());
-        assert!(HostConfig::parse_str("[cloud]\nmode = \"native\"\nroot = \"a\\nb\"\n").is_err());
+        assert!(HostConfig::parse_str("[cloud]\nmode = \"local\"\nroot = \"a\\nb\"\n").is_err());
         assert!(HostConfig::parse_str("[inject]\nenabled = true\n").is_err());
         assert!(
             HostConfig::parse_str("[inject]\nenabled = true\nlibrary_x64 = \"a\\nb\"\n").is_err()

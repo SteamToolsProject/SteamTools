@@ -25,7 +25,7 @@ pub const MANIFEST_SOURCES: &[&str] = &[
 pub const IPC_FORGE_MODES: &[&str] = &["off", "record", "forge"];
 
 /// 允许的云存档后端模式.
-pub const CLOUD_MODES: &[&str] = &["external", "native"];
+pub const CLOUD_MODES: &[&str] = &["local", "steam760"];
 
 pub const CATALOG_MODES: &[&str] = &["disabled", "custom_http", "lua", "community", "mock"];
 
@@ -50,7 +50,6 @@ pub enum ConfigIntent {
     SetStatsEnableApi(bool),
     SetCloudEnabled(bool),
     SetCloudMode(String),
-    SetCloudLibrary(String),
     SetCloudRoot(String),
     SetInjectEnabled(bool),
     SetInjectLibraryX64(String),
@@ -123,10 +122,6 @@ impl ConfigIntent {
         CLOUD_MODES
             .contains(&mode)
             .then(|| Self::SetCloudMode(mode.to_owned()))
-    }
-
-    pub fn set_cloud_library(path: &str) -> Option<Self> {
-        sane_path(path).map(Self::SetCloudLibrary)
     }
 
     pub fn set_cloud_root(path: &str) -> Option<Self> {
@@ -249,11 +244,6 @@ impl ConfigIntent {
                 host.cloud.mode = mode.clone();
                 host.cloud.validate()?;
                 Ok(format!("cloud.mode={mode}"))
-            }
-            Self::SetCloudLibrary(path) => {
-                host.cloud.library = path.clone();
-                host.cloud.validate()?;
-                Ok("cloud.library 已更新".into())
             }
             Self::SetCloudRoot(path) => {
                 host.cloud.root = path.clone();
@@ -398,10 +388,6 @@ pub fn save_host_change(
         ConfigIntent::SetCloudMode(mode) => {
             let table = table_at(&mut doc, &["cloud"])?;
             table["mode"] = toml_edit::value(mode.as_str());
-        }
-        ConfigIntent::SetCloudLibrary(path) => {
-            let table = table_at(&mut doc, &["cloud"])?;
-            table["library"] = toml_edit::value(path.as_str());
         }
         ConfigIntent::SetCloudRoot(path) => {
             let table = table_at(&mut doc, &["cloud"])?;
