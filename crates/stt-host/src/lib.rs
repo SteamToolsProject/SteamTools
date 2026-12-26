@@ -136,8 +136,7 @@ fn sync_configured_from_state(state: &ConfigState, steam_root: &Path) {
     stt_steamclient::sync_cloud_apps(ids.iter().copied());
     stt_steamclient::configure_cloud(
         host.cloud.enabled,
-        &host.cloud.mode,
-        &host.cloud.library,
+        host.cloud.normalized_mode(),
         &host.cloud.root,
         steam_root,
     );
