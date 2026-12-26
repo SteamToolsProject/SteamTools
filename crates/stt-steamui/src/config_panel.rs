@@ -3,6 +3,8 @@
 use serde_json::Value;
 use stt_config::{ConfigIntent, ConfigSnapshot};
 
+use crate::ui_notice::UiNotice;
+
 /// 一次 tick 最多认这么多条意图; 页面刷再多也没用.
 const MAX_INTENTS: usize = 16;
 
@@ -155,7 +157,7 @@ pub const NAV_TICK_JS: &str = r##"
 })()
 "##;
 
-/// 记录受管 app 右键, 放行原菜单. 认 app 靠胶囊图 URL.
+/// 记录库内任意 app 右键, 放行原菜单. 认 app 靠胶囊图 URL.
 pub const LIBRARY_MENU_JS: &str = r##"
 (function(){
   if(window.__SteamToolsMenuHandler) return "already";
@@ -171,10 +173,8 @@ pub const LIBRARY_MENU_JS: &str = r##"
     return 0;
   }
   function onContextMenu(ev){
-    var managed=window.__SteamToolsManaged||[];
-    if(!managed.length) return;
     var id=appIdOf(ev.target);
-    if(!id || managed.indexOf(id)<0) return;
+    if(!id) return;
     var seq=(window.__SteamToolsMenuSeq||0)+1;
     window.__SteamToolsMenuSeq=seq;
     window.__SteamToolsMenuContext={app_id:id,seq:seq,x:ev.clientX,y:ev.clientY};
@@ -186,8 +186,18 @@ pub const LIBRARY_MENU_JS: &str = r##"
 "##;
 
 /// 在 Steam 已生成的菜单底部追加操作. 找不到原生菜单项时不改 DOM.
-pub fn library_menu_inject_js(app_id: u32, point: Option<(i32, i32)>) -> String {
+pub fn library_menu_inject_js(app_id: u32, managed: bool, point: Option<(i32, i32)>) -> String {
     let point = point.map_or_else(|| "null".to_owned(), |(x, y)| format!("{{x:{x},y:{y}}}"));
+    let refresh = if managed {
+        "add(\"刷新清单\",\"refresh_app\");\n  "
+    } else {
+        ""
+    };
+    let remove = if managed {
+        "add(\"移除入库\",\"remove_app\");\n  "
+    } else {
+        ""
+    };
     format!(
         r##"(function(){{
   var d=document,b=d.body,out={{s:"skip",w:window.innerWidth,h:window.innerHeight}},point={point};
@@ -263,9 +273,8 @@ pub fn library_menu_inject_js(app_id: u32, point: Option<(i32, i32)>) -> String 
   if(sep.removeAttribute)sep.removeAttribute("id");
   sep.setAttribute("data-stt-menu-group","1");
   parent.appendChild(sep);
-  add("刷新清单","refresh_app");
-  add("移除入库","remove_app");
-  fitPopup(popupRoot(parent));
+  {refresh}add("导出清单包","export_package");
+  {remove}fitPopup(popupRoot(parent));
   out.s="injected";out.app_id={app_id};out.native_items=items.length;
   return out;
 }})()"##
@@ -371,6 +380,12 @@ pub trait PanelBridge {
     fn on_intents(&mut self, intents: &[ConfigIntent]);
     /// 认不出导航行时的候选样本, 供勘察.
     fn on_recon(&mut self, sample: &str);
+    /// 待显示的 Steam 内 UI 提示.
+    fn pending_notice(&mut self) -> Option<UiNotice> {
+        None
+    }
+    /// 提示已在页面上弹出来.
+    fn on_notice_shown(&mut self, _app_id: u32) {}
 }
 
 /// 跨轮次记住的东西: 同一份快照不重复推.
@@ -557,6 +572,17 @@ pub(crate) fn panel_step(
         bridge.on_recon(sample);
     }
     state.note_view(key, role.hosts_entry, tick.showing);
+    // 提示只在当前可见的视图弹一次, 不在每个窗口各画一份.
+    if tick.showing && state.owner() == Some(key) {
+        if let Some(notice) = bridge.pending_notice() {
+            let js = crate::ui_notice::export_done_notice_js(&notice);
+            if let Ok(value) = target.eval("ui_notice", &js) {
+                if value.as_str() == Some("shown") {
+                    bridge.on_notice_shown(notice.app_id);
+                }
+            }
+        }
+    }
     // 右键菜单只装外壳, 受管列表没变不重推.
     if role.hosts_entry && tick.mounted() {
         if !tick.menu_armed {
@@ -797,6 +823,17 @@ fn parse_one(item: &Value) -> Option<ConfigIntent> {
         "refresh_app" => ConfigIntent::refresh_app(app_id(item)?),
         "complete_dlc" => ConfigIntent::complete_dlc(app_id(item)?),
         "remove_app" => ConfigIntent::remove_app(app_id(item)?),
+        "export_package" => ConfigIntent::export_package(app_id(item)?),
+        "open_export_folder" => ConfigIntent::open_export_folder(app_id(item)?),
+        "import_package_chunk" => {
+            let upload_id = item.get("upload_id")?.as_str()?;
+            let name = item.get("name")?.as_str()?;
+            let index = u32::try_from(item.get("index")?.as_u64()?).ok()?;
+            let total = u32::try_from(item.get("total")?.as_u64()?).ok()?;
+            let total_bytes = item.get("total_bytes")?.as_u64()?;
+            let data = item.get("data")?.as_str()?;
+            ConfigIntent::import_package_chunk(upload_id, name, index, total, total_bytes, data)
+        }
         "import_lua" => {
             let arr = item.get("files")?.as_array()?;
             let mut files = Vec::with_capacity(arr.len());
@@ -841,6 +878,11 @@ pub(crate) fn parse_library_menu_drain(value: &Value, app_id: u32) -> LibraryMen
             }
             Some("remove_app") => {
                 if let Some(intent) = ConfigIntent::remove_app(app_id) {
+                    intents.push(intent);
+                }
+            }
+            Some("export_package") => {
+                if let Some(intent) = ConfigIntent::export_package(app_id) {
                     intents.push(intent);
                 }
             }
@@ -1233,6 +1275,10 @@ mod tests {
                 self.seen.push("menu_off");
                 return Ok(json!("off"));
             }
+            if js.contains("stt-export-notice") {
+                self.seen.push("notice");
+                return Ok(json!("shown"));
+            }
             if js.starts_with("window.__SteamToolsManaged=") {
                 self.seen.push("managed");
                 return Ok(Value::Null);
@@ -1249,6 +1295,8 @@ mod tests {
         note: String,
         got: Vec<ConfigIntent>,
         recon: Vec<String>,
+        notice: Option<UiNotice>,
+        shown_notice: Option<u32>,
     }
 
     impl PanelBridge for FakeHost {
@@ -1272,6 +1320,15 @@ mod tests {
         }
         fn on_recon(&mut self, sample: &str) {
             self.recon.push(sample.to_owned());
+        }
+        fn pending_notice(&mut self) -> Option<UiNotice> {
+            self.notice.clone()
+        }
+        fn on_notice_shown(&mut self, app_id: u32) {
+            self.shown_notice = Some(app_id);
+            if self.notice.as_ref().is_some_and(|n| n.app_id == app_id) {
+                self.notice = None;
+            }
         }
     }
 
@@ -1456,10 +1513,11 @@ mod tests {
         assert!(!out.opened, "面板画进了 1x1 的视图");
     }
 
-    /// 受管库项也不该吃掉 Steam 原菜单, 只记录给 popup target 的上下文.
+    /// 库右键对任意 app 都记录, 仍不吃掉 Steam 原菜单.
     #[test]
     fn the_library_menu_preserves_steams_default_action() {
-        assert!(LIBRARY_MENU_JS.contains("managed.indexOf(id)<0) return"));
+        assert!(!LIBRARY_MENU_JS.contains("managed.indexOf(id)<0"));
+        assert!(LIBRARY_MENU_JS.contains("var id=appIdOf(ev.target)"));
         assert!(!LIBRARY_MENU_JS.contains("preventDefault"));
         assert!(LIBRARY_MENU_JS.contains("__SteamToolsMenuContext"));
         // 认 app 靠图片路径, 不靠混淆的类名.
@@ -1468,7 +1526,7 @@ mod tests {
 
     #[test]
     fn native_menu_actions_stay_on_the_active_target_until_the_host_drains_them() {
-        let js = library_menu_inject_js(42, None);
+        let js = library_menu_inject_js(42, true, None);
 
         assert!(js.contains("[role=\"menuitem\"]"));
         assert!(js.contains("sample.cloneNode(false)"));
@@ -1481,8 +1539,14 @@ mod tests {
         assert!(!LIBRARY_MENU_DRAIN_JS.contains("KeyboardEvent"));
         assert!(LIBRARY_MENU_DRAIN_JS.contains("return {q:q,alive:alive}"));
         assert!(js.contains("刷新清单"));
+        assert!(js.contains("导出清单包"));
         assert!(js.contains("移除入库"));
         assert!(!js.contains("打开 SteamTools"));
+
+        let export_only = library_menu_inject_js(42, false, None);
+        assert!(export_only.contains("导出清单包"));
+        assert!(!export_only.contains("刷新清单"));
+        assert!(!export_only.contains("移除入库"));
     }
 
     #[test]
@@ -1491,6 +1555,7 @@ mod tests {
             "alive": true,
             "q": [
                 {"kind": "refresh_app", "app_id": 999},
+                {"kind": "export_package"},
                 {"kind": "remove_app"},
                 {"kind": "open_tools"},
                 {"kind": "unknown"}
@@ -1501,7 +1566,11 @@ mod tests {
 
         assert_eq!(
             drain.intents,
-            vec![ConfigIntent::RefreshApp(42), ConfigIntent::RemoveApp(42)]
+            vec![
+                ConfigIntent::RefreshApp(42),
+                ConfigIntent::ExportPackage(42),
+                ConfigIntent::RemoveApp(42)
+            ]
         );
         assert!(drain.open_tools);
         assert!(drain.alive);
@@ -1567,16 +1636,36 @@ mod tests {
         let tick = parse_panel_tick(&json!({"q":[
             {"kind":"refresh_app","app_id":730},
             {"kind":"complete_dlc","app_id":440},
-            {"kind":"remove_app","app_id":440}
+            {"kind":"remove_app","app_id":440},
+            {"kind":"export_package","app_id":730},
+            {"kind":"open_export_folder","app_id":730}
         ]}));
         assert_eq!(
             tick.intents,
             vec![
                 ConfigIntent::RefreshApp(730),
                 ConfigIntent::CompleteDlc(440),
-                ConfigIntent::RemoveApp(440)
+                ConfigIntent::RemoveApp(440),
+                ConfigIntent::ExportPackage(730),
+                ConfigIntent::OpenExportFolder(730)
             ]
         );
+    }
+
+    #[test]
+    fn package_chunk_intent_is_parsed() {
+        let tick = parse_panel_tick(&json!({"q":[
+            {"kind":"import_package_chunk","upload_id":"u1","name":"dir/pack.zip","index":0,"total":2,"total_bytes":10,"data":"QUJD"}
+        ]}));
+        assert_eq!(
+            tick.intents,
+            vec![ConfigIntent::import_package_chunk("u1", "pack.zip", 0, 2, 10, "QUJD").unwrap()]
+        );
+        let bad = parse_panel_tick(&json!({"q":[
+            {"kind":"import_package_chunk","upload_id":"u1","name":"pack.txt","index":0,"total":1,"total_bytes":1,"data":"QQ=="}
+        ]}));
+        assert!(bad.intents.is_empty());
+        assert_eq!(bad.dropped, 1);
     }
 
     #[test]
@@ -1674,6 +1763,45 @@ mod tests {
             }]
         );
         assert_eq!(host.recon, vec!["DIV.foo kids=4"]);
+    }
+
+    #[test]
+    fn pending_notice_is_shown_once_in_a_visible_view() {
+        let mut page = FakePage::new(json!({"s":"already","want":false,"has":false}));
+        let mut host = FakeHost {
+            notice: Some(UiNotice {
+                app_id: 730,
+                title: "导出完成".into(),
+                headline: "Counter-Strike 2".into(),
+                subtitle: "清单包已保存 · 本机 Steam 数据".into(),
+                path: r#"E:\Steam\730.zip"#.into(),
+                meta: vec!["1 个 manifest".into()],
+                warning: String::new(),
+            }),
+            ..FakeHost::default()
+        };
+        let mut state = PanelState::default();
+        panel_step("t1", &mut page, &mut host, &mut state, role(true, false)).unwrap();
+        assert!(page.seen.contains(&"notice"));
+        assert_eq!(host.shown_notice, Some(730));
+        assert!(host.notice.is_none());
+
+        let mut hidden = FakePage::new(json!({"s":"already","want":false,"has":false,"vis":false}));
+        let mut host = FakeHost {
+            notice: Some(UiNotice {
+                app_id: 730,
+                title: "导出完成".into(),
+                headline: "Counter-Strike 2".into(),
+                subtitle: "清单包已保存 · 本机 Steam 数据".into(),
+                path: r#"E:\Steam\730.zip"#.into(),
+                meta: vec!["1 个 manifest".into()],
+                warning: String::new(),
+            }),
+            ..FakeHost::default()
+        };
+        panel_step("t2", &mut hidden, &mut host, &mut state, role(true, false)).unwrap();
+        assert!(!hidden.seen.contains(&"notice"));
+        assert!(host.notice.is_some());
     }
 
     #[test]

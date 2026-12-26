@@ -63,7 +63,10 @@ export type ConfigIntent =
   | { kind: "refresh_app"; app_id: number }
   | { kind: "complete_dlc"; app_id: number }
   | { kind: "remove_app"; app_id: number }
-  | { kind: "import_lua"; files: Array<{ name: string; body: string }> };
+  | { kind: "export_package"; app_id: number }
+  | { kind: "open_export_folder"; app_id: number }
+  | { kind: "import_lua"; files: Array<{ name: string; body: string }> }
+  | { kind: "import_package_chunk"; upload_id: string; name: string; index: number; total: number; total_bytes: number; data: string };
 
 declare global {
   interface Window {

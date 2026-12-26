@@ -920,12 +920,13 @@ fn poll_library_menu_cdp(
     else {
         return;
     };
+    let managed = bridge.managed_apps().contains(&app_id);
     if let Some(target) = targets.iter().find(|target| target.key == source_key) {
         let result =
             WsClient::connect(&target.ws, Duration::from_millis(1500)).and_then(|mut page| {
                 page.eval(
                     "library_menu_install",
-                    &library_menu_inject_js(app_id, point),
+                    &library_menu_inject_js(app_id, managed, point),
                 )
             });
         match result {
@@ -957,7 +958,7 @@ fn poll_library_menu_cdp(
             WsClient::connect(&target.ws, Duration::from_millis(1500)).and_then(|mut page| {
                 page.eval(
                     "library_menu_install",
-                    &library_menu_inject_js(app_id, None),
+                    &library_menu_inject_js(app_id, managed, None),
                 )
             });
         let value = match result {

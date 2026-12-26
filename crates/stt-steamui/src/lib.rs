@@ -9,6 +9,7 @@ mod library_detour;
 mod library_ux;
 mod store_debug;
 mod store_inject;
+mod ui_notice;
 
 pub use library_detour::{
     is_attached as library_detour_attached, library_addition_stats, library_detour_stats,
@@ -43,3 +44,4 @@ pub use store_debug::{
     rewrite_webhelper_cmdline, session_port_live, DebugChannel, LEGACY_CDP_PORT,
 };
 pub use store_inject::{app_id_from_store_path, STORE_INJECT_JS};
+pub use ui_notice::{export_done_notice_js, UiNotice};

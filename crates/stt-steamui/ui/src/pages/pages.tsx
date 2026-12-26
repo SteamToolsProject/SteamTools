@@ -179,6 +179,30 @@ async function readLuaFiles(fileList: FileList | File[]): Promise<Array<{ name: 
   return out;
 }
 
+const PACKAGE_CHUNK_BYTES = 512 * 1024;
+const PACKAGE_MAX_BYTES = 256 * 1024 * 1024;
+const PACKAGE_CHUNK_INTERVAL_MS = 700;
+
+async function readFileArrayBuffer(file: File): Promise<ArrayBuffer> {
+  if (typeof file.arrayBuffer === "function") return file.arrayBuffer();
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(reader.error || new Error("read failed"));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+function base64FromBytes(bytes: Uint8Array): string {
+  let binary = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    const part = bytes.subarray(i, Math.min(bytes.length, i + step));
+    binary += String.fromCharCode.apply(null, Array.from(part));
+  }
+  return btoa(binary);
+}
+
 /** CEF / 某些拖源只给 items 不给 files; 文件夹则走 webkit entry. */
 async function filesFromDataTransfer(dt: DataTransfer | null | undefined): Promise<File[]> {
   if (!dt) return [];
@@ -332,6 +356,49 @@ export function LuaPage({ snapshot }: { snapshot: ConfigSnapshot }) {
     setDraft("");
     emitIntent({ kind: "add_lua_path", value });
   };
+  const uploadPackage = async (file: File) => {
+    if (file.size <= 0) {
+      setImportBusy(false);
+      setLocalNote("清单包为空");
+      return;
+    }
+    if (file.size > PACKAGE_MAX_BYTES) {
+      setImportBusy(false);
+      setLocalNote("清单包过大 (最多 256 MB)");
+      return;
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = new Uint8Array(await readFileArrayBuffer(file));
+    } catch {
+      setImportBusy(false);
+      setLocalNote("读取清单包失败, 请重试");
+      return;
+    }
+    const total = Math.max(1, Math.ceil(bytes.length / PACKAGE_CHUNK_BYTES));
+    const uploadId = `pkg_${Date.now()}_${Math.floor(Math.random() * 1e9)}`;
+    for (let index = 0; index < total; index += 1) {
+      const chunk = bytes.subarray(
+        index * PACKAGE_CHUNK_BYTES,
+        Math.min(bytes.length, (index + 1) * PACKAGE_CHUNK_BYTES),
+      );
+      const data = base64FromBytes(chunk);
+      emitIntent({
+        kind: "import_package_chunk",
+        upload_id: uploadId,
+        name: file.name,
+        index,
+        total,
+        total_bytes: bytes.length,
+        data,
+      });
+      setLocalNote(`正在上传清单包 ${index + 1}/${total}…`);
+      if (index + 1 < total) {
+        await new Promise((resolve) => setTimeout(resolve, PACKAGE_CHUNK_INTERVAL_MS));
+      }
+    }
+    setLocalNote(`正在导入清单包 ${file.name}…`);
+  };
   const importFiles = async (list: FileList | File[] | null, source: "drop" | "picker") => {
     if (!dropEnabled) {
       setLocalNote("拖放导入已关闭, 请到「工具」页打开");
@@ -341,13 +408,24 @@ export function LuaPage({ snapshot }: { snapshot: ConfigSnapshot }) {
     setImportBusy(true);
     setLocalNote(source === "drop" ? "正在读取拖入的文件…" : "正在读取所选文件…");
     try {
-      const files = await readLuaFiles(list || []);
+      const all = Array.from(list || []);
+      const zips = all.filter((file) => /\.zip$/i.test(String(file.name || "")));
+      if (zips.length > 1) {
+        setImportBusy(false);
+        setLocalNote("一次只能导入一个清单包");
+        return;
+      }
+      if (zips.length === 1) {
+        await uploadPackage(zips[0]);
+        return;
+      }
+      const files = await readLuaFiles(all);
       if (!files.length) {
         setImportBusy(false);
         setLocalNote(
           source === "drop"
-            ? "没有识别到 .lua（可拖文件或文件夹；CEF 若仍禁止拖入请点「选择文件」）"
-            : "没有识别到 .lua 文件",
+            ? "没有识别到 .lua 或清单包 .zip（CEF 若仍禁止拖入请点「选择文件」）"
+            : "没有识别到 .lua 或 .zip 文件",
         );
         return;
       }
@@ -400,10 +478,10 @@ export function LuaPage({ snapshot }: { snapshot: ConfigSnapshot }) {
         })();
       }}
     >
-      <div className="stt-dropzone-title">{importBusy ? "正在导入…" : dropEnabled ? "拖入 .lua 文件 / 文件夹" : "拖放导入已关闭"}</div>
-      <div className="stt-dropzone-detail">{dropEnabled ? "可一次多个; 写入 config/lua 并热重载。若拖入被系统禁止, 请点「选择文件」" : "在「工具」页打开「拖放导入」后可用"}</div>
+      <div className="stt-dropzone-title">{importBusy ? "正在导入…" : dropEnabled ? "拖入 .lua 文件 / 清单包 .zip / 文件夹" : "拖放导入已关闭"}</div>
+      <div className="stt-dropzone-detail">{dropEnabled ? "可一次多个 lua; zip 清单包内含 lua 与 manifest; 写入 config/lua 与 depotcache 并热重载。若拖入被系统禁止, 请点「选择文件」" : "在「工具」页打开「拖放导入」后可用"}</div>
       {localNote ? <div className="stt-dropzone-local">{localNote}</div> : null}
-      {dropEnabled ? <label className="stt-dropzone-pick"><input type="file" accept=".lua,text/plain,text/*" multiple disabled={importBusy} onChange={(event) => { void importFiles(event.currentTarget.files, "picker"); event.currentTarget.value = ""; }} />{importBusy ? "导入中" : "选择文件"}</label> : null}
+      {dropEnabled ? <label className="stt-dropzone-pick"><input type="file" accept=".lua,.zip,text/plain,text/*" multiple disabled={importBusy} onChange={(event) => { void importFiles(event.currentTarget.files, "picker"); event.currentTarget.value = ""; }} />{importBusy ? "导入中" : "选择文件"}</label> : null}
     </div>
     <FormRow title={snapshot.lua_dir} detail="总是加载, 不可移除" mono control={<span className="stt-spacer-value">内置</span>} />
     {snapshot.lua_paths.map((path) => {
