@@ -58,7 +58,7 @@ pub use install::{
 pub use ipc::{hooks as ipc_hooks, ipc_buffer, ipc_message, ipc_table, ticket_forge};
 #[cfg(feature = "download-key")]
 pub use key::{
-    depot_key_hook_stats, is_depot_key_hook_attached, replace_depot_keys,
+    depot_key_hook_stats, is_depot_key_hook_attached, real_depot_key, replace_depot_keys,
     try_install_config_store_ticket_hook, try_install_depot_key_hook, DepotKeySnapshotReport,
 };
 pub use layout::{

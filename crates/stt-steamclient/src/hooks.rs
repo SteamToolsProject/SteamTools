@@ -479,10 +479,11 @@ unsafe extern "C" fn hk_check_app_ownership(this: *mut c_void, app_id: u32, p_ow
     }
 
     // 借用标记清掉后就认不出共享游戏了, 必须在改写前记录.
+    let mut borrowed = false;
     if result != 0 {
         // # Safety
         // p_own 非空, 偏移已确认.
-        let borrowed = unsafe {
+        borrowed = unsafe {
             read_u8(p_own, app_ownership::B_FAMILY_SHARED) != 0
                 || read_u8(p_own, app_ownership::B_BORROWED) != 0
         };
@@ -492,6 +493,10 @@ unsafe extern "C" fn hk_check_app_ownership(this: *mut c_void, app_id: u32, p_ow
     }
 
     if !is_configured(app_id) {
+        // 未配置的真实拥有游戏也记一份, 供导出清单包优先走本机真实数据.
+        if result != 0 && !borrowed {
+            mark_native_owned(app_id);
+        }
         return result;
     }
 

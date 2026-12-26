@@ -64,6 +64,42 @@ fn keys() -> &'static RwLock<HashMap<DepotId, [u8; KEY_SIZE]>> {
     KEYS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// 本会话从原函数返回里捕获到的真实 depot key; 只用于导出本机清单包.
+static REAL_KEYS: OnceLock<RwLock<HashMap<DepotId, [u8; KEY_SIZE]>>> = OnceLock::new();
+
+fn real_keys() -> &'static RwLock<HashMap<DepotId, [u8; KEY_SIZE]>> {
+    REAL_KEYS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn remember_real_key(depot_id: DepotId, key: [u8; KEY_SIZE]) {
+    real_keys()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(depot_id, key);
+}
+
+fn key_hex(key: &[u8; KEY_SIZE]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(KEY_SIZE * 2);
+    for byte in key {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// 读取本会话从 ConfigStore 捕获到的真实 depot key (hex).
+pub fn real_depot_key(depot_id: DepotId) -> Option<String> {
+    if depot_id == 0 {
+        return None;
+    }
+    real_keys()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&depot_id)
+        .map(key_hex)
+}
+
 /// 先在当前线程解码完再替换快照.
 pub fn replace_depot_keys(values: HashMap<DepotId, String>) -> DepotKeySnapshotReport {
     let mut decoded = HashMap::with_capacity(values.len());
@@ -195,7 +231,8 @@ unsafe extern "C" fn hk_config_store_get_binary(
     if let Some(app_id) = parse_appticket_app_id_from_ptr(key_name) {
         return handle_appticket_request(object, store, key_name, output, output_size, app_id);
     }
-    if let Some(depot_id) = parse_depot_id_from_ptr(key_name) {
+    let depot_id = parse_depot_id_from_ptr(key_name);
+    if let Some(depot_id) = depot_id {
         if !output.is_null() && output_size >= KEY_SIZE as u32 {
             let key = keys()
                 .read()
@@ -216,11 +253,21 @@ unsafe extern "C" fn hk_config_store_get_binary(
     if target.is_null() {
         return 0;
     }
-    call_original_while_unhooked(|| {
+    let got = call_original_while_unhooked(|| {
         let original: ConfigStoreGetBinaryFn = std::mem::transmute(target);
         original(object, store, key_name, output, output_size)
     })
-    .unwrap_or(0)
+    .unwrap_or(0);
+    if let Some(depot_id) = depot_id {
+        if got == KEY_SIZE as i32 && !output.is_null() && output_size >= KEY_SIZE as u32 {
+            let mut key = [0u8; KEY_SIZE];
+            // # Safety
+            // 原函数已写入 KEY_SIZE 字节, output 可读.
+            std::ptr::copy_nonoverlapping(output, key.as_mut_ptr(), KEY_SIZE);
+            remember_real_key(depot_id, key);
+        }
+    }
+    got
 }
 
 /// appticket 路径: 先拿原生结果, 已有票时对齐票内身份, 缺票时按 donor forge.
@@ -535,6 +582,14 @@ mod tests {
     fn key_decoder_accepts_upper_and_lower_hex() {
         let key = decode_key(&"aB".repeat(KEY_SIZE)).unwrap();
         assert_eq!(key, [0xAB; KEY_SIZE]);
+    }
+
+    #[test]
+    fn key_hex_round_trips_for_export() {
+        let raw = [0xAB; KEY_SIZE];
+        let hex = key_hex(&raw);
+        assert_eq!(hex, "ab".repeat(KEY_SIZE));
+        assert_eq!(decode_key(&hex), Some(raw));
     }
 
     #[test]
