@@ -466,9 +466,10 @@ fn load_managed_bundle(lua_dirs: &[PathBuf], app_id: AppId) -> Option<CatalogBun
 
 fn app_lua_candidates(lua_dirs: &[PathBuf], app_id: AppId) -> Vec<PathBuf> {
     let names = [
-        format!("stt_{app_id}.lua"),
-        format!("import_{app_id}.lua"),
         format!("{app_id}.lua"),
+        format!("import_{app_id}.lua"),
+        // 旧版受管文件带 stt_ 前缀, 迁移前仍能导出.
+        format!("stt_{app_id}.lua"),
     ];
     let mut out = Vec::new();
     for dir in lua_dirs {
@@ -927,7 +928,7 @@ mod tests {
         let body = format!(
             "addappid(42, 0)\naddappid(43, 0, \"{key}\")\nsetmanifestid(43, \"99\", 123)\nsetappticket(42, \"aabb\")\nseteticket(42, \"ccdd\")\nsetstat(42, \"76561198000000000\")\n"
         );
-        std::fs::write(lua_dir.join("stt_42.lua"), body).unwrap();
+        std::fs::write(lua_dir.join("42.lua"), body).unwrap();
         let depotcache = root.path().join("depotcache");
         std::fs::create_dir_all(&depotcache).unwrap();
         std::fs::write(depotcache.join("43_99.manifest"), b"manifest-bytes").unwrap();
@@ -976,7 +977,7 @@ mod tests {
         std::fs::create_dir_all(&lua_dir).unwrap();
         let old_key = key(0x11);
         std::fs::write(
-            lua_dir.join("stt_77.lua"),
+            lua_dir.join("77.lua"),
             format!("addappid(77)\naddappid(78, 0, \"{old_key}\")\nsetmanifestid(78, \"80\", 1)\nsetAppticket(77, \"aabb\")\n"),
         )
         .unwrap();
@@ -1044,7 +1045,7 @@ mod tests {
         std::fs::create_dir_all(&lua_dir).unwrap();
         let old_key = key(0x22);
         std::fs::write(
-            lua_dir.join("stt_88.lua"),
+            lua_dir.join("88.lua"),
             format!(
                 "addappid(88)\naddappid(89, 0, \"{old_key}\")\nsetmanifestid(89, \"111\", 5)\n"
             ),
@@ -1081,7 +1082,7 @@ mod tests {
         let key78 = key(0x33);
         let key79 = key(0x44);
         std::fs::write(
-            lua_dir.join("stt_76.lua"),
+            lua_dir.join("76.lua"),
             format!(
                 "addappid(76)\naddappid(78, 0, \"{key78}\")\naddappid(79, 0, \"{key79}\")\nsetmanifestid(78, \"555\", 1)\nsetmanifestid(79, \"666\", 2)\n"
             ),
@@ -1154,7 +1155,7 @@ mod tests {
         std::fs::create_dir_all(&lua_dir).unwrap();
         let old_key = key(0x66);
         std::fs::write(
-            lua_dir.join("stt_65.lua"),
+            lua_dir.join("65.lua"),
             format!(
                 "addappid(65)\naddappid(68, 0, \"{old_key}\")\nsetmanifestid(68, \"111\", 1)\n"
             ),

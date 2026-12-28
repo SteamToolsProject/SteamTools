@@ -43,10 +43,10 @@ pub fn app_names(steam_root: &Path, app_ids: &[u32]) -> BTreeMap<u32, String> {
     names
 }
 
-/// 复用 Steam 本地已下载的封面缓存, 按横幅优先、竖版兜底的顺序找.
+/// 复用 Steam 本地已下载的封面缓存, 优先横幅, 没有再退回竖版.
 pub fn app_capsule_path(steam_root: &Path, app_id: u32) -> Option<PathBuf> {
     let dir = steam_root.join(LIBRARY_CACHE_PATH).join(app_id.to_string());
-    for name in ["header.jpg", "library_600x900.jpg", "capsule_616x353.jpg"] {
+    for name in ["header.jpg", "capsule_616x353.jpg", "library_600x900.jpg"] {
         let candidate = dir.join(name);
         if candidate.is_file() {
             return Some(candidate);
@@ -173,6 +173,11 @@ mod tests {
         assert_eq!(
             app_capsule_path(root.path(), 730),
             Some(dir.join("library_600x900.jpg"))
+        );
+        std::fs::write(dir.join("capsule_616x353.jpg"), b"x").unwrap();
+        assert_eq!(
+            app_capsule_path(root.path(), 730),
+            Some(dir.join("capsule_616x353.jpg"))
         );
         std::fs::write(dir.join("header.jpg"), b"x").unwrap();
         assert_eq!(

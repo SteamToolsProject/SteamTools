@@ -37,6 +37,22 @@ pub struct HostFacts {
     /// 没有条目表示还没审过.
     pub managed_missing_dlc: BTreeMap<u32, u32>,
 }
+/// 状态页展示的开源组件与免责声明, 每项为 (标签, 正文).
+const ABOUT: &[(&str, &str)] = &[
+    (
+        "开源组件",
+        "Preact · esbuild · TypeScript · Lua 5.4 (mlua) · serde · serde_json · thiserror · toml · toml_edit · aes · sha2 · zip · rustls · webpki-roots · keyvalues-parser · windows-rs · Feather Icons · 许可证: MIT / Apache-2.0 / ISC / CDLA-Permissive-2.0",
+    ),
+    (
+        "参考项目",
+        "OpenSteamTool (GPL-3.0) · CloudRedirect (MIT) · Steamcommunity 302 · OpenList (AGPL-3.0)",
+    ),
+    (
+        "免责声明",
+        "此项目仅用于学习参考, 严禁用于任何形式的商业用途, 也不做任何担保.",
+    ),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigSnapshot {
     pub version: &'static str,
@@ -65,14 +81,12 @@ pub struct ConfigSnapshot {
     pub inject_enabled: bool,
     pub inject_library_x64: String,
     pub inject_library_x86: String,
-    /// 额外目录, 默认目录单独放在 lua_dir.
-    pub lua_paths: Vec<String>,
-    pub lua_dir: String,
     pub owned_count: usize,
     pub epoch: u64,
     pub channel: String,
     pub note: String,
     pub update_status: String,
+    pub about: &'static [(&'static str, &'static str)],
     /// 我们入库的 app, 升序, 库右键菜单靠它判断归属.
     pub managed: Vec<u32>,
     /// 只来自本机 appinfo 缓存.
@@ -93,16 +107,10 @@ impl ConfigSnapshot {
         let mut facts = facts;
         facts.managed_names = crate::app_names(steam_root, &facts.managed);
         facts.managed_capsules = crate::app_capsule_data_uris(steam_root, &facts.managed);
-        Self::new(state, steam_root, channel, note, &facts)
+        Self::new(state, channel, note, &facts)
     }
 
-    pub fn new(
-        state: &ConfigState,
-        steam_root: &Path,
-        channel: &str,
-        note: &str,
-        facts: &HostFacts,
-    ) -> Self {
+    pub fn new(state: &ConfigState, channel: &str, note: &str, facts: &HostFacts) -> Self {
         let host = state.host();
         let tools = state.tools();
         Self {
@@ -148,15 +156,12 @@ impl ConfigSnapshot {
             inject_enabled: host.inject.enabled,
             inject_library_x64: host.inject.library_x64,
             inject_library_x86: host.inject.library_x86,
-            lua_paths: host.lua.paths,
-            lua_dir: ConfigState::default_lua_dir(steam_root)
-                .display()
-                .to_string(),
             owned_count: state.owned_count(),
             epoch: state.rules_epoch(),
             channel: channel.to_owned(),
             note: note.to_owned(),
             update_status: facts.update_status.clone(),
+            about: ABOUT,
             managed: facts.managed.clone(),
             managed_names: facts.managed_names.clone(),
             managed_capsules: facts.managed_capsules.clone(),
@@ -178,8 +183,9 @@ pub fn managed_apps(state: &ConfigState, steam_root: &Path) -> Vec<u32> {
             let name = e.file_name();
             let name = name.to_str()?;
             let id = managed_app_id_from_filename(name)?;
-            // 文件在但没进规则, 说明 lua 没加载成功.
-            state.with_rules(|r| r.is_owned(id)).then_some(id)
+            // 文件在但没进规则, 说明 lua 没加载成功; 只写 DLC 的 lua 主游戏本就不在规则里.
+            let owned = state.with_rules(|r| r.is_owned(id));
+            (owned || crate::catalog_add::is_dlc_only_lua_file(&e.path())).then_some(id)
         })
         .collect();
     ids.sort_unstable();
@@ -187,9 +193,33 @@ pub fn managed_apps(state: &ConfigState, steam_root: &Path) -> Vec<u32> {
     ids
 }
 
-/// 从 `stt_730.lua` 这类文件名里取 730.
+/// 只解锁了 DLC 的已拥有主游戏 (主游戏本身不在规则里).
+pub fn dlc_only_apps(state: &ConfigState, steam_root: &Path) -> Vec<u32> {
+    let dir = ConfigState::default_lua_dir(steam_root);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<u32> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let name = name.to_str()?;
+            let id = managed_app_id_from_filename(name)?;
+            if state.with_rules(|r| r.is_owned(id)) {
+                return None;
+            }
+            crate::catalog_add::is_dlc_only_lua_file(&e.path()).then_some(id)
+        })
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// 从 `730.lua` / `import_730.lua` / 旧版 `stt_730.lua` 这类文件名里取 730.
 fn managed_app_id_from_filename(name: &str) -> Option<u32> {
     let stem = name.strip_suffix(".lua")?;
+    // 旧版受管文件带 stt_ 前缀, 迁移后不再产生, 但读到仍认.
     if let Some(id) = stem.strip_prefix("stt_") {
         return id.parse().ok().filter(|v| *v != 0);
     }
@@ -215,8 +245,22 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = ConfigState::default_lua_dir(root.path());
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("stt_730.lua"), "addappid(730)\n").unwrap();
+        std::fs::write(dir.join("730.lua"), "addappid(730)\n").unwrap();
         std::fs::write(dir.join("mine.lua"), "addappid(777)\n").unwrap();
+
+        let state = ConfigState::new();
+        state.reload_lua_dirs(root.path());
+        let snap = ConfigSnapshot::from_state(&state, root.path(), "pipe", "");
+        assert_eq!(snap.managed, vec![730]);
+    }
+
+    #[cfg(feature = "lua")]
+    #[test]
+    fn legacy_stt_prefixed_files_are_still_managed() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = ConfigState::default_lua_dir(root.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("stt_730.lua"), "addappid(730)\n").unwrap();
 
         let state = ConfigState::new();
         state.reload_lua_dirs(root.path());
@@ -230,12 +274,37 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = ConfigState::default_lua_dir(root.path());
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("stt_730.lua"), "this is not lua ((\n").unwrap();
+        std::fs::write(dir.join("730.lua"), "this is not lua ((\n").unwrap();
 
         let state = ConfigState::new();
         state.reload_lua_dirs(root.path());
         let snap = ConfigSnapshot::from_state(&state, root.path(), "pipe", "");
         assert!(snap.managed.is_empty());
+    }
+
+    #[cfg(feature = "lua")]
+    #[test]
+    fn managed_lists_dlc_only_files_and_dlc_only_apps_separates_them() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = ConfigState::default_lua_dir(root.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("730.lua"), "addappid(730)\n").unwrap();
+        std::fs::write(
+            dir.join("42.lua"),
+            format!(
+                "{}\naddappid(500, 0)\n",
+                crate::catalog_add::DLC_ONLY_LUA_HEADER
+            ),
+        )
+        .unwrap();
+
+        let state = ConfigState::new();
+        state.reload_lua_dirs(root.path());
+        let snap = ConfigSnapshot::from_state(&state, root.path(), "pipe", "");
+        assert_eq!(snap.managed, vec![42, 730]);
+        assert_eq!(crate::dlc_only_apps(&state, root.path()), vec![42]);
+        assert!(!state.with_rules(|r| r.is_owned(42)));
+        assert!(state.with_rules(|r| r.is_owned(500)));
     }
 
     #[test]
@@ -245,9 +314,22 @@ mod tests {
         facts
             .tool_details
             .insert("library_ux", "缺 pattern, 已降级".into());
-        let snap = ConfigSnapshot::new(&state, Path::new("C:/steam"), "pipe", "", &facts);
+        let snap = ConfigSnapshot::new(&state, "pipe", "", &facts);
         let ux = snap.tools.iter().find(|t| t.id == "library_ux").unwrap();
         assert_eq!(ux.detail, "缺 pattern, 已降级");
+    }
+
+    #[test]
+    fn snapshot_carries_about() {
+        let state = ConfigState::new();
+        let snap = ConfigSnapshot::from_state(&state, Path::new("C:/steam"), "pipe", "");
+        assert!(snap
+            .about
+            .iter()
+            .any(|(label, text)| *label == "开源组件" && text.contains("Preact")));
+        assert!(snap.about.iter().any(
+            |(label, text)| *label == "免责声明" && text.contains("严禁用于任何形式的商业用途")
+        ));
     }
 
     #[test]
@@ -345,7 +427,7 @@ mod tests {
             managed_missing_dlc: BTreeMap::from([(730, 3)]),
             ..HostFacts::default()
         };
-        let snap = ConfigSnapshot::new(&state, Path::new("C:/steam"), "pipe", "", &facts);
+        let snap = ConfigSnapshot::new(&state, "pipe", "", &facts);
         assert_eq!(snap.managed_missing_dlc.get(&730), Some(&3));
         // 不带宿主补给时为空表.
         assert!(

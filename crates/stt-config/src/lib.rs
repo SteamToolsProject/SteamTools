@@ -32,9 +32,11 @@ pub use appinfo::{app_capsule_data_uris, app_capsule_path, app_capsule_paths, ap
 #[cfg(feature = "lua")]
 pub use catalog_add::remove_from_library;
 pub use catalog_add::{
-    add_to_library, add_to_library_with_dlc, add_to_library_with_mode, catalog_lua_path,
-    format_catalog_lua, is_valid_depot_key, manifest_file_name, prune_keyless_depots,
+    add_dlcs_to_library, add_to_library, add_to_library_with_dlc, add_to_library_with_mode,
+    catalog_lua_path, dlc_only_app_ids_from_lua, format_catalog_lua, is_dlc_only_lua_file,
+    is_valid_depot_key, lua_app_ids, lua_is_dlc_only, manifest_file_name, prune_keyless_depots,
     write_catalog_lua, write_manifest_blobs, AddToLibraryOutcome, MissingDownloadData,
+    DLC_ONLY_LUA_HEADER,
 };
 pub use catalog_dlc::{
     dlc_candidates, list_related_dlcs, CatalogDlcMode, DlcCandidates, DlcExpandOptions,
@@ -42,7 +44,7 @@ pub use catalog_dlc::{
 };
 pub use error::{ConfigError, Result};
 pub use host_toml::{
-    CatalogMode, CatalogSection, CloudSection, HostConfig, InjectSection, LogSection, LuaSection,
+    CatalogMode, CatalogSection, CloudSection, HostConfig, InjectSection, LogSection,
     ManifestSection, StatsSection, StoreAccelEgress, StoreAccelSection, TicketSection,
     ToolsSection, HOST_TOML_NAME, LEGACY_TOML_NAME,
 };
@@ -63,7 +65,7 @@ pub use local_ticket::{
 };
 #[cfg(feature = "lua")]
 pub use package::{export_app_package, ExportPackageOutcome, ExportSource};
-pub use snapshot::{managed_apps, ConfigSnapshot, HostFacts, ToolDetails, ToolView};
+pub use snapshot::{dlc_only_apps, managed_apps, ConfigSnapshot, HostFacts, ToolDetails, ToolView};
 pub use tools::{builtin_manifests, ToolId, ToolManifest, ToolRegistry};
 pub use watch::DebouncedWatcher;
 
@@ -77,8 +79,8 @@ pub use lua_http::{
 };
 #[cfg(feature = "lua")]
 pub use lua_load::{
-    default_lua_dir, list_lua_files, list_lua_files_in_dirs, load_lua_directories, lua_search_dirs,
-    LuaLoadReport,
+    default_lua_dir, list_lua_files, load_lua_directories, migrate_legacy_lua_names, LuaLoadReport,
+    LuaRenameReport,
 };
 #[cfg(feature = "lua")]
 pub use lua_manifest_code::{
@@ -214,20 +216,13 @@ impl ConfigState {
     /// 扫描 lua 目录并替换内存中的 rules.
     #[cfg(feature = "lua")]
     pub fn reload_lua_dirs(&self, steam_root: &Path) -> LuaLoadReport {
-        let host = self.host();
-        let (rules, report) = load_lua_directories(steam_root, &host);
+        let (rules, report) = load_lua_directories(steam_root);
         self.replace_rules(rules);
         report
     }
 
     pub fn default_lua_dir(steam_root: &Path) -> PathBuf {
         steam_root.join("config").join("lua")
-    }
-
-    pub fn lua_search_dirs(steam_root: &Path, host: &HostConfig) -> Vec<PathBuf> {
-        let mut dirs: Vec<PathBuf> = host.lua.paths.iter().map(PathBuf::from).collect();
-        dirs.push(Self::default_lua_dir(steam_root));
-        dirs
     }
 }
 
@@ -238,13 +233,8 @@ pub fn host_toml_watcher(steam_root: &Path, debounce: Duration) -> Option<Deboun
 
 /// 枚举当前 lua 文件并建立防抖监视.
 #[cfg(feature = "lua")]
-pub fn lua_files_watcher(
-    steam_root: &Path,
-    host: &HostConfig,
-    debounce: Duration,
-) -> DebouncedWatcher {
-    let dirs = ConfigState::lua_search_dirs(steam_root, host);
-    let files = list_lua_files_in_dirs(&dirs);
+pub fn lua_files_watcher(steam_root: &Path, debounce: Duration) -> DebouncedWatcher {
+    let files = list_lua_files(&default_lua_dir(steam_root));
     DebouncedWatcher::new(files, debounce)
 }
 

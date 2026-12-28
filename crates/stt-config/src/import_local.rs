@@ -615,12 +615,14 @@ fn app_id_from_filename(src: &Path) -> Option<AppId> {
     stem.parse().ok().filter(|id: &AppId| *id != 0)
 }
 
-/// 落盘名: 原名空闲就用原名; 否则 stt_{id} / import_{id} / import_{id}_{n}.
+/// 落盘名: 原名空闲就用原名; 否则 {id} / import_{id} / import_{id}_{n}.
 fn allocate_dest_path(lua_dir: &Path, src: &Path, primary: Option<AppId>) -> Result<PathBuf> {
     let original = src
         .file_name()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("import.lua"));
+    // 旧版 stt_<id>.lua 导入时直接落到 <id>.lua.
+    let original = legacy_appid_target(&original).unwrap_or(original);
     let original_dest = lua_dir.join(&original);
     // 同源覆盖 (同一路径) 允许; 不同源占坑则换名.
     if !original_dest.exists() {
@@ -631,9 +633,9 @@ fn allocate_dest_path(lua_dir: &Path, src: &Path, primary: Option<AppId>) -> Res
     }
 
     if let Some(id) = primary {
-        let stt = lua_dir.join(format!("stt_{id}.lua"));
-        if !stt.exists() {
-            return Ok(stt);
+        let appid = lua_dir.join(format!("{id}.lua"));
+        if !appid.exists() || same_file(&appid, src) {
+            return Ok(appid);
         }
         let import = lua_dir.join(format!("import_{id}.lua"));
         if !import.exists() || same_file(&import, src) {
@@ -661,6 +663,19 @@ fn allocate_dest_path(lua_dir: &Path, src: &Path, primary: Option<AppId>) -> Res
         "无法为 {} 分配落盘名",
         src.display()
     )))
+}
+
+fn legacy_appid_target(name: &Path) -> Option<PathBuf> {
+    let stem = name.to_str()?.strip_suffix(".lua")?;
+    let id = stem.strip_prefix("stt_")?;
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: u32 = id.parse().ok()?;
+    if parsed == 0 {
+        return None;
+    }
+    Some(PathBuf::from(format!("{parsed}.lua")))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -855,14 +870,14 @@ fn write_atomic_bin(path: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
-/// 默认目录里属于某个 app 的受管文件 (stt_ / import_ / 纯数字名).
+/// 默认目录里属于某个 app 的受管文件 ({id} / import_ / 旧版 stt_).
 pub fn managed_lua_paths_for_app(steam_root: &Path, app_id: AppId) -> Vec<PathBuf> {
     let dir = default_lua_dir(steam_root);
     let mut out = Vec::new();
     for name in [
-        format!("stt_{app_id}.lua"),
-        format!("import_{app_id}.lua"),
         format!("{app_id}.lua"),
+        format!("import_{app_id}.lua"),
+        format!("stt_{app_id}.lua"),
     ] {
         let p = dir.join(name);
         if p.is_file() {
@@ -1064,10 +1079,45 @@ mod tests {
         let report = import_local_paths(&state, root.path(), &[src]).unwrap();
         assert_eq!(report.lua_written.len(), 1);
         let name = report.lua_written[0].file_name().unwrap().to_str().unwrap();
-        assert!(
-            name.starts_with("stt_730") || name.starts_with("import_730"),
-            "got {name}"
-        );
+        assert_eq!(name, "import_730.lua");
+    }
+
+    #[test]
+    fn collision_prefers_appid_name_when_original_name_is_foreign() {
+        let root = tempfile::tempdir().unwrap();
+        let state = ConfigState::new();
+        enable_lua_drop(&state);
+        let lua_dir = default_lua_dir(root.path());
+        std::fs::create_dir_all(&lua_dir).unwrap();
+        std::fs::write(lua_dir.join("foo.lua"), "addappid(999)\n").unwrap();
+
+        let src = root.path().join("other").join("foo.lua");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "addappid(730)\n").unwrap();
+
+        let report = import_local_paths(&state, root.path(), &[src]).unwrap();
+        assert_eq!(report.lua_written.len(), 1);
+        let name = report.lua_written[0].file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, "730.lua");
+    }
+
+    #[test]
+    fn importing_legacy_stt_name_writes_appid_name() {
+        let root = tempfile::tempdir().unwrap();
+        let state = ConfigState::new();
+        enable_lua_drop(&state);
+        let lua_dir = default_lua_dir(root.path());
+        std::fs::create_dir_all(&lua_dir).unwrap();
+
+        let src = root.path().join("backup").join("stt_730.lua");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "addappid(730)\n").unwrap();
+
+        let report = import_local_paths(&state, root.path(), &[src]).unwrap();
+        assert_eq!(report.lua_written.len(), 1);
+        let name = report.lua_written[0].file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, "730.lua");
+        assert!(!lua_dir.join("stt_730.lua").exists());
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{Array, DocumentMut, Item, Table, Value};
+use toml_edit::{DocumentMut, Item, Table};
 
 use crate::error::{ConfigError, Result};
 use crate::host_toml::{CatalogMode, HostConfig, HOST_TOML_NAME};
@@ -28,8 +28,6 @@ pub const IPC_FORGE_MODES: &[&str] = &["off", "record", "forge"];
 pub const CLOUD_MODES: &[&str] = &["local", "steam760"];
 
 pub const CATALOG_MODES: &[&str] = &["disabled", "custom_http", "lua", "community", "mock"];
-
-const MAX_LUA_PATHS: usize = 8;
 
 const MAX_PATH_LEN: usize = 260;
 
@@ -60,8 +58,6 @@ pub enum ConfigIntent {
     SetInjectEnabled(bool),
     SetInjectLibraryX64(String),
     SetInjectLibraryX86(String),
-    AddLuaPath(String),
-    RemoveLuaPath(String),
     /// 重新拉一次清单并覆盖那个 app 的 lua.
     RefreshApp(u32),
     /// 补全 DLC: 强制按全量 DLC 模式重拉一次, 无视全局 auto_dlc 开关.
@@ -161,14 +157,6 @@ impl ConfigIntent {
 
     pub fn set_inject_library_x86(path: &str) -> Option<Self> {
         sane_path(path).map(Self::SetInjectLibraryX86)
-    }
-
-    pub fn add_lua_path(path: &str) -> Option<Self> {
-        sane_path(path).map(Self::AddLuaPath)
-    }
-
-    pub fn remove_lua_path(path: &str) -> Option<Self> {
-        sane_path(path).map(Self::RemoveLuaPath)
     }
 
     pub fn refresh_app(app_id: u32) -> Option<Self> {
@@ -349,29 +337,6 @@ impl ConfigIntent {
                 host.inject.validate()?;
                 Ok("inject.library_x86 已更新".into())
             }
-            Self::AddLuaPath(path) => {
-                if !Path::new(path).is_dir() {
-                    return Err(ConfigError::Invalid(format!("目录不存在: {path}")));
-                }
-                if host.lua.paths.iter().any(|p| p == path) {
-                    return Err(ConfigError::Invalid(format!("目录已在列表里: {path}")));
-                }
-                if host.lua.paths.len() >= MAX_LUA_PATHS {
-                    return Err(ConfigError::Invalid(format!(
-                        "最多 {MAX_LUA_PATHS} 个额外目录"
-                    )));
-                }
-                host.lua.paths.push(path.clone());
-                Ok(format!("lua.paths += {path}"))
-            }
-            Self::RemoveLuaPath(path) => {
-                let before = host.lua.paths.len();
-                host.lua.paths.retain(|p| p != path);
-                if host.lua.paths.len() == before {
-                    return Err(ConfigError::Invalid(format!("列表里没有: {path}")));
-                }
-                Ok(format!("lua.paths -= {path}"))
-            }
             // 这些不动 toml, 由宿主接手.
             Self::RefreshApp(_)
             | Self::CompleteDlc(_)
@@ -410,7 +375,7 @@ pub fn apply_intent(
     );
     let mut host = state.host();
     let note = intent.apply_to(&mut host)?;
-    save_host_change(steam_root, &host, intent)?;
+    save_host_change(steam_root, intent)?;
     state.apply_host(host);
     Ok(note)
 }
@@ -421,11 +386,7 @@ pub fn host_toml_write_path(steam_root: &Path) -> PathBuf {
 }
 
 /// 定点改一个键并原子替换文件.
-pub fn save_host_change(
-    steam_root: &Path,
-    host: &HostConfig,
-    intent: &ConfigIntent,
-) -> Result<PathBuf> {
+pub fn save_host_change(steam_root: &Path, intent: &ConfigIntent) -> Result<PathBuf> {
     let path = host_toml_write_path(steam_root);
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut doc: DocumentMut = text
@@ -501,14 +462,6 @@ pub fn save_host_change(
         | ConfigIntent::ImportLua { .. }
         | ConfigIntent::ImportPackageChunk { .. } => {
             return Err(ConfigError::Invalid("该意图不写 toml".into()))
-        }
-        ConfigIntent::AddLuaPath(_) | ConfigIntent::RemoveLuaPath(_) => {
-            let mut array = Array::new();
-            for p in &host.lua.paths {
-                array.push(p.as_str());
-            }
-            let table = table_at(&mut doc, &["lua"])?;
-            table["paths"] = Item::Value(Value::Array(array));
         }
     }
     write_atomic(&path, &doc.to_string())?;
@@ -693,7 +646,7 @@ mod tests {
             ));
             assert_eq!(host, HostConfig::default());
             assert!(matches!(
-                save_host_change(root.path(), &host, &intent),
+                save_host_change(root.path(), &intent),
                 Err(ConfigError::Invalid(_))
             ));
         }
@@ -724,7 +677,7 @@ mod tests {
                 Err(ConfigError::Invalid(_))
             ));
             assert!(matches!(
-                save_host_change(root.path(), &host, &intent),
+                save_host_change(root.path(), &intent),
                 Err(ConfigError::Invalid(_))
             ));
         }
@@ -762,12 +715,12 @@ mod tests {
     #[test]
     fn paths_are_trimmed_and_bounded() {
         assert_eq!(
-            ConfigIntent::add_lua_path("  D:/lua  "),
-            Some(ConfigIntent::AddLuaPath("D:/lua".into()))
+            ConfigIntent::set_inject_library_x64("  D:/lib.dll  "),
+            Some(ConfigIntent::SetInjectLibraryX64("D:/lib.dll".into()))
         );
-        assert!(ConfigIntent::add_lua_path("").is_none());
-        assert!(ConfigIntent::add_lua_path("D:/lua\nmore").is_none());
-        assert!(ConfigIntent::add_lua_path(&"x".repeat(MAX_PATH_LEN + 1)).is_none());
+        assert!(ConfigIntent::set_inject_library_x64("").is_none());
+        assert!(ConfigIntent::set_inject_library_x64("D:/lib.dll\nmore").is_none());
+        assert!(ConfigIntent::set_inject_library_x64(&"x".repeat(MAX_PATH_LEN + 1)).is_none());
     }
 
     #[test]
@@ -822,45 +775,6 @@ mod tests {
         let fresh = ConfigState::new();
         fresh.load_host_from_steam_root(root.path()).unwrap();
         assert!(fresh.tools().is_enabled(ToolId::StoreAccel));
-    }
-
-    #[test]
-    fn lua_paths_round_trip_through_the_file() {
-        let root = tempfile::tempdir().unwrap();
-        let extra = root.path().join("extra");
-        std::fs::create_dir_all(&extra).unwrap();
-        let extra = extra.display().to_string();
-
-        let state = ConfigState::new();
-        apply_intent(
-            &state,
-            root.path(),
-            &ConfigIntent::add_lua_path(&extra).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(state.host().lua.paths, vec![extra.clone()]);
-
-        apply_intent(
-            &state,
-            root.path(),
-            &ConfigIntent::remove_lua_path(&extra).unwrap(),
-        )
-        .unwrap();
-        assert!(state.host().lua.paths.is_empty());
-
-        let fresh = ConfigState::new();
-        fresh.load_host_from_steam_root(root.path()).unwrap();
-        assert!(fresh.host().lua.paths.is_empty());
-    }
-
-    #[test]
-    fn a_missing_directory_is_refused_and_nothing_is_written() {
-        let root = tempfile::tempdir().unwrap();
-        let state = ConfigState::new();
-        let intent = ConfigIntent::add_lua_path("D:/definitely/not/here").unwrap();
-        assert!(apply_intent(&state, root.path(), &intent).is_err());
-        assert!(!root.path().join(HOST_TOML_NAME).exists());
-        assert!(state.host().lua.paths.is_empty());
     }
 
     #[test]
