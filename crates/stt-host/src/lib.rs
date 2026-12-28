@@ -7,7 +7,7 @@ mod host_log;
 #[cfg(feature = "download-request-code")]
 mod manifest_code;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::os::windows::process::CommandExt;
@@ -25,16 +25,16 @@ use stt_catalog::{
     CustomHttpCatalogProvider, MockCatalogProvider, ProviderErrorKind,
 };
 use stt_config::{
-    add_to_library_with_mode, apply_intent, dlc_candidates, import_local_texts, list_related_dlcs,
-    remove_from_library, CatalogDlcMode, CatalogMode, CatalogSection, ConfigIntent, ConfigSnapshot,
-    ConfigState, DlcCandidates, DlcExpandOptions, HostConfig, LuaCatalogProvider, LuaHttpClient,
-    LuaHttpErrorKind, LuaHttpMethod, LuaHttpRequest, LuaHttpResponse, MissingDownloadData,
-    StoreAccelEgress, StoreAccelSection, ToolId,
+    add_dlcs_to_library, add_to_library_with_mode, apply_intent, dlc_candidates,
+    import_local_texts, list_related_dlcs, remove_from_library, CatalogDlcMode, CatalogMode,
+    CatalogSection, ConfigIntent, ConfigSnapshot, ConfigState, DlcCandidates, DlcExpandOptions,
+    HostConfig, LuaCatalogProvider, LuaHttpClient, LuaHttpErrorKind, LuaHttpMethod, LuaHttpRequest,
+    LuaHttpResponse, MissingDownloadData, StoreAccelEgress, StoreAccelSection, ToolId,
 };
 use stt_core::{AppId, AppRules};
 use stt_steamclient::ipc_hooks::{IpcInstallReport, IpcInstallStatus};
 use stt_steamclient::{LicenseQueue, UiLicenseAction};
-use stt_steamui::StorePendingJob;
+use stt_steamui::{StorePendingJob, UiInfobar, UiTone};
 
 static LICENSE_QUEUE: OnceLock<Arc<LicenseQueue>> = OnceLock::new();
 /// 配置内 app 集合, CheckAppOwnership 只读这份.
@@ -279,9 +279,15 @@ fn catalog_job_note(
     app_id: AppId,
     dlc_suffix: &str,
     detail: &str,
+    dlc_only: bool,
 ) -> String {
+    let action = if dlc_only {
+        "解锁 DLC"
+    } else {
+        "添加入库"
+    };
     format!(
-        "{}: 添加入库 {app_id}{dlc_suffix}: {detail}",
+        "{}: {action} {app_id}{dlc_suffix}: {detail}",
         result.label()
     )
 }
@@ -290,13 +296,214 @@ fn catalog_button_label(
     result: CatalogJobResult,
     app_id: AppId,
     has_all_download_data: bool,
+    dlc_only: bool,
 ) -> String {
     match result {
+        CatalogJobResult::Success if dlc_only => "已解锁 DLC".to_owned(),
         CatalogJobResult::Success if has_all_download_data => "已添加入库".to_owned(),
         CatalogJobResult::Success => "已添加·缺下载数据".to_owned(),
+        CatalogJobResult::Partial if dlc_only => "已解锁·未同步".to_owned(),
         CatalogJobResult::Partial => "已添加·未同步".to_owned(),
+        CatalogJobResult::Failure if dlc_only => format!("解锁失败 {app_id}"),
         CatalogJobResult::Failure => format!("添加失败 {app_id}"),
     }
+}
+
+/// 信息条队列上限, 防止没人消费时无限涨.
+const INFOBAR_QUEUE_CAP: usize = 8;
+
+/// 推一条信息条到队列; 同 id 覆盖旧条.
+fn push_infobar(queue: &Arc<Mutex<VecDeque<UiInfobar>>>, bar: UiInfobar) {
+    let mut q = queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    q.retain(|item| item.id != bar.id);
+    q.push_back(bar);
+    while q.len() > INFOBAR_QUEUE_CAP {
+        q.pop_front();
+    }
+}
+
+/// 信息条正文截断, 去掉换行.
+fn clip_infobar_text(text: &str) -> String {
+    let mut out: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .take(120)
+        .collect();
+    if text.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
+/// 商店页结果信息条: 与点击时的进度条同 id, 直接覆盖.
+fn store_result_infobar(
+    app_id: AppId,
+    dlc_only: bool,
+    result: CatalogJobResult,
+    has_all_download_data: bool,
+    dlc_suffix: &str,
+    detail: &str,
+) -> UiInfobar {
+    let id = format!("stt-job-{app_id}");
+    match result {
+        CatalogJobResult::Success if has_all_download_data => {
+            let title = if dlc_only {
+                "已解锁 DLC"
+            } else {
+                "已添加入库"
+            };
+            UiInfobar::new(id, UiTone::Success, title)
+                .message(format!("AppID {app_id}{dlc_suffix}"))
+                .duration(4000)
+        }
+        CatalogJobResult::Success => UiInfobar::new(id, UiTone::Warning, "已添加·缺下载数据")
+            .message(format!("AppID {app_id} · 缺少下载数据, 暂时无法下载"))
+            .duration(6000),
+        CatalogJobResult::Partial => {
+            let title = if dlc_only {
+                "已解锁·未同步"
+            } else {
+                "已添加·未同步"
+            };
+            UiInfobar::new(id, UiTone::Warning, title)
+                .message("清单已落盘, Steam 客户端稍后显示")
+                .duration(6000)
+        }
+        CatalogJobResult::Failure => {
+            let title = if dlc_only {
+                "解锁失败"
+            } else {
+                "添加失败"
+            };
+            UiInfobar::new(id, UiTone::Danger, title)
+                .message(format!("AppID {app_id} · {}", clip_infobar_text(detail)))
+                .duration(0)
+        }
+    }
+}
+
+/// 库右键 / 面板动作的结果信息条.
+fn library_result_infobar(
+    source: CatalogJobSource,
+    app_id: AppId,
+    dlc_only: bool,
+    result: CatalogJobResult,
+    dlc_suffix: &str,
+    detail: &str,
+) -> UiInfobar {
+    let id = format!("stt-job-{app_id}");
+    let (title, tone, message, duration) = match (source, result) {
+        (CatalogJobSource::ConfigRefresh, CatalogJobResult::Success) => (
+            "已刷新清单",
+            UiTone::Success,
+            format!("AppID {app_id}{dlc_suffix}"),
+            4000,
+        ),
+        (CatalogJobSource::ConfigRefresh, CatalogJobResult::Partial) => (
+            "已刷新·未同步",
+            UiTone::Warning,
+            "清单已落盘, Steam 客户端稍后显示".to_owned(),
+            6000,
+        ),
+        (CatalogJobSource::ConfigRefresh, CatalogJobResult::Failure) => (
+            "刷新失败",
+            UiTone::Danger,
+            format!("AppID {app_id} · {}", clip_infobar_text(detail)),
+            0,
+        ),
+        (_, CatalogJobResult::Success) if dlc_only => (
+            "已解锁 DLC",
+            UiTone::Success,
+            format!("AppID {app_id}{dlc_suffix}"),
+            4000,
+        ),
+        (_, CatalogJobResult::Success) => (
+            "已补全 DLC",
+            UiTone::Success,
+            format!("AppID {app_id}{dlc_suffix}"),
+            4000,
+        ),
+        (_, CatalogJobResult::Partial) if dlc_only => (
+            "已解锁·未同步",
+            UiTone::Warning,
+            "清单已落盘, Steam 客户端稍后显示".to_owned(),
+            6000,
+        ),
+        (_, CatalogJobResult::Partial) => (
+            "已补全·未同步",
+            UiTone::Warning,
+            "清单已落盘, Steam 客户端稍后显示".to_owned(),
+            6000,
+        ),
+        (_, CatalogJobResult::Failure) if dlc_only => (
+            "解锁失败",
+            UiTone::Danger,
+            format!("AppID {app_id} · {}", clip_infobar_text(detail)),
+            0,
+        ),
+        (_, CatalogJobResult::Failure) => (
+            "补全失败",
+            UiTone::Danger,
+            format!("AppID {app_id} · {}", clip_infobar_text(detail)),
+            0,
+        ),
+    };
+    UiInfobar::new(id, tone, title)
+        .message(message)
+        .duration(duration)
+}
+
+/// 导入结果信息条: 与导入进度条同 id, 直接覆盖.
+fn import_result_infobar(note: &str) -> UiInfobar {
+    if let Some(rest) = note.strip_prefix("失败:") {
+        return UiInfobar::new("stt-import", UiTone::Danger, "导入失败")
+            .message(clip_infobar_text(rest.trim()))
+            .duration(0);
+    }
+    let detail = note.strip_prefix("已导入 ").unwrap_or(note);
+    if note.contains("部分失败") {
+        return UiInfobar::new("stt-import", UiTone::Warning, "已导入·部分失败")
+            .message(clip_infobar_text(detail))
+            .duration(6000);
+    }
+    UiInfobar::new("stt-import", UiTone::Success, "已导入")
+        .message(clip_infobar_text(detail))
+        .duration(4000)
+}
+
+/// 意图失败的信息条; 导入/导出用各自的进度条 id 覆盖.
+fn intent_error_infobar(intent: &ConfigIntent, error: &str) -> UiInfobar {
+    let (id, title) = match intent {
+        ConfigIntent::ImportLua { .. } | ConfigIntent::ImportPackageChunk { .. } => {
+            ("stt-import".to_owned(), "导入失败")
+        }
+        ConfigIntent::ExportPackage(_) => (
+            format!("stt-job-{}", intent.app_target().unwrap_or(0)),
+            "导出失败",
+        ),
+        _ => ("stt-config-error".to_owned(), "操作失败"),
+    };
+    UiInfobar::new(id, UiTone::Danger, title)
+        .message(clip_infobar_text(error))
+        .duration(0)
+}
+
+/// 配置保存成功的信息条; 开关/分段控件本身有反馈, 不弹.
+fn config_saved_infobar(intent: &ConfigIntent) -> Option<UiInfobar> {
+    let (title, message) = match intent {
+        ConfigIntent::SetCatalogUrlTemplate(_) => ("已保存", "接口地址已更新".to_owned()),
+        ConfigIntent::SetCloudRoot(_) => ("已保存", "云存档目录已更新".to_owned()),
+        ConfigIntent::SetInjectLibraryX64(_) => ("已保存", "注入库 x64 路径已更新".to_owned()),
+        ConfigIntent::SetInjectLibraryX86(_) => ("已保存", "注入库 x86 路径已更新".to_owned()),
+        _ => return None,
+    };
+    Some(
+        UiInfobar::new("stt-config-saved", UiTone::Success, title)
+            .message(message)
+            .duration(4000),
+    )
 }
 
 /// 缺数据后缀. 状态用 missing_access_token=1, 写成 access_token=missing 会被脱敏藏掉.
@@ -767,20 +974,33 @@ fn add_from_config(
     steam_root: &Path,
     app_id: AppId,
     dlc_mode: CatalogDlcMode,
+    dlc_only: bool,
 ) -> stt_config::Result<stt_config::AddToLibraryOutcome> {
     let host = state.host();
     let provider = build_catalog_provider(steam_root, &host.catalog)?;
     let http = catalog_http_get_options(&host.catalog);
     let budget = dlc_expand_budget(state);
-    add_to_library_with_mode(
-        state,
-        steam_root,
-        provider.as_ref(),
-        app_id,
-        dlc_mode,
-        budget,
-        http,
-    )
+    if dlc_only {
+        add_dlcs_to_library(
+            state,
+            steam_root,
+            provider.as_ref(),
+            app_id,
+            dlc_mode,
+            budget,
+            http,
+        )
+    } else {
+        add_to_library_with_mode(
+            state,
+            steam_root,
+            provider.as_ref(),
+            app_id,
+            dlc_mode,
+            budget,
+            http,
+        )
+    }
 }
 
 fn list_dlcs_from_config(
@@ -930,6 +1150,32 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
     // 校正开关并等 webhelper.
     let channel_on = needs_cef_channel(&state);
     let cef = stt_steamui::wait_cef_debug_hook(channel_on, use_pipe, Duration::from_millis(2000));
+
+    // 旧版 stt_ 前缀的 lua 改回 {appid}.lua, 再加载.
+    let rename = stt_config::migrate_legacy_lua_names(steam_root);
+    if !rename.renamed.is_empty()
+        || !rename.deduped.is_empty()
+        || !rename.displaced.is_empty()
+        || !rename.errors.is_empty()
+    {
+        let detail: Vec<String> = rename
+            .renamed
+            .iter()
+            .map(|(from, to)| format!("{from}->{to}"))
+            .chain(rename.deduped.iter().map(|name| format!("{name}=same")))
+            .chain(
+                rename
+                    .displaced
+                    .iter()
+                    .map(|(from, to)| format!("{from}->{to}")),
+            )
+            .chain(rename.errors.iter().map(|e| format!("err={e}")))
+            .collect();
+        append_host_log(
+            steam_root,
+            &format!("lua_rename detail={}", detail.join(",")),
+        );
+    }
 
     let lua_report = state.reload_lua_dirs(steam_root);
 
@@ -1093,6 +1339,8 @@ struct CatalogJob {
     app_id: AppId,
     source: CatalogJobSource,
     dlc_mode: CatalogDlcMode,
+    /// 真拥有的主游戏只写 DLC, 不写主游戏本身.
+    dlc_only: bool,
 }
 
 fn queue_catalog_job(sender: &SyncSender<CatalogJob>, job: CatalogJob) -> stt_config::Result<()> {
@@ -1109,6 +1357,7 @@ fn spawn_catalog_worker(
     steam_root: &Path,
     state: &ConfigState,
     note: &Arc<Mutex<String>>,
+    infobars: &Arc<Mutex<VecDeque<UiInfobar>>>,
 ) -> (SyncSender<CatalogJob>, Receiver<String>) {
     const QUEUE_CAPACITY: usize = 32;
     let (jobs_tx, jobs_rx) = mpsc::sync_channel::<CatalogJob>(QUEUE_CAPACITY);
@@ -1116,12 +1365,14 @@ fn spawn_catalog_worker(
     let root = steam_root.to_path_buf();
     let state = state.clone();
     let note = Arc::clone(note);
+    let infobars = Arc::clone(infobars);
 
     let spawn = std::thread::Builder::new()
         .name("catalog-worker".into())
         .spawn(move || {
             while let Ok(job) = jobs_rx.recv() {
-                match add_from_config(&state, &root, job.app_id, job.dlc_mode.clone()) {
+                match add_from_config(&state, &root, job.app_id, job.dlc_mode.clone(), job.dlc_only)
+                {
                     Ok(out) => {
                         let applied =
                             on_library_added(&root, &state, job.app_id, &out.owned_apps);
@@ -1142,7 +1393,7 @@ fn spawn_catalog_worker(
                         append_host_log(
                             &root,
                             &format!(
-                                "catalog_add={} result={} source={} app_id={} provider={} trace={} lua={} epoch={} owned={} manifest_files={} pruned={} evidence={} verified={} dlc_unlock={} dlc_full={} dlc_skip={} dlc_list={} detail={}{missing_log}{ticket_log}",
+                                "catalog_add={} result={} source={} app_id={} provider={} trace={} lua={} epoch={} owned={} manifest_files={} pruned={} evidence={} verified={} dlc_unlock={} dlc_full={} dlc_skip={} dlc_list={} detail={}{missing_log}{ticket_log} dlc_only={}",
                                 if applied.result == CatalogJobResult::Success {
                                     "ok"
                                 } else {
@@ -1172,7 +1423,8 @@ fn spawn_catalog_worker(
                                 out.dlc.downloadable.len(),
                                 out.dlc.skipped.len(),
                                 out.dlc.list_source,
-                                applied.detail
+                                applied.detail,
+                                job.dlc_only
                             ),
                         );
                         // 后台预检 request code, 只记日志不阻断入库结果.
@@ -1192,7 +1444,13 @@ fn spawn_catalog_worker(
                         note_detail.push_str(evidence_note_suffix(out.evidence));
                         set_shared_note(
                             &note,
-                            catalog_job_note(applied.result, job.app_id, &dlc_suffix, &note_detail),
+                            catalog_job_note(
+                                applied.result,
+                                job.app_id,
+                                &dlc_suffix,
+                                &note_detail,
+                                job.dlc_only,
+                            ),
                         );
                         if matches!(job.source, CatalogJobSource::StoreCdp) {
                             let _ = feedback_tx.send(stt_steamui::store_button_result_js(
@@ -1202,8 +1460,18 @@ fn spawn_catalog_worker(
                                     applied.result,
                                     job.app_id,
                                     out.missing.is_empty(),
+                                    job.dlc_only,
                                 ),
                             ));
+                            let bar = store_result_infobar(
+                                job.app_id,
+                                job.dlc_only,
+                                applied.result,
+                                out.missing.is_empty(),
+                                &dlc_suffix,
+                                &applied.detail,
+                            );
+                            let _ = feedback_tx.send(stt_steamui::ui_infobar_js(&bar));
                             // 有清单但缺下载数据 (key/token): 商店页弹窗提示,
                             // 免得用户以为能直接下载.
                             if !out.missing.is_empty() {
@@ -1213,6 +1481,16 @@ fn spawn_catalog_worker(
                                     &text,
                                 ));
                             }
+                        } else if !matches!(job.source, CatalogJobSource::Inbox) {
+                            let bar = library_result_infobar(
+                                job.source,
+                                job.app_id,
+                                job.dlc_only,
+                                applied.result,
+                                &dlc_suffix,
+                                &applied.detail,
+                            );
+                            push_infobar(&infobars, bar);
                         }
                     }
                     Err(error) => {
@@ -1233,14 +1511,39 @@ fn spawn_catalog_worker(
                                 job.app_id,
                                 "",
                                 &error_text,
+                                job.dlc_only,
                             ),
                         );
                         if matches!(job.source, CatalogJobSource::StoreCdp) {
                             let _ = feedback_tx.send(stt_steamui::store_button_result_js(
                                 job.app_id,
                                 false,
-                                &catalog_button_label(CatalogJobResult::Failure, job.app_id, true),
+                                &catalog_button_label(
+                                    CatalogJobResult::Failure,
+                                    job.app_id,
+                                    true,
+                                    job.dlc_only,
+                                ),
                             ));
+                            let bar = store_result_infobar(
+                                job.app_id,
+                                job.dlc_only,
+                                CatalogJobResult::Failure,
+                                true,
+                                "",
+                                &error_text,
+                            );
+                            let _ = feedback_tx.send(stt_steamui::ui_infobar_js(&bar));
+                        } else if !matches!(job.source, CatalogJobSource::Inbox) {
+                            let bar = library_result_infobar(
+                                job.source,
+                                job.app_id,
+                                job.dlc_only,
+                                CatalogJobResult::Failure,
+                                "",
+                                &error_text,
+                            );
+                            push_infobar(&infobars, bar);
                         }
                     }
                 }
@@ -1371,9 +1674,17 @@ struct DlcAuditRequest {
 /// 失败条目隔这么久才允许重审, 免得断网时每轮快照都重打一遍.
 const DLC_AUDIT_RETRY: Duration = Duration::from_secs(300);
 
+/// 成功审计过了这么久也重审, 才能发现新出的 DLC.
+const DLC_AUDIT_TTL: Duration = Duration::from_secs(6 * 3600);
+
 /// 失败冷却是否到期, 用饱和减法防时钟回退.
 fn audit_retry_due(entry: &DlcAuditEntry, now: Instant) -> bool {
     entry.failed && now.saturating_duration_since(entry.checked_at) >= DLC_AUDIT_RETRY
+}
+
+/// 成功条目是否过了有效期.
+fn audit_expired(entry: &DlcAuditEntry, now: Instant) -> bool {
+    now.saturating_duration_since(entry.checked_at) >= DLC_AUDIT_TTL
 }
 
 struct DlcAuditDone {
@@ -1559,6 +1870,8 @@ struct HostPanel {
     catalog_jobs: SyncSender<CatalogJob>,
     /// 受管缓存, 算一次要扫目录别每轮来.
     managed: Vec<u32>,
+    /// 只解锁了 DLC 的已拥有主游戏.
+    dlc_only: Vec<u32>,
     managed_names: std::collections::BTreeMap<u32, String>,
     managed_capsules: std::collections::BTreeMap<u32, String>,
     managed_epoch: Option<u64>,
@@ -1568,6 +1881,8 @@ struct HostPanel {
     pending_package: Option<PendingPackageUpload>,
     /// 待 Steam UI 弹出的提示.
     notice: Arc<Mutex<Option<stt_steamui::UiNotice>>>,
+    /// 待推到 Steam 视图的信息条.
+    infobars: Arc<Mutex<VecDeque<UiInfobar>>>,
     /// 最近导出的清单包路径, 供弹窗按钮定位.
     export_paths: Arc<Mutex<HashMap<u32, PathBuf>>>,
 }
@@ -1593,12 +1908,19 @@ fn global_note() -> Arc<Mutex<String>> {
         .clone()
 }
 
+/// 主游戏不在规则里但 lua 头带 dlc-only 标记.
+fn is_dlc_only_managed(state: &ConfigState, steam_root: &Path, app_id: AppId) -> bool {
+    !state.with_rules(|rules| rules.is_owned(app_id))
+        && stt_config::is_dlc_only_lua_file(&stt_config::catalog_lua_path(steam_root, app_id))
+}
+
 impl HostPanel {
     /// 受管列表; rules 没变就用上一次的.
     fn managed_cached(&mut self) -> &[u32] {
         let epoch = self.state.rules_epoch();
         if self.managed_epoch != Some(epoch) {
             self.managed = stt_config::managed_apps(&self.state, &self.steam_root);
+            self.dlc_only = stt_config::dlc_only_apps(&self.state, &self.steam_root);
             self.managed_names = stt_config::app_names(&self.steam_root, &self.managed);
             self.managed_capsules =
                 stt_config::app_capsule_data_uris(&self.steam_root, &self.managed);
@@ -1630,6 +1952,7 @@ impl HostPanel {
                     // 失败条目先过冷却再重审, 成功条目过期立即重审.
                     Some(entry) if entry.failed => audit_retry_due(entry, now),
                     Some(entry) if !DlcAuditState::is_fresh(entry, epoch, generation) => true,
+                    Some(entry) if audit_expired(entry, now) => true,
                     Some(_) => false,
                 };
                 if needs {
@@ -1683,26 +2006,89 @@ impl HostPanel {
             .collect()
     }
 
+    /// 右键菜单用: 受管 app 的缺失 DLC 数; 过期或没审过返回 None 并触发重审.
+    fn missing_dlc(&mut self, app_id: u32) -> Option<u32> {
+        self.missing_dlc_at(app_id, Instant::now())
+    }
+
+    fn missing_dlc_at(&mut self, app_id: u32, now: Instant) -> Option<u32> {
+        if !self.managed_cached().contains(&app_id) {
+            return None;
+        }
+        self.request_dlc_audits_at(&[app_id], now);
+        let epoch = self.state.rules_epoch();
+        let fingerprint = self.state.with_rules(rules_fingerprint);
+        let mut g = self
+            .dlc_audits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = g.sync_generation(epoch, fingerprint);
+        g.entries
+            .get(&app_id)
+            .filter(|entry| {
+                !entry.failed
+                    && DlcAuditState::is_fresh(entry, epoch, generation)
+                    && !audit_expired(entry, now)
+            })
+            .map(|entry| entry.missing)
+    }
+
     fn apply_app_intent(&self, intent: &ConfigIntent, app_id: u32) -> stt_config::Result<String> {
         match intent {
             ConfigIntent::RefreshApp(_) => {
                 // 刷新先清旧审计, 不然旧缺失数还当新鲜.
                 self.clear_dlc_audit(app_id);
                 set_shared_note(&self.note, format!("正在刷新 {app_id}"));
+                let dlc_only = is_dlc_only_managed(&self.state, &self.steam_root, app_id);
+                let dlc_mode = if dlc_only {
+                    // 只写 DLC 的游戏按已选 DLC 重拉, 不另加候选.
+                    let existing = stt_config::dlc_only_app_ids_from_lua(&self.steam_root, app_id);
+                    if existing.is_empty() {
+                        CatalogDlcMode::Full
+                    } else {
+                        CatalogDlcMode::Selected(existing)
+                    }
+                } else {
+                    default_dlc_mode(&self.state)
+                };
                 queue_catalog_job(
                     &self.catalog_jobs,
                     CatalogJob {
                         app_id,
                         source: CatalogJobSource::ConfigRefresh,
-                        dlc_mode: default_dlc_mode(&self.state),
+                        dlc_mode,
+                        dlc_only,
                     },
                 )?;
+                push_infobar(
+                    &self.infobars,
+                    UiInfobar::new(
+                        format!("stt-job-{app_id}"),
+                        UiTone::Progress,
+                        "正在刷新清单",
+                    )
+                    .message(format!("AppID {app_id}"))
+                    .duration(0),
+                );
                 Ok(format!("已排队刷新 {app_id}"))
             }
             ConfigIntent::CompleteDlc(_) => {
                 // 补全意图一到就清审计, 不然按钮消不掉.
                 self.clear_dlc_audit(app_id);
-                set_shared_note(&self.note, format!("正在补全 {app_id} 的 DLC"));
+                // 主游戏不在规则里 = 真拥有只解锁 DLC; 菜单里的解锁也走这条.
+                let dlc_only = !self.state.with_rules(|rules| rules.is_owned(app_id));
+                let (now, queued) = if dlc_only {
+                    (
+                        format!("正在解锁 {app_id} 的 DLC"),
+                        format!("已排队解锁 {app_id} 的 DLC"),
+                    )
+                } else {
+                    (
+                        format!("正在补全 {app_id} 的 DLC"),
+                        format!("已排队补全 {app_id} 的 DLC"),
+                    )
+                };
+                set_shared_note(&self.note, now);
                 queue_catalog_job(
                     &self.catalog_jobs,
                     CatalogJob {
@@ -1710,15 +2096,39 @@ impl HostPanel {
                         source: CatalogJobSource::CompleteDlc,
                         // 补全的语义就是全量 DLC, 不看全局 auto_dlc 开关.
                         dlc_mode: CatalogDlcMode::Full,
+                        dlc_only,
                     },
                 )?;
-                Ok(format!("已排队补全 {app_id} 的 DLC"))
+                let title = if dlc_only {
+                    "正在解锁 DLC"
+                } else {
+                    "正在补全 DLC"
+                };
+                push_infobar(
+                    &self.infobars,
+                    UiInfobar::new(format!("stt-job-{app_id}"), UiTone::Progress, title)
+                        .message(format!("AppID {app_id} · 已加入队列"))
+                        .duration(0),
+                );
+                Ok(queued)
             }
             ConfigIntent::RemoveApp(_) => {
+                let dlc_only = is_dlc_only_managed(&self.state, &self.steam_root, app_id);
                 let out = remove_from_library(&self.state, &self.steam_root, app_id)?;
                 on_library_removed(&self.steam_root, &self.state, app_id);
                 // 条目与在途登记一起清, 只删条目会复活已移除 app.
                 self.clear_dlc_audit(app_id);
+                let title = if dlc_only {
+                    "已移除 DLC 解锁"
+                } else {
+                    "已移除入库"
+                };
+                push_infobar(
+                    &self.infobars,
+                    UiInfobar::new(format!("stt-job-{app_id}"), UiTone::Success, title)
+                        .message(format!("AppID {app_id}"))
+                        .duration(4000),
+                );
                 Ok(format!("已移除 {app_id} (owned={})", out.owned_count))
             }
             ConfigIntent::ExportPackage(_) => self.start_package_export(app_id),
@@ -1732,12 +2142,23 @@ impl HostPanel {
             .state
             .with_rules(|rules| stt_steamclient::configured_in_rules(rules, app_id));
         let prefer_local = stt_steamclient::has_valid_license(app_id) || !managed;
-        let lua_dirs = ConfigState::lua_search_dirs(&self.steam_root, &self.state.host());
+        let lua_dirs = [ConfigState::default_lua_dir(&self.steam_root)];
         set_shared_note(&self.note, format!("正在导出 {app_id} 的清单包…"));
+        push_infobar(
+            &self.infobars,
+            UiInfobar::new(
+                format!("stt-job-{app_id}"),
+                UiTone::Progress,
+                "正在导出清单包",
+            )
+            .message(format!("AppID {app_id}"))
+            .duration(0),
+        );
         let root = self.steam_root.clone();
         let note = Arc::clone(&self.note);
         let notice = Arc::clone(&self.notice);
         let export_paths = Arc::clone(&self.export_paths);
+        let infobars = Arc::clone(&self.infobars);
         let spawn = std::thread::Builder::new()
             .name(format!("stt-export-{app_id}"))
             .spawn(move || {
@@ -1756,6 +2177,16 @@ impl HostPanel {
                     Ok(outcome) => {
                         append_host_log(&root, &outcome.summary_line());
                         set_shared_note(&note, outcome.note_line());
+                        push_infobar(
+                            &infobars,
+                            UiInfobar::new(
+                                format!("stt-job-{app_id}"),
+                                UiTone::Success,
+                                "已导出清单包",
+                            )
+                            .message(format!("AppID {app_id}"))
+                            .duration(4000),
+                        );
                         let mut meta = Vec::new();
                         if outcome.manifest_files > 0 {
                             meta.push(format!("{} 个 manifest", outcome.manifest_files));
@@ -1802,6 +2233,12 @@ impl HostPanel {
                     Err(error) => {
                         append_host_log(&root, &format!("package_export=err app={app_id} {error}"));
                         set_shared_note(&note, format!("失败: {error}"));
+                        push_infobar(
+                            &infobars,
+                            UiInfobar::new(format!("stt-job-{app_id}"), UiTone::Danger, "导出失败")
+                                .message(clip_infobar_text(&error.to_string()))
+                                .duration(0),
+                        );
                     }
                 }
             });
@@ -1851,6 +2288,17 @@ impl HostPanel {
                 path.display()
             ),
         );
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_owned();
+        push_infobar(
+            &self.infobars,
+            UiInfobar::new("stt-export-folder", UiTone::Success, "已打开导出目录")
+                .message(clip_infobar_text(&name))
+                .duration(4000),
+        );
         Ok(format!("已打开导出目录 {}", path.display()))
     }
 
@@ -1869,6 +2317,10 @@ impl HostPanel {
             ));
         }
         set_shared_note(&self.note, "正在导入本地 lua…");
+        push_infobar(
+            &self.infobars,
+            UiInfobar::new("stt-import", UiTone::Progress, "正在导入 lua").duration(0),
+        );
         let report = import_local_texts(&self.state, &self.steam_root, files)?;
         self.finish_import_report(report, "lua_drop=panel")
     }
@@ -1906,6 +2358,7 @@ impl HostPanel {
         }
         let note = report.note_line();
         set_shared_note(&self.note, note.clone());
+        push_infobar(&self.infobars, import_result_infobar(&note));
         Ok(note)
     }
 
@@ -2032,6 +2485,10 @@ impl HostPanel {
             ),
         );
         set_shared_note(&self.note, "正在导入清单包…");
+        push_infobar(
+            &self.infobars,
+            UiInfobar::new("stt-import", UiTone::Progress, "正在导入清单包").duration(0),
+        );
         let report =
             stt_config::import_local_package(&self.state, &self.steam_root, &pending.name, &bytes)?;
         self.finish_import_report(report, "lua_drop=package")
@@ -2059,7 +2516,6 @@ impl stt_steamui::PanelBridge for HostPanel {
         let note = shared_note(&self.note);
         Some(ConfigSnapshot::new(
             &self.state,
-            &self.steam_root,
             &self.channel,
             &note,
             &facts,
@@ -2068,6 +2524,15 @@ impl stt_steamui::PanelBridge for HostPanel {
 
     fn managed_apps(&mut self) -> Vec<u32> {
         self.managed_cached().to_vec()
+    }
+
+    fn dlc_only_apps(&mut self) -> Vec<u32> {
+        self.managed_cached();
+        self.dlc_only.clone()
+    }
+
+    fn missing_dlc(&mut self, app_id: u32) -> Option<u32> {
+        HostPanel::missing_dlc(self, app_id)
     }
 
     fn pending_notice(&mut self) -> Option<stt_steamui::UiNotice> {
@@ -2087,12 +2552,21 @@ impl stt_steamui::PanelBridge for HostPanel {
         }
     }
 
+    fn take_infobars(&mut self) -> Vec<UiInfobar> {
+        let mut q = self
+            .infobars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.drain(..).collect()
+    }
+
     fn on_intents(&mut self, intents: &[ConfigIntent]) {
         for intent in intents {
             if matches!(intent, ConfigIntent::ImportPackageChunk { .. }) {
                 if let Err(e) = self.apply_import_intent(intent) {
                     append_host_log(&self.steam_root, &format!("package_import=err {e}"));
                     set_shared_note(&self.note, format!("失败: {e}"));
+                    push_infobar(&self.infobars, intent_error_infobar(intent, &e.to_string()));
                 }
                 continue;
             }
@@ -2127,10 +2601,14 @@ impl stt_steamui::PanelBridge for HostPanel {
                     ) {
                         set_shared_note(&self.note, format!("已保存 {done}"));
                     }
+                    if let Some(bar) = config_saved_infobar(intent) {
+                        push_infobar(&self.infobars, bar);
+                    }
                 }
                 Err(e) => {
                     append_host_log(&self.steam_root, &format!("config_ui=err {e}"));
                     set_shared_note(&self.note, format!("失败: {e}"));
+                    push_infobar(&self.infobars, intent_error_infobar(intent, &e.to_string()));
                 }
             }
         }
@@ -2175,7 +2653,9 @@ fn spawn_store_cdp_bridge(
         .name("store-cdp".into())
         .spawn(move || {
             let note = global_note();
-            let (catalog_jobs, catalog_feedback) = spawn_catalog_worker(&root, &state, &note);
+            let infobars = Arc::new(Mutex::new(VecDeque::new()));
+            let (catalog_jobs, catalog_feedback) =
+                spawn_catalog_worker(&root, &state, &note, &infobars);
             let dlc_audits = Arc::new(Mutex::new(DlcAuditState::default()));
             // epoch 事件兜底回退再回升, 回调只碰 audits 锁不回进 ConfigState.
             {
@@ -2197,6 +2677,7 @@ fn spawn_store_cdp_bridge(
                 details,
                 catalog_jobs: catalog_jobs.clone(),
                 managed: Vec::new(),
+                dlc_only: Vec::new(),
                 managed_names: std::collections::BTreeMap::new(),
                 managed_capsules: std::collections::BTreeMap::new(),
                 managed_epoch: None,
@@ -2204,14 +2685,20 @@ fn spawn_store_cdp_bridge(
                 dlc_audit_tx,
                 pending_package: None,
                 notice: Arc::new(Mutex::new(None)),
+                infobars: Arc::clone(&infobars),
                 export_paths: Arc::new(Mutex::new(HashMap::new())),
             };
             // 短脚本: 大脚本在 CEF evaluate 上易挂起. 关掉工具就摘按钮.
             let mut make_js = || {
                 // 直接扫盘拿 managed, 不借 panel.
                 let managed = stt_config::managed_apps(&state, &root);
+                let dlc_only = stt_config::dlc_only_apps(&state, &root);
                 let mut script = if state.tools().is_enabled(ToolId::CatalogAdd) {
-                    let mut s = stt_steamui::managed_apps_js(&managed);
+                    let mut s = String::from(stt_steamui::ui_kit_js());
+                    s.push_str(";\n");
+                    s.push_str(&stt_steamui::managed_apps_js(&managed));
+                    s.push_str(";\n");
+                    s.push_str(&stt_steamui::dlc_only_apps_js(&dlc_only));
                     s.push_str(";\n");
                     s.push_str(&stt_steamui::cdp_store_inject_js());
                     s
@@ -2251,6 +2738,7 @@ fn spawn_store_cdp_bridge(
                                 app_id,
                                 &items_json,
                                 list.truncated,
+                                pending.dlc_only,
                             ))
                         }
                         Err(error) => {
@@ -2271,10 +2759,17 @@ fn spawn_store_cdp_bridge(
                         app_id,
                         source: CatalogJobSource::StoreCdp,
                         dlc_mode,
+                        dlc_only: pending.dlc_only,
                     };
                     match queue_catalog_job(&catalog_jobs, job) {
                         Ok(()) => Some(stt_steamui::store_button_result_js(
-                            app_id, false, "正在添加",
+                            app_id,
+                            false,
+                            if pending.dlc_only {
+                                "正在解锁"
+                            } else {
+                                "正在添加"
+                            },
                         )),
                         Err(error) => {
                             append_host_log(
@@ -2283,7 +2778,12 @@ fn spawn_store_cdp_bridge(
                                     "catalog_add=queue_err source=store_cdp app_id={app_id} {error}"
                                 ),
                             );
-                            set_shared_note(&note, format!("失败: 添加入库 {app_id}: {error}"));
+                            let action = if pending.dlc_only {
+                                "解锁 DLC"
+                            } else {
+                                "添加入库"
+                            };
+                            set_shared_note(&note, format!("失败: {action} {app_id}: {error}"));
                             Some(stt_steamui::store_button_result_js(
                                 app_id, false, "队列不可用",
                             ))
@@ -3653,6 +4153,7 @@ fn process_inbox(
                 app_id,
                 source: CatalogJobSource::Inbox,
                 dlc_mode: default_dlc_mode(state),
+                dlc_only: false,
             };
             if let Err(error) = queue_catalog_job(catalog_jobs, job) {
                 // 有界队列, 满就丢这一次, 不阻塞 watch 轮询.
@@ -3750,15 +4251,14 @@ fn run_watch_loop(
     patterns: stt_metadata::PatternStore,
 ) {
     let mut toml_watch = stt_config::host_toml_watcher(steam_root, WATCH_DEBOUNCE);
-    let mut lua_watch = {
-        let host = state.host();
-        stt_config::lua_files_watcher(steam_root, &host, WATCH_DEBOUNCE)
-    };
+    let mut lua_watch = stt_config::lua_files_watcher(steam_root, WATCH_DEBOUNCE);
     let mut inbox_seen: std::collections::HashSet<std::path::PathBuf> =
         std::collections::HashSet::new();
     // inbox 只入队, 由这里独立的有界 worker 处理; 反馈通道没人读, 丢弃即可.
     let watch_note = global_note();
-    let (catalog_jobs, _catalog_feedback) = spawn_catalog_worker(steam_root, state, &watch_note);
+    let watch_infobars = Arc::new(Mutex::new(VecDeque::new()));
+    let (catalog_jobs, _catalog_feedback) =
+        spawn_catalog_worker(steam_root, state, &watch_note, &watch_infobars);
 
     // 定期重扫目录, 好把新建的 .lua 纳入监视.
     let mut rescan_ticks: u32 = 0;
@@ -4237,8 +4737,7 @@ fn run_watch_loop(
                             catalog_mode_line(state)
                         ),
                     );
-                    let host = state.host();
-                    lua_watch = stt_config::lua_files_watcher(steam_root, &host, WATCH_DEBOUNCE);
+                    lua_watch = stt_config::lua_files_watcher(steam_root, WATCH_DEBOUNCE);
                     let report = state.reload_lua_dirs(steam_root);
                     append_host_log(
                         steam_root,
@@ -4258,9 +4757,7 @@ fn run_watch_loop(
 
         rescan_ticks = rescan_ticks.wrapping_add(1);
         if rescan_ticks.is_multiple_of(20) {
-            let host = state.host();
-            let files =
-                stt_config::list_lua_files_in_dirs(&stt_config::lua_search_dirs(steam_root, &host));
+            let files = stt_config::list_lua_files(&stt_config::default_lua_dir(steam_root));
             let current = lua_watch.path_list();
             if files != current {
                 lua_watch.set_paths(files);
@@ -4292,8 +4789,7 @@ fn run_watch_loop(
                 ),
             );
             on_rules_reloaded(steam_root, state, &patterns);
-            let host = state.host();
-            lua_watch = stt_config::lua_files_watcher(steam_root, &host, WATCH_DEBOUNCE);
+            lua_watch = stt_config::lua_files_watcher(steam_root, WATCH_DEBOUNCE);
         }
     }
 }
@@ -4365,6 +4861,7 @@ mod tests {
         feature = "download-request-code"
     ))]
     use std::time::Instant;
+    use stt_steamui::PanelBridge;
 
     #[cfg(all(
         feature = "download-manifest",
@@ -4515,6 +5012,7 @@ mod tests {
             details: stt_config::ToolDetails::default(),
             catalog_jobs,
             managed: Vec::new(),
+            dlc_only: Vec::new(),
             managed_names: std::collections::BTreeMap::new(),
             managed_capsules: std::collections::BTreeMap::new(),
             managed_epoch: None,
@@ -4522,6 +5020,7 @@ mod tests {
             dlc_audit_tx,
             pending_package: None,
             notice: Arc::new(Mutex::new(None)),
+            infobars: Arc::new(Mutex::new(VecDeque::new())),
             export_paths: Arc::new(Mutex::new(HashMap::new())),
         };
         (panel, jobs_rx, audit_rx)
@@ -4595,6 +5094,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let (panel, jobs_rx, _audit_rx) = test_panel(&root);
+        // 整包受管: 主游戏在规则里.
+        panel.state.with_rules_mut(|rules| rules.add_app(730));
 
         let intent = ConfigIntent::complete_dlc(730).unwrap();
         let done = panel.apply_app_intent(&intent, 730).unwrap();
@@ -4605,8 +5106,107 @@ mod tests {
         assert_eq!(job.source.as_str(), "complete_dlc");
         // 补全不看全局 auto_dlc 开关, 强制全量 DLC.
         assert_eq!(job.dlc_mode, CatalogDlcMode::Full);
+        assert!(!job.dlc_only);
         assert!(shared_note(&panel.note).contains("正在补全"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn complete_dlc_for_unmanaged_app_queues_dlc_only() {
+        let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (mut panel, jobs_rx, _audit_rx) = test_panel(&root);
+
+        let intent = ConfigIntent::complete_dlc(730).unwrap();
+        let done = panel.apply_app_intent(&intent, 730).unwrap();
+
+        assert!(done.contains("解锁"), "{done}");
+        let job = jobs_rx.try_recv().unwrap();
+        assert_eq!(job.source.as_str(), "complete_dlc");
+        assert_eq!(job.dlc_mode, CatalogDlcMode::Full);
+        assert!(job.dlc_only, "主游戏不在规则里, 只能只写 DLC");
+        assert!(shared_note(&panel.note).contains("正在解锁"));
+        // 点击后立刻有信息条反馈.
+        let bars = panel.take_infobars();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].id, "stt-job-730");
+        assert_eq!(bars[0].tone, UiTone::Progress);
+        assert_eq!(bars[0].title, "正在解锁 DLC");
+        assert_eq!(bars[0].duration, Some(0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refresh_dlc_only_managed_keeps_existing_selection() {
+        let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (panel, jobs_rx, _audit_rx) = test_panel(&root);
+        let lua_dir = stt_config::default_lua_dir(&root);
+        fs::create_dir_all(&lua_dir).unwrap();
+        fs::write(
+            lua_dir.join("730.lua"),
+            format!(
+                "{}\naddappid(500, 0)\naddappid(501, 0)\n",
+                stt_config::DLC_ONLY_LUA_HEADER
+            ),
+        )
+        .unwrap();
+        panel.state.reload_lua_dirs(&root);
+
+        let intent = ConfigIntent::refresh_app(730).unwrap();
+        panel.apply_app_intent(&intent, 730).unwrap();
+
+        let job = jobs_rx.try_recv().unwrap();
+        assert!(job.dlc_only, "{job:?}");
+        assert_eq!(job.dlc_mode, CatalogDlcMode::Selected(vec![500, 501]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn result_infobars_use_unlock_copy_and_tones() {
+        let ok = store_result_infobar(730, true, CatalogJobResult::Success, true, " + 3 DLC", "");
+        assert_eq!(ok.id, "stt-job-730");
+        assert_eq!(ok.tone, UiTone::Success);
+        assert_eq!(ok.title, "已解锁 DLC");
+        assert_eq!(ok.message.as_deref(), Some("AppID 730 + 3 DLC"));
+        assert_eq!(ok.duration, Some(4000));
+
+        let partial = store_result_infobar(730, true, CatalogJobResult::Partial, true, "", "");
+        assert_eq!(partial.tone, UiTone::Warning);
+        assert_eq!(partial.title, "已解锁·未同步");
+
+        let failed = store_result_infobar(730, true, CatalogJobResult::Failure, true, "", "boom");
+        assert_eq!(failed.tone, UiTone::Danger);
+        assert_eq!(failed.title, "解锁失败");
+        assert_eq!(failed.duration, Some(0));
+        assert!(failed.message.as_deref().unwrap().contains("boom"));
+
+        let missing = store_result_infobar(730, false, CatalogJobResult::Success, false, "", "");
+        assert_eq!(missing.tone, UiTone::Warning);
+        assert_eq!(missing.title, "已添加·缺下载数据");
+
+        let refreshed = library_result_infobar(
+            CatalogJobSource::ConfigRefresh,
+            730,
+            false,
+            CatalogJobResult::Success,
+            "",
+            "",
+        );
+        assert_eq!(refreshed.title, "已刷新清单");
+        assert_eq!(refreshed.tone, UiTone::Success);
+
+        let completed = library_result_infobar(
+            CatalogJobSource::CompleteDlc,
+            730,
+            false,
+            CatalogJobResult::Success,
+            "",
+            "",
+        );
+        assert_eq!(completed.title, "已补全 DLC");
     }
 
     #[test]
@@ -4970,6 +5570,103 @@ mod tests {
     }
 
     #[test]
+    fn missing_dlc_returns_fresh_count_and_reaudits_expired() {
+        let root = std::env::temp_dir().join(format!("steamtools-host-dlc-{}", std::process::id()));
+        let (mut panel, _jobs_rx, audit_rx) = test_panel(&root);
+        let epoch = panel.state.rules_epoch();
+        panel.managed = vec![730];
+        panel.managed_epoch = Some(epoch);
+        {
+            let mut g = panel.dlc_audits.lock().unwrap();
+            let fingerprint = panel.state.with_rules(rules_fingerprint);
+            let generation = g.sync_generation(epoch, fingerprint);
+            g.entries.insert(
+                730,
+                DlcAuditEntry {
+                    missing: 2,
+                    failed: false,
+                    epoch,
+                    generation,
+                    checked_at: Instant::now(),
+                },
+            );
+        }
+        assert_eq!(panel.missing_dlc(730), Some(2));
+        assert!(audit_rx.try_recv().is_err(), "新鲜条目不该重审");
+        assert_eq!(panel.missing_dlc(731), None, "未受管返回 None");
+
+        // 过期条目返回 None 并触发重审.
+        let later = Instant::now() + DLC_AUDIT_TTL + Duration::from_secs(1);
+        assert_eq!(panel.missing_dlc_at(730, later), None);
+        assert_eq!(audit_rx.try_recv().unwrap().app_id, 730);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit_expired_uses_ttl() {
+        let now = Instant::now();
+        let entry = DlcAuditEntry {
+            missing: 0,
+            failed: false,
+            epoch: 0,
+            generation: 0,
+            checked_at: now,
+        };
+        assert!(!audit_expired(&entry, now));
+        assert!(!audit_expired(
+            &entry,
+            now + DLC_AUDIT_TTL - Duration::from_secs(1)
+        ));
+        assert!(audit_expired(&entry, now + DLC_AUDIT_TTL));
+    }
+
+    #[test]
+    fn import_and_config_infobars_use_expected_tones() {
+        let ok = import_result_infobar("已导入 2 个 lua · app 730");
+        assert_eq!(ok.id, "stt-import");
+        assert_eq!(ok.tone, UiTone::Success);
+        assert_eq!(ok.title, "已导入");
+        assert_eq!(ok.message.as_deref(), Some("2 个 lua · app 730"));
+        assert_eq!(ok.duration, Some(4000));
+
+        let partial = import_result_infobar("已导入 1 个 lua (部分失败 1)");
+        assert_eq!(partial.tone, UiTone::Warning);
+        assert_eq!(partial.title, "已导入·部分失败");
+        assert_eq!(partial.duration, Some(6000));
+
+        let failed = import_result_infobar("失败: 不是有效 zip");
+        assert_eq!(failed.tone, UiTone::Danger);
+        assert_eq!(failed.title, "导入失败");
+        assert_eq!(failed.message.as_deref(), Some("不是有效 zip"));
+        assert_eq!(failed.duration, Some(0));
+
+        let import_err = intent_error_infobar(
+            &ConfigIntent::import_lua(vec![("a.lua".into(), "x".into())]).unwrap(),
+            "boom",
+        );
+        assert_eq!(import_err.id, "stt-import");
+        assert_eq!(import_err.title, "导入失败");
+
+        let export_err = intent_error_infobar(&ConfigIntent::export_package(730).unwrap(), "boom");
+        assert_eq!(export_err.id, "stt-job-730");
+        assert_eq!(export_err.title, "导出失败");
+
+        let other_err = intent_error_infobar(&ConfigIntent::remove_app(730).unwrap(), "boom");
+        assert_eq!(other_err.id, "stt-config-error");
+        assert_eq!(other_err.title, "操作失败");
+
+        let saved =
+            config_saved_infobar(&ConfigIntent::set_cloud_root("steamtools/saves").unwrap())
+                .unwrap();
+        assert_eq!(saved.id, "stt-config-saved");
+        assert_eq!(saved.tone, UiTone::Success);
+        assert_eq!(saved.title, "已保存");
+        assert!(
+            config_saved_infobar(&ConfigIntent::set_tool("catalog_add", true).unwrap()).is_none()
+        );
+    }
+
+    #[test]
     fn rules_missing_dlc_count_skips_owned_and_main_app() {
         let mut rules = AppRules::new();
         rules.add_app(730);
@@ -5255,13 +5952,15 @@ end
         stt_steamclient::set_ui_action_handler(apply_ui_license_action);
 
         let note = Arc::new(Mutex::new(String::new()));
-        let (jobs, feedback) = spawn_catalog_worker(root.path(), &state, &note);
+        let infobars = Arc::new(Mutex::new(VecDeque::new()));
+        let (jobs, feedback) = spawn_catalog_worker(root.path(), &state, &note, &infobars);
         queue_catalog_job(
             &jobs,
             CatalogJob {
                 app_id: 42,
                 source: CatalogJobSource::StoreCdp,
                 dlc_mode: CatalogDlcMode::GameOnly,
+                dlc_only: false,
             },
         )
         .unwrap();
@@ -5271,7 +5970,7 @@ end
         let lua_path = stt_config::catalog_lua_path(root.path(), 42);
         let lua = fs::read_to_string(&lua_path).unwrap();
         assert!(lua.contains("addappid(43, 0,"), "{lua}");
-        assert!(!lua_path.with_file_name("stt_42.lua.tmp").exists());
+        assert!(!lua_path.with_file_name("42.lua.tmp").exists());
         assert!(state.rules_epoch() > 0);
         assert!(state.with_rules(|rules| rules.is_owned(42)));
 
@@ -5358,20 +6057,26 @@ end
         stt_steamclient::set_ui_action_handler(apply_ui_license_action);
 
         let note = Arc::new(Mutex::new(String::new()));
-        let (jobs, feedback) = spawn_catalog_worker(root.path(), &state, &note);
+        let infobars = Arc::new(Mutex::new(VecDeque::new()));
+        let (jobs, feedback) = spawn_catalog_worker(root.path(), &state, &note, &infobars);
         queue_catalog_job(
             &jobs,
             CatalogJob {
                 app_id: 42,
                 source: CatalogJobSource::StoreCdp,
                 dlc_mode: CatalogDlcMode::GameOnly,
+                dlc_only: false,
             },
         )
         .unwrap();
 
-        // 按钮回写后还要弹缺 key 提示: depot 已被 prune, 用户得知道下不了.
+        // 按钮回写 + 信息条 + 缺 key 弹窗: depot 已被 prune, 用户得知道下不了.
         let first = feedback.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(first.contains("已添加·未同步"), "{first}");
+        let bar = feedback.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(bar.contains("stt-ui-infobar"), "{bar}");
+        assert!(bar.contains("stt-job-42"), "{bar}");
+        assert!(bar.contains("已添加·未同步"), "{bar}");
         let second = feedback.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(second.contains("stt-missing-key"), "{second}");
         assert!(second.contains("Depot 43"), "{second}");
@@ -5384,7 +6089,7 @@ end
         assert!(note.contains("缺 下载密钥 (Depot 43)"), "{note}");
 
         // 落盘 lua 只有 app 行, 没有无 key 的 depot.
-        let lua = fs::read_to_string(root.path().join("config/lua/stt_42.lua")).unwrap();
+        let lua = fs::read_to_string(root.path().join("config/lua/42.lua")).unwrap();
         assert!(lua.contains("addappid(42"), "{lua}");
         assert!(!lua.contains("addappid(43"), "{lua}");
         assert!(!lua.contains("setmanifestid(43"), "{lua}");
@@ -5424,10 +6129,30 @@ end
             (CatalogJobResult::Partial, "部分成功", "已添加·未同步", true),
             (CatalogJobResult::Failure, "失败", "添加失败", true),
         ] {
-            assert!(catalog_job_note(result, 42, "", "detail").starts_with(note_label));
-            assert!(catalog_button_label(result, 42, has_all).contains(button_part));
+            assert!(catalog_job_note(result, 42, "", "detail", false).starts_with(note_label));
+            assert!(catalog_button_label(result, 42, has_all, false).contains(button_part));
             assert!(!result.as_str().is_empty());
         }
+    }
+
+    #[test]
+    fn dlc_only_feedback_uses_unlock_labels() {
+        assert!(
+            catalog_job_note(CatalogJobResult::Success, 42, "", "detail", true)
+                .starts_with("成功: 解锁 DLC 42")
+        );
+        assert_eq!(
+            catalog_button_label(CatalogJobResult::Success, 42, true, true),
+            "已解锁 DLC"
+        );
+        assert_eq!(
+            catalog_button_label(CatalogJobResult::Partial, 42, true, true),
+            "已解锁·未同步"
+        );
+        assert_eq!(
+            catalog_button_label(CatalogJobResult::Failure, 42, true, true),
+            "解锁失败 42"
+        );
     }
 
     #[cfg(all(
