@@ -1,53 +1,173 @@
 import { render } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import css from "./panel.css";
 import { ConfigSnapshot, EMPTY_SNAPSHOT } from "./bridge";
 import { SideNav, Page, pageTitle } from "./components/nav";
-import { PageBody, PageNotice } from "./pages/pages";
+import { PageBody } from "./pages/pages";
 import { LoadingState } from "./components/ui";
+
+type PanelPos = { x: number; y: number };
+const POS_KEY = "stt-panel-pos";
+
+function readPanelPos(): PanelPos {
+  try {
+    const raw = window.localStorage.getItem(POS_KEY);
+    if (!raw) return { x: 0, y: 0 };
+    const value = JSON.parse(raw) as Partial<PanelPos> | null;
+    if (value && Number.isFinite(value.x) && Number.isFinite(value.y)) {
+      return { x: Number(value.x), y: Number(value.y) };
+    }
+  } catch {
+    // localStorage 不可用时回到居中.
+  }
+  return { x: 0, y: 0 };
+}
+
+function writePanelPos(pos: PanelPos): void {
+  try {
+    window.localStorage.setItem(POS_KEY, JSON.stringify(pos));
+  } catch {
+    // 存不下就只在本次会话生效.
+  }
+}
+
+/// 把目标位置夹到可视区里, 至少留 120px 宽 / 48px 高可见.
+function clampPanelPos(el: HTMLElement | null, current: PanelPos, next: PanelPos): PanelPos {
+  if (!el) return next;
+  const rect = el.getBoundingClientRect();
+  const baseLeft = rect.left - current.x;
+  const baseTop = rect.top - current.y;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const keepX = Math.min(120, rect.width);
+  const keepY = Math.min(48, rect.height);
+  let x = next.x;
+  let y = next.y;
+  const left = baseLeft + x;
+  const top = baseTop + y;
+  if (left + rect.width < keepX) x += keepX - (left + rect.width);
+  else if (left > vw - keepX) x -= left - (vw - keepX);
+  if (top < 0) y -= top;
+  else if (top > vh - keepY) y -= top - (vh - keepY);
+  return { x, y };
+}
 
 function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: () => void }) {
   const [page, setPage] = useState<Page>("tools");
+  const [dir, setDir] = useState(0);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLElement>(null);
+  const [pos, setPos] = useState<PanelPos>(() => readPanelPos());
+  const drag = useRef<{ id: number; startX: number; startY: number; baseX: number; baseY: number } | null>(null);
+  const selectPage = (next: Page) => {
+    if (next === page) return;
+    const order: Page[] = ["tools", "source", "apps", "lua", "status"];
+    setDir(order.indexOf(next) > order.indexOf(page) ? 1 : -1);
+    setPage(next);
+  };
+  useLayoutEffect(() => {
+    bodyRef.current?.scrollTo(0, 0);
+  }, [page]);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     closeRef.current?.focus();
     return () => { if (previous?.isConnected) previous.focus(); };
   }, []);
+  useEffect(() => {
+    // 面板打开时信息条挪到视口顶部, 别盖住面板右上角.
+    document.getElementById("stt-ui-infobars")?.classList.add("stt-ui-infobars-panel");
+    return () => { document.getElementById("stt-ui-infobars")?.classList.remove("stt-ui-infobars-panel"); };
+  }, []);
+  useEffect(() => {
+    // 还原的位置可能来自更大的窗口, 拉回可视区.
+    setPos((current) => clampPanelPos(dialogRef.current, current, current));
+  }, []);
+  useEffect(() => {
+    const onResize = () => setPos((current) => clampPanelPos(dialogRef.current, current, current));
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const onHeaderPointerDown = (event: PointerEvent) => {
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target && target.closest("button, input, a, select, textarea")) return;
+    drag.current = { id: event.pointerId, startX: event.clientX, startY: event.clientY, baseX: pos.x, baseY: pos.y };
+    try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId); } catch { /* 捕获失败也能拖 */ }
+    event.preventDefault();
+  };
+  const onHeaderPointerMove = (event: PointerEvent) => {
+    const d = drag.current;
+    if (!d || d.id !== event.pointerId) return;
+    const next = { x: d.baseX + (event.clientX - d.startX), y: d.baseY + (event.clientY - d.startY) };
+    setPos((current) => clampPanelPos(dialogRef.current, current, next));
+  };
+  const endDrag = (event: PointerEvent) => {
+    const d = drag.current;
+    if (!d || d.id !== event.pointerId) return;
+    drag.current = null;
+    try { (event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId); } catch { /* 已释放 */ }
+    setPos((current) => {
+      const clamped = clampPanelPos(dialogRef.current, current, current);
+      writePanelPos(clamped);
+      return clamped;
+    });
+  };
+  const resetPos = () => {
+    drag.current = null;
+    setPos({ x: 0, y: 0 });
+    writePanelPos({ x: 0, y: 0 });
+  };
   return (
-    <div className="stt-dialog" role="dialog" aria-modal="true" aria-label="SteamTools 设置">
-      <aside className="stt-sidebar">
-        <div className="stt-brand" title="SteamTools">
-          <svg className="stt-brand-logo" viewBox="0 0 256 256" aria-hidden="true">
-            <rect width="256" height="256" rx="56" fill="#171a21" />
-            <g transform="translate(64,64) scale(5.3333)" fill="none" stroke="#66c0f4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-              <polyline points="7 10 12 15 17 10" />
-              <line x1="12" y1="15" x2="12" y2="3" />
-            </g>
-          </svg>
-        </div>
-        <SideNav page={page} onSelect={setPage} />
-        <div className="stt-sidebar-footer" title={`版本 v${snapshot.version || "?"}`}>v{snapshot.version || "?"}</div>
-      </aside>
-      <section className="stt-pane">
-        <header className="stt-header">
-          <h1 className="stt-title">{pageTitle(page)}</h1>
-          <div className="stt-header-actions">
-            <span className={`stt-connection${snapshot.channel ? " stt-connection-on" : ""}`}><span className="stt-connection-dot" />{snapshot.channel ? "已连接" : "等待连接"}</span>
-            <button ref={closeRef} type="button" className="stt-close" aria-label="关闭设置" onClick={onClose}><span aria-hidden="true">×</span></button>
+    <div className="stt-dialog-pos" style={{ transform: `translate(${pos.x}px, ${pos.y}px)` }}>
+      <div ref={dialogRef} className="stt-dialog" role="dialog" aria-modal="true" aria-label="SteamTools 设置">
+        <aside className="stt-sidebar">
+          <div className="stt-brand" title="SteamTools">
+            <svg className="stt-brand-logo" viewBox="0 0 256 256" aria-hidden="true">
+              <rect width="256" height="256" rx="56" fill="#171a21" />
+              <g transform="translate(64,64) scale(5.3333)" fill="none" stroke="#66c0f4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </g>
+            </svg>
           </div>
-        </header>
-        <main className="stt-body">{snapshot.tools.length ? <PageBody page={page} snapshot={snapshot} /> : <LoadingState />}</main>
-        <PageNotice snapshot={snapshot} />
-      </section>
+          <SideNav page={page} onSelect={selectPage} />
+          <div className="stt-sidebar-footer" title={`版本 v${snapshot.version || "?"}`}>v{snapshot.version || "?"}</div>
+        </aside>
+        <section className="stt-pane">
+          <header className="stt-header" title="拖动移动面板, 双击居中" onPointerDown={onHeaderPointerDown} onPointerMove={onHeaderPointerMove} onPointerUp={endDrag} onPointerCancel={endDrag} onDblClick={resetPos}>
+            <h1 className={`stt-title${dir ? " stt-title-anim" : ""}`} key={page}>
+              <span className="stt-drag-grip" aria-hidden="true">
+                <svg viewBox="0 0 10 16" fill="currentColor"><circle cx="3" cy="3.5" r="1.1" /><circle cx="7" cy="3.5" r="1.1" /><circle cx="3" cy="8" r="1.1" /><circle cx="7" cy="8" r="1.1" /><circle cx="3" cy="12.5" r="1.1" /><circle cx="7" cy="12.5" r="1.1" /></svg>
+              </span>
+              {pageTitle(page)}
+            </h1>
+            <div className="stt-header-actions">
+              <span className={`stt-connection${snapshot.channel ? " stt-connection-on" : ""}`}><span className="stt-connection-dot" />{snapshot.channel ? "已连接" : "等待连接"}</span>
+              <button ref={closeRef} type="button" className="stt-close" aria-label="关闭设置" onClick={onClose}><span aria-hidden="true">×</span></button>
+            </div>
+          </header>
+          <main className={`stt-body${page === "source" ? " stt-body-config" : ""}`} ref={bodyRef}>
+            {snapshot.tools.length ? (
+              <div key={page} className={`stt-page${dir ? ` stt-page-${dir > 0 ? "next" : "prev"}` : ""}`}>
+                <PageBody page={page} snapshot={snapshot} />
+              </div>
+            ) : <LoadingState />}
+          </main>
+        </section>
+      </div>
     </div>
   );
 }
 
 (function mount() {
   const documentRoot = document;
-  if (documentRoot.getElementById("stt-panel")) return "already";
+  const existing = documentRoot.getElementById("stt-panel");
+  if (existing) {
+    if (!existing.classList.contains("stt-panel-closing")) return "already";
+    existing.remove();
+  }
 
   const root = documentRoot.createElement("div");
   root.id = "stt-panel";
@@ -97,8 +217,13 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
     window.__SteamToolsClosed = true;
     window.__SteamToolsClose = null;
     cleanup();
-    render(null, root);
-    root.remove();
+    const finish = () => { render(null, root); root.remove(); };
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      finish();
+      return;
+    }
+    root.classList.add("stt-panel-closing");
+    setTimeout(finish, 150);
   }
 
   documentRoot.addEventListener("keydown", onKey, true);

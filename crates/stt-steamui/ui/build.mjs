@@ -1,4 +1,4 @@
-import { build } from "esbuild";
+import { build, transform } from "esbuild";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,12 +19,25 @@ await build({
   bundle: true,
   format: "iife",
   platform: "browser",
-  target: ["es2018"],
+  target: ["es2020"],
   minify: true,
   legalComments: "none",
   outfile: output,
-  loader: { ".css": "text" },
-  charset: "ascii",
+  charset: "utf8",
+  plugins: [
+    {
+      name: "inline-min-css",
+      setup(plugin) {
+        // 内嵌包按字节卡上限, CSS 以文本模块注入, 这里先压缩再去掉换行缩进.
+        plugin.onLoad({ filter: /\.css$/ }, async (args) => {
+          const source = await readFile(args.path, "utf8");
+          const { code } = await transform(source, { loader: "css", minify: true, legalComments: "none", target: ["chrome100"] });
+          const compact = code.replace(/\n/g, "");
+          return { contents: `export default ${JSON.stringify(compact)};`, loader: "js" };
+        });
+      }
+    }
+  ],
   logLevel: "warning"
 });
 

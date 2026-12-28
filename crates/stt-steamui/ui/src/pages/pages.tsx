@@ -1,7 +1,7 @@
 import { h } from "preact";
-import { useEffect, useMemo, useState } from "preact/hooks";
-import { ConfigSnapshot, emitIntent } from "../bridge";
-import { Button, EmptyState, FormRow, Lead, Notice, Segmented, Toggle } from "../components/ui";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { ConfigIntent, ConfigSnapshot, emitIntent } from "../bridge";
+import { Button, EmptyState, FormRow, Icon, Segmented, Toggle } from "../components/ui";
 
 const CATALOG_LABELS: Record<string, string> = { disabled: "关闭", custom_http: "自定义接口", lua: "本地脚本", community: "社区多源", mock: "开发模式" };
 
@@ -17,12 +17,12 @@ function channelLabel(channel: string): string {
 }
 
 const TOOL_DESCRIPTIONS: Record<string, string> = {
-  catalog_add: "在商店页面显示「添加入库」按钮",
-  library_ux: "在库中右键已添加的游戏时追加「刷新清单 / 移除」",
+  catalog_add: "商店页显示「添加入库」按钮",
+  library_ux: "库中右键游戏追加「刷新清单 / 移除」",
   config_ui: "打开 SteamTools 设置面板",
-  download_kit: "为 Steam 下载补齐清单、密钥与令牌；数据齐全后可在库中下载，它本身不加速也不代下载",
+  download_kit: "补齐清单、密钥与令牌; 库内可下载, 本身不加速也不代下载",
   store_accel: "优化商店页面访问",
-  lua_drop: "在「脚本目录」页拖入 .lua 文件即可导入",
+  lua_drop: "在脚本目录页拖入 .lua 导入",
 };
 
 function appNameFromSteamDom(appId: number): string {
@@ -55,30 +55,91 @@ function appNameFromSteamDom(appId: number): string {
   return `Steam 应用 ${appId}`;
 }
 
-function toolDetail(tool: ConfigSnapshot["tools"][number]): string {
-  if (tool.placeholder) return "开发中";
-  if (!tool.enabled) return "当前关闭";
-  return TOOL_DESCRIPTIONS[tool.id] || "功能已启用";
-}
+const TOOL_ICONS: Record<string, string> = {
+  catalog_add: "M12 3a9 9 0 100 18 9 9 0 000-18zM12 8v8M8 12h8",
+  library_ux: "M4 6h16M4 12h16M4 18h10",
+  config_ui: "M4 5h16v14H4zM4 9h16M7 15h6",
+  download_kit: "M12 4v11M8 11l4 4 4-4M5 20h14",
+  store_accel: "M13 2L3 14h9l-1 8 10-12h-9l1-8z",
+  lua_drop: "M12 16V5M8 9l4-4 4 4M5 19h14",
+};
+
+type FeatureSwitch = { id: string; name: string; detail: string; icon: string; value: (snapshot: ConfigSnapshot) => boolean; intent: (on: boolean) => ConfigIntent };
+
+const FEATURE_SWITCHES: FeatureSwitch[] = [
+  { id: "auto_dlc", name: "自动添加 DLC", detail: "刷新清单与导入时自动补 DLC; 关闭只加本体", icon: "M12 3l8 5-8 5-8-5 8-5zM4 13l8 5 8-5", value: (s) => s.catalog_auto_dlc, intent: (on) => ({ kind: "set_catalog_auto_dlc", on }) },
+  { id: "manifest_failover", name: "清单失败换源", detail: "首选源失败后自动尝试其余源", icon: "M4 7h13m0 0l-3-3m3 3l-3 3M20 17H7m0 0l3-3m-3 3l3 3", value: (s) => s.manifest_failover, intent: (on) => ({ kind: "set_manifest_failover", on }) },
+  { id: "stats_api", name: "成就统计 API", detail: "从外部 stats API 解析成就 SteamID", icon: "M5 19h14M7 15V9m5 6V5m5 10v-4", value: (s) => s.stats_enable_api, intent: (on) => ({ kind: "set_stats_enable_api", on }) },
+  { id: "cloud_save", name: "云存档", detail: "接管入库游戏 Cloud.* 请求; 关闭走 Steam 原生云端", icon: "M7 18h10a4 4 0 000-8 6 6 0 00-11.5 2A3 3 0 007 18z", value: (s) => s.cloud_enabled, intent: (on) => ({ kind: "set_cloud_enabled", on }) },
+  { id: "game_inject", name: "游戏进程注入", detail: "仅对识别的游戏进程按架构注入一次; 先到配置页填库路径", icon: "M9 3v5m6-5v5M7 8h10v4a5 5 0 01-10 0V8zM12 17v4", value: (s) => s.inject_enabled, intent: (on) => ({ kind: "set_inject_enabled", on }) },
+];
 
 export function ToolsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   const [pending, setPending] = useState<Record<string, boolean>>({});
-  const enabled = snapshot.tools.filter((tool) => tool.enabled).length;
+  const rows = [
+    ...snapshot.tools.map((tool) => ({
+      id: tool.id,
+      name: tool.name,
+      detail: TOOL_DESCRIPTIONS[tool.id] || "内置工具",
+      icon: TOOL_ICONS[tool.id] || "M12 8v8M8 12h8",
+      on: tool.enabled,
+      placeholder: tool.placeholder,
+      toggle: (next: boolean) => emitIntent({ kind: "set_tool" as const, id: tool.id, on: next }),
+    })),
+    ...FEATURE_SWITCHES.map((feature) => ({
+      id: feature.id,
+      name: feature.name,
+      detail: feature.detail,
+      icon: feature.icon,
+      on: feature.value(snapshot),
+      placeholder: false,
+      toggle: (next: boolean) => emitIntent(feature.intent(next)),
+    })),
+  ];
+  const enabled = rows.filter((row) => row.on).length;
+  const total = rows.length;
+  const percent = total ? Math.round((enabled / total) * 100) : 0;
   useEffect(() => {
     setPending((old) => {
       const next = { ...old };
       let changed = false;
-      for (const tool of snapshot.tools) {
-        if (next[tool.id] === tool.enabled) {
-          delete next[tool.id];
+      for (const row of rows) {
+        if (next[row.id] === row.on) {
+          delete next[row.id];
           changed = true;
         }
       }
       if (snapshot.note.startsWith("失败")) return Object.keys(next).length ? {} : old;
       return changed ? next : old;
     });
-  }, [snapshot.tools, snapshot.note]);
-  return <><Lead title="工具" description={`${enabled} / ${snapshot.tools.length} 项启用`} />{snapshot.tools.map((tool) => { const desired = pending[tool.id]; const isPending = desired !== undefined; return <FormRow key={tool.id} title={tool.name} detail={isPending ? "正在保存..." : toolDetail(tool)} control={<Toggle checked={isPending ? desired : tool.enabled} disabled={tool.placeholder || isPending} label={`${tool.placeholder ? "查看" : "切换"} ${tool.name}`} onChange={() => { const on = !tool.enabled; setPending((old) => ({ ...old, [tool.id]: on })); emitIntent({ kind: "set_tool", id: tool.id, on }); }} />} />; })}</>;
+  }, [snapshot]);
+  return (
+    <div className="stt-tools">
+      <div className="stt-tools-head">
+        <span>已启用 <b>{enabled}</b> / {total}</span>
+        <span className="stt-tools-meter"><i style={{ width: `${percent}%` }} /></span>
+      </div>
+      <div className="stt-tools-list">
+        {rows.map((row) => {
+          const desired = pending[row.id];
+          const isPending = desired !== undefined;
+          const on = isPending ? desired : row.on;
+          const state = isPending ? "保存中" : row.placeholder ? "开发中" : on ? "已启用" : "已关闭";
+          return (
+            <div key={row.id} className={`stt-tool-row${on ? " stt-tool-on" : ""}`}>
+              <span className="stt-icon-tile"><Icon path={row.icon} /></span>
+              <div className="stt-tool-main">
+                <div className="stt-tool-name">{row.name}</div>
+                <div className="stt-tool-detail">{row.detail}</div>
+              </div>
+              <span className={`stt-tool-state${isPending || on ? " stt-tool-state-on" : ""}`}>{state}</span>
+              <Toggle checked={on} disabled={row.placeholder || isPending} label={`${row.placeholder ? "查看" : "切换"} ${row.name}`} onChange={() => { const next = !row.on; setPending((old) => ({ ...old, [row.id]: next })); row.toggle(next); }} />
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 function PathField({ title, detail, value, placeholder, onSave }: { title: string; detail: string; value: string; placeholder: string; onSave: (value: string) => void }) {
@@ -92,10 +153,25 @@ function PathField({ title, detail, value, placeholder, onSave }: { title: strin
     if (!trimmed) return;
     onSave(trimmed);
   };
-  return <div className="stt-row"><div className="stt-row-main"><div className="stt-row-title">{title}</div><div className="stt-row-detail">{detail}</div></div><div className="stt-actions"><input className="stt-input" placeholder={placeholder} value={current} onInput={(event) => setDraft((event.currentTarget as HTMLInputElement).value)} onKeyDown={(event) => { if (event.key === "Enter") save(); }} /><Button onClick={save}>保存</Button></div></div>;
+  return (
+    <div className="stt-field">
+      <div className="stt-row-title">{title}</div>
+      <div className="stt-row-detail">{detail}</div>
+      <div className="stt-field-line">
+        <input className="stt-input" placeholder={placeholder} value={current} onInput={(event) => setDraft((event.currentTarget as HTMLInputElement).value)} onKeyDown={(event) => { if (event.key === "Enter") save(); }} />
+        <Button onClick={save}>保存</Button>
+      </div>
+    </div>
+  );
 }
 
-export function SourcesPage({ snapshot }: { snapshot: ConfigSnapshot }) {
+const CONFIG_SECTIONS: Array<[string, string]> = [["catalog", "入库来源"], ["manifest", "清单请求码"], ["ticket", "票据"], ["cloud", "云存档"], ["inject", "游戏注入"], ["log", "日志"]];
+
+export function ConfigPage({ snapshot }: { snapshot: ConfigSnapshot }) {
+  const [section, setSection] = useState("catalog");
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const pinRef = useRef(0);
+  const timerRef = useRef(0);
   const [catalogDraft, setCatalogDraft] = useState<string | null>(null);
   const catalogDraftValue = catalogDraft ?? snapshot.catalog_url_template;
   const [catalogError, setCatalogError] = useState("");
@@ -115,7 +191,7 @@ export function SourcesPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   const saveCatalog = () => {
     const value = catalogDraftValue.trim();
     if (!/^https?:\/\//.test(value) || value.split("{app_id}").length !== 2) {
-      setCatalogError("请输入 http(s) 地址, 并保留 {app_id} 占位符");
+      setCatalogError("请填 http(s) 地址并保留 {app_id}");
       return;
     }
     setCatalogError("");
@@ -123,7 +199,112 @@ export function SourcesPage({ snapshot }: { snapshot: ConfigSnapshot }) {
     setCatalogPending(value);
     emitIntent({ kind: "set_catalog_url_template", value });
   };
-  return <><Lead title="数据源" description="选择目录、清单和日志使用的来源" /><div className="stt-group-label">数据源</div><FormRow title="入库数据来源" detail={snapshot.catalog_status} control={<Segmented label="入库数据来源" values={snapshot.catalog_modes} current={snapshot.catalog_mode} labels={CATALOG_LABELS} onChange={(value) => emitIntent({ kind: "set_catalog_mode", value })} />} /><FormRow title="自动添加 DLC" detail="影响刷新清单与收件箱导入: 开=全量 DLC, 关=仅游戏. 商店按钮默认全添加, 可用 ▾ 选仅游戏或勾选 DLC" control={<Toggle checked={snapshot.catalog_auto_dlc} label="切换自动添加 DLC" onChange={() => emitIntent({ kind: "set_catalog_auto_dlc", on: !snapshot.catalog_auto_dlc })} />} />{snapshot.catalog_mode === "custom_http" ? <div className="stt-row"><div className="stt-row-main"><div className="stt-row-title">自定义接口地址</div><div className="stt-row-detail">填一个带 {"{app_id}"} 的 http(s) 地址, 保存时校验</div>{catalogError ? <div className="stt-field-error" id="catalog-url-error">{catalogError}</div> : null}</div><div className="stt-actions"><input className={`stt-input${catalogError ? " stt-input-error" : ""}`} aria-invalid={catalogError ? "true" : undefined} aria-describedby={catalogError ? "catalog-url-error" : undefined} placeholder="https://catalog.example/v1/{app_id}" value={catalogDraftValue} onInput={(event) => { setCatalogBusy(false); setCatalogPending(null); setCatalogError(""); setCatalogDraft((event.currentTarget as HTMLInputElement).value); }} onKeyDown={(event) => { if (event.key === "Enter") saveCatalog(); }} /><Button disabled={catalogBusy} onClick={saveCatalog}>{catalogBusy ? "保存中" : "保存 URL"}</Button></div></div> : null}<div className="stt-group-label">清单请求码</div><FormRow title="清单请求码来源" detail="下载时向所选服务请求清单码" control={<Segmented label="清单请求码来源" values={snapshot.manifest_sources} current={snapshot.manifest_url} labels={MANIFEST_LABELS} onChange={(value) => emitIntent({ kind: "set_manifest_url", value })} />} /><FormRow title="失败自动换源" detail="首选源失败后按顺位尝试其余源, 刚失败的上游 60 秒内跳过; 关闭则只请求首选源" control={<Toggle checked={snapshot.manifest_failover} label="切换清单源失败自动换源" onChange={() => emitIntent({ kind: "set_manifest_failover", on: !snapshot.manifest_failover })} />} /><div className="stt-group-label">票据</div><FormRow title="IPC 票据 forge" detail="启用=改写所有权票让假入库启动通过; 仅记录=只打摘要日志不改写; 关闭=不装 IPC hook. 修改后重启 Steam 生效" control={<Segmented label="IPC 票据 forge 模式" values={snapshot.ipc_forge_modes} current={snapshot.ipc_forge_mode} labels={IPC_FORGE_LABELS} onChange={(value) => emitIntent({ kind: "set_ipc_forge_mode", value })} />} /><div className="stt-group-label">生态</div><FormRow title="成就统计 API" detail="允许从外部 stats API 解析成就 SteamID; 关闭后只用 setStat 或预设回退" control={<Toggle checked={snapshot.stats_enable_api} label="切换成就统计 API" onChange={() => emitIntent({ kind: "set_stats_enable_api", on: !snapshot.stats_enable_api })} />} /><FormRow title="云存档" detail="接管指定入库游戏的 Cloud.* 请求; 关闭时走 Steam 原生云端" control={<Toggle checked={snapshot.cloud_enabled} label="切换云存档" onChange={() => emitIntent({ kind: "set_cloud_enabled", on: !snapshot.cloud_enabled })} />} /><FormRow title="云存档后端" detail="本地仓库=本地目录加回环 HTTP; Steam 760=写入当前账号 AppID 760 云存储, 与截图共用配额" control={<Segmented label="云存档后端" values={snapshot.cloud_modes} current={snapshot.cloud_mode} labels={CLOUD_MODE_LABELS} onChange={(value) => emitIntent({ kind: "set_cloud_mode", value })} />} />{snapshot.cloud_mode === "local" ? <PathField title="云存档仓库目录" detail="本地仓库模式的存档根目录; 绝对路径或相对 Steam 根目录, 留空用 steamtools/cloud" value={snapshot.cloud_root} placeholder="steamtools/cloud" onSave={(value) => emitIntent({ kind: "set_cloud_root", value })} /> : null}<FormRow title="游戏进程注入" detail="仅对已识别的游戏进程按架构注入一次; 默认关闭" control={<Toggle checked={snapshot.inject_enabled} label="切换游戏进程注入" onChange={() => emitIntent({ kind: "set_inject_enabled", on: !snapshot.inject_enabled })} />} /><PathField title="注入库 x64" detail="64 位游戏使用的 DLL 路径" value={snapshot.inject_library_x64} placeholder="mods/x64.dll" onSave={(value) => emitIntent({ kind: "set_inject_library_x64", value })} /><PathField title="注入库 x86" detail="32 位游戏使用的 DLL 路径" value={snapshot.inject_library_x86} placeholder="mods/x86.dll" onSave={(value) => emitIntent({ kind: "set_inject_library_x86", value })} /><div className="stt-group-label">日志</div><FormRow title="日志级别" detail="控制日志记录的详细程度" control={<Segmented label="日志级别" values={snapshot.log_levels} current={snapshot.log_level} onChange={(value) => emitIntent({ kind: "set_log_level", value })} />} /></>;
+  const jump = (index: number) => {
+    const root = bodyRef.current;
+    const el = root && (root.children[index] as HTMLElement | undefined);
+    if (!root || !el) return;
+    setSection(CONFIG_SECTIONS[index][0]);
+    const top = Math.min(el.offsetTop, root.scrollHeight - root.clientHeight);
+    if (Math.abs(root.scrollTop - top) < 1) return;
+    pinRef.current = 1;
+    clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => { pinRef.current = 0; }, 1500);
+    root.scrollTo({ top, behavior: "smooth" });
+  };
+  const track = (event: Event) => {
+    if (pinRef.current) return;
+    const root = event.currentTarget as HTMLDivElement;
+    const kids = root.children;
+    let index = 0;
+    for (let i = 0; i < kids.length; i += 1) {
+      if ((kids[i] as HTMLElement).offsetTop <= root.scrollTop + 24) index = i;
+    }
+    if (root.scrollTop + root.clientHeight >= root.scrollHeight - 2) index = kids.length - 1;
+    setSection(CONFIG_SECTIONS[index][0]);
+  };
+  return (
+    <div className="stt-config">
+      <nav className="stt-config-nav" aria-label="配置">
+        {CONFIG_SECTIONS.map(([id, label], index) => (
+          <button key={id} type="button" className={`stt-config-tab${section === id ? " stt-config-tab-on" : ""}`} aria-current={section === id ? "true" : undefined} onClick={() => jump(index)}>{label}</button>
+        ))}
+      </nav>
+      <div className="stt-config-body" ref={bodyRef} onScroll={track} onWheel={() => { pinRef.current = 0; }}>
+        {CONFIG_SECTIONS.map(([id, label]) => (
+          <section key={id} className="stt-config-section">
+            <h2 className="stt-config-heading">{label}</h2>
+              {id === "catalog" ? (
+                <>
+                  <FormRow
+                    title="来源方式"
+                    detail={snapshot.catalog_status}
+                    control={<Segmented label="来源方式" values={snapshot.catalog_modes} current={snapshot.catalog_mode} labels={CATALOG_LABELS} onChange={(value) => emitIntent({ kind: "set_catalog_mode", value })} />}
+                  />
+                  {snapshot.catalog_mode === "custom_http" ? (
+                    <div className="stt-subrow">
+                      <div className="stt-row-title">自定义接口地址</div>
+                      <div className="stt-row-detail">带 {"{app_id}"} 的 http(s) 地址</div>
+                      {catalogError ? <div className="stt-field-error" id="catalog-url-error">{catalogError}</div> : null}
+                      <div className="stt-field-line">
+                        <input
+                          className={`stt-input${catalogError ? " stt-input-error" : ""}`}
+                          aria-invalid={catalogError ? "true" : undefined}
+                          aria-describedby={catalogError ? "catalog-url-error" : undefined}
+                          placeholder="https://catalog.example/v1/{app_id}"
+                          value={catalogDraftValue}
+                          onInput={(event) => { setCatalogBusy(false); setCatalogPending(null); setCatalogError(""); setCatalogDraft((event.currentTarget as HTMLInputElement).value); }}
+                          onKeyDown={(event) => { if (event.key === "Enter") saveCatalog(); }}
+                        />
+                        <Button disabled={catalogBusy} onClick={saveCatalog}>{catalogBusy ? "保存中" : "保存 URL"}</Button>
+                      </div>
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
+              {id === "manifest" ? (
+                <FormRow
+                  title="请求码来源"
+                  detail="下载时向该服务请求清单码"
+                  control={<Segmented label="请求码来源" values={snapshot.manifest_sources} current={snapshot.manifest_url} labels={MANIFEST_LABELS} onChange={(value) => emitIntent({ kind: "set_manifest_url", value })} />}
+                />
+              ) : null}
+              {id === "ticket" ? (
+                <FormRow
+                  title="IPC 票据 forge"
+                  detail="改写所有权票让假入库启动通过; 仅记录只打日志; 重启 Steam 生效"
+                  control={<Segmented label="IPC 票据 forge 模式" values={snapshot.ipc_forge_modes} current={snapshot.ipc_forge_mode} labels={IPC_FORGE_LABELS} onChange={(value) => emitIntent({ kind: "set_ipc_forge_mode", value })} />}
+                />
+              ) : null}
+              {id === "cloud" ? (
+                <>
+                  <FormRow
+                    title="存储后端"
+                    detail="本地目录加回环 HTTP; Steam 760 写入账号云存储, 与截图共用配额"
+                    control={<Segmented label="存储后端" values={snapshot.cloud_modes} current={snapshot.cloud_mode} labels={CLOUD_MODE_LABELS} onChange={(value) => emitIntent({ kind: "set_cloud_mode", value })} />}
+                  />
+                  {snapshot.cloud_mode === "local" ? (
+                    <PathField title="仓库目录" detail="相对 Steam, 留空用 steamtools/cloud" value={snapshot.cloud_root} placeholder="steamtools/cloud" onSave={(value) => emitIntent({ kind: "set_cloud_root", value })} />
+                  ) : null}
+                </>
+              ) : null}
+              {id === "inject" ? (
+                <>
+                  <PathField title="注入库 x64" detail="64 位游戏 DLL 路径" value={snapshot.inject_library_x64} placeholder="mods/x64.dll" onSave={(value) => emitIntent({ kind: "set_inject_library_x64", value })} />
+                  <PathField title="注入库 x86" detail="32 位游戏 DLL 路径" value={snapshot.inject_library_x86} placeholder="mods/x86.dll" onSave={(value) => emitIntent({ kind: "set_inject_library_x86", value })} />
+                </>
+              ) : null}
+              {id === "log" ? (
+                <FormRow
+                  title="日志级别"
+                  detail="越靠前越详细"
+                  control={<Segmented label="日志级别" values={snapshot.log_levels} current={snapshot.log_level} onChange={(value) => emitIntent({ kind: "set_log_level", value })} />}
+                />
+              ) : null}
+          </section>
+        ))}
+      </div>
+    </div>
+  );
 }
 
 function capsuleUrl(appId: number): string {
@@ -133,11 +314,13 @@ function capsuleUrl(appId: number): string {
 
 const REFRESH_ICON = "M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6";
 const TRASH_ICON = "M3 6h18M8 6V4h8v2m1 0-1 14H8L7 6m4 4v6m4-6v6";
+const GAMEPAD_ICON = "M6.5 8.5h11a3.5 3.5 0 013.4 4.3l-.7 3.4a2 2 0 01-3.5.9l-1.3-1.6H8.6l-1.3 1.6a2 2 0 01-3.5-.9l-.7-3.4a3.5 3.5 0 013.4-4.3z";
 
 export function AppsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   const [busy, setBusy] = useState<Record<string, string>>({});
   const [confirming, setConfirming] = useState<number | null>(null);
   const [artStage, setArtStage] = useState<Record<string, number>>({});
+  const [query, setQuery] = useState("");
   const managedKey = snapshot.managed.join(",");
   const nameKey = snapshot.managed.map((id) => `${id}:${snapshot.managed_names[String(id)] || ""}`).join(",");
   const names = useMemo(() => new Map(snapshot.managed.map((id) => [id, snapshot.managed_names[String(id)] || appNameFromSteamDom(id)])), [managedKey, nameKey, snapshot.note]);
@@ -146,8 +329,88 @@ export function AppsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
     setBusy({});
     setConfirming(null);
   }, [managedKey, snapshot.note]);
-  if (!snapshot.managed.length) return <><Lead title="管理列表" description="从商店详情页「添加入库」的游戏会出现在这里" /><EmptyState title="还没有添加入库的游戏" detail="打开 Steam 商店详情页, 使用「添加入库」按钮添加游戏" /></>;
-  return <><Lead title="管理列表" description="" /><div className="stt-card-grid">{snapshot.managed.map((id) => { const missingDlc = snapshot.managed_missing_dlc[String(id)] || 0; const name = names.get(id) || `Steam 应用 ${id}`; const localArt = snapshot.managed_capsules[String(id)] || ""; const stage = artStage[String(id)] || 0; const artSrc = localArt || (stage === 0 ? capsuleUrl(id) : ""); const failArt = () => setArtStage((old) => ({ ...old, [String(id)]: 1 })); return <div key={id} className="stt-card">{artSrc ? <img className="stt-card-art" src={artSrc} alt="" onError={failArt} /> : <div className="stt-card-art stt-card-art-empty" aria-hidden="true" />}<div className="stt-card-body"><div className="stt-card-title" title={name}>{name}</div><div className="stt-card-meta">AppID {id}{missingDlc > 0 ? ` · 缺 ${missingDlc} 个 DLC` : ""}</div><div className="stt-card-actions">{confirming === id ? <><Button onClick={() => setConfirming(null)}>取消</Button><Button danger disabled={busy[id] === "remove"} onClick={() => { setBusy((old) => ({ ...old, [id]: "remove" })); emitIntent({ kind: "remove_app", app_id: id }); }}>{busy[id] === "remove" ? "移除中" : "确认移除"}</Button></> : <>{missingDlc > 0 ? <Button disabled={busy[id] === "dlc"} onClick={() => { setBusy((old) => ({ ...old, [id]: "dlc" })); emitIntent({ kind: "complete_dlc", app_id: id }); }}>{busy[id] === "dlc" ? "补全中" : `补全 DLC(${missingDlc})`}</Button> : null}<button type="button" className={`stt-icon-button${busy[id] === "refresh" ? " stt-icon-busy" : ""}`} title="刷新清单" aria-label={`刷新 ${name} 的清单`} disabled={busy[id] === "refresh"} onClick={() => { setBusy((old) => ({ ...old, [id]: "refresh" })); emitIntent({ kind: "refresh_app", app_id: id }); }}><svg className="stt-icon-button-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={REFRESH_ICON} /></svg>{busy[id] === "refresh" ? <span>刷新中</span> : null}</button><button type="button" className="stt-icon-button stt-icon-button-danger" title="移除" aria-label={`移除 ${name}`} onClick={() => setConfirming(id)}><svg className="stt-icon-button-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={TRASH_ICON} /></svg></button></>}</div></div></div>; })}</div></>;
+  const missingCount = snapshot.managed.reduce((n, id) => n + ((snapshot.managed_missing_dlc[String(id)] || 0) > 0 ? 1 : 0), 0);
+  const keyword = query.trim().toLowerCase();
+  const filtered = useMemo(() => {
+    if (!keyword) return snapshot.managed;
+    return snapshot.managed.filter((id) => {
+      const name = (names.get(id) || `Steam 应用 ${id}`).toLowerCase();
+      return name.includes(keyword) || String(id).includes(keyword);
+    });
+  }, [managedKey, nameKey, keyword]);
+  if (!snapshot.managed.length) {
+    return <EmptyState title="还没有添加游戏" detail="在 Steam 商店详情页点「添加入库」, 游戏会出现在这里" />;
+  }
+  return (
+    <>
+      <div className="stt-apps-bar">
+        <div className="stt-apps-summary">
+          <span>共 {snapshot.managed.length} 个游戏</span>
+          {missingCount > 0 ? <span className="stt-apps-warn">{missingCount} 个缺 DLC</span> : null}
+        </div>
+        <div className="stt-search-wrap">
+          <span className="stt-search-icon" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.5" /><path d="M10.5 10.5L14 14" /></svg>
+          </span>
+          <input className="stt-search" type="text" placeholder="搜索名称或 AppID…" value={query} onInput={(event) => setQuery((event.currentTarget as HTMLInputElement).value)} />
+        </div>
+      </div>
+      {filtered.length === 0 ? (
+        <EmptyState title="没有匹配的游戏" detail="换个关键词试试" />
+      ) : (
+        <div className="stt-card-grid">
+          {filtered.map((id) => {
+            const missingDlc = snapshot.managed_missing_dlc[String(id)] || 0;
+            const name = names.get(id) || `Steam 应用 ${id}`;
+            const localArt = snapshot.managed_capsules[String(id)] || "";
+            const stage = artStage[String(id)] || 0;
+            const artSrc = localArt || (stage === 0 ? capsuleUrl(id) : "");
+            const failArt = () => setArtStage((old) => ({ ...old, [String(id)]: 1 }));
+            return (
+              <div key={id} className={`stt-card${confirming === id ? " stt-card-confirm" : ""}`}>
+                <div className="stt-card-art-wrap">
+                  {artSrc ? (
+                    <img className="stt-card-art" src={artSrc} alt="" onError={failArt} />
+                  ) : (
+                    <div className="stt-card-art stt-card-art-empty" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d={GAMEPAD_ICON} /><path d="M7.5 11v3M6 12.5h3M15.5 11.5h.01M17.5 13.5h.01" /></svg>
+                    </div>
+                  )}
+                </div>
+                <div className="stt-card-body">
+                  <div className="stt-card-title" title={name}>{name}</div>
+                  <div className="stt-card-meta">
+                    <span>AppID {id}</span>
+                    {missingDlc > 0 ? <span className="stt-card-badge">{missingDlc} 个 DLC 待补</span> : null}
+                  </div>
+                  <div className="stt-card-actions">
+                    {confirming === id ? (
+                      <>
+                        <Button onClick={() => setConfirming(null)}>取消</Button>
+                        <Button danger disabled={busy[id] === "remove"} onClick={() => { setBusy((old) => ({ ...old, [id]: "remove" })); emitIntent({ kind: "remove_app", app_id: id }); }}>{busy[id] === "remove" ? "移除中" : "确认移除"}</Button>
+                      </>
+                    ) : (
+                      <>
+                        {missingDlc > 0 ? <Button primary disabled={busy[id] === "dlc"} onClick={() => { setBusy((old) => ({ ...old, [id]: "dlc" })); emitIntent({ kind: "complete_dlc", app_id: id }); }}>{busy[id] === "dlc" ? "补全中…" : `补全 DLC (${missingDlc})`}</Button> : null}
+                        <span className="stt-card-spacer" />
+                        <button type="button" className={`stt-icon-button${busy[id] === "refresh" ? " stt-icon-busy" : ""}`} title="刷新清单" aria-label={`刷新 ${name} 的清单`} disabled={busy[id] === "refresh"} onClick={() => { setBusy((old) => ({ ...old, [id]: "refresh" })); emitIntent({ kind: "refresh_app", app_id: id }); }}>
+                          <svg className="stt-icon-button-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={REFRESH_ICON} /></svg>
+                          {busy[id] === "refresh" ? <span>刷新中</span> : null}
+                        </button>
+                        <button type="button" className="stt-icon-button stt-icon-button-danger" title="移除" aria-label={`移除 ${name}`} onClick={() => setConfirming(id)}>
+                          <svg className="stt-icon-button-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={TRASH_ICON} /></svg>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </>
+  );
 }
 
 async function readLuaFiles(fileList: FileList | File[]): Promise<Array<{ name: string; body: string }>> {
@@ -285,11 +548,6 @@ function allowDrop(event: any, enabled: boolean): void {
 }
 
 export function LuaPage({ snapshot }: { snapshot: ConfigSnapshot }) {
-  const [draft, setDraft] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [pendingPath, setPendingPath] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState<string | null>(null);
-  const [pendingRemove, setPendingRemove] = useState<string | null>(null);
   const [importBusy, setImportBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [localNote, setLocalNote] = useState("");
@@ -326,36 +584,11 @@ export function LuaPage({ snapshot }: { snapshot: ConfigSnapshot }) {
     };
   }, [dropEnabled]);
   useEffect(() => {
-    if (snapshot.note.startsWith("失败")) {
-      if (pendingPath) setDraft(pendingPath);
-      setBusy(false);
-      setPendingPath(null);
-      setPendingRemove(null);
-      setConfirming(null);
-      setImportBusy(false);
-      return;
-    }
-    if (pendingPath && snapshot.lua_paths.includes(pendingPath)) {
-      setBusy(false);
-      setPendingPath(null);
-    }
-    if (pendingRemove && !snapshot.lua_paths.includes(pendingRemove)) {
-      setPendingRemove(null);
-      setConfirming(null);
-    }
     if (importBusy && (snapshot.note.startsWith("已导入") || snapshot.note.startsWith("失败") || snapshot.note.startsWith("正在导入"))) {
       if (!snapshot.note.startsWith("正在导入")) setImportBusy(false);
       setLocalNote("");
     }
-  }, [pendingPath, pendingRemove, importBusy, snapshot.lua_paths, snapshot.note]);
-  const submit = () => {
-    const value = draft.trim();
-    if (!value) return;
-    setBusy(true);
-    setPendingPath(value);
-    setDraft("");
-    emitIntent({ kind: "add_lua_path", value });
-  };
+  }, [importBusy, snapshot.note]);
   const uploadPackage = async (file: File) => {
     if (file.size <= 0) {
       setImportBusy(false);
@@ -436,78 +669,112 @@ export function LuaPage({ snapshot }: { snapshot: ConfigSnapshot }) {
       setLocalNote("读取文件失败, 请重试或改用「选择文件」");
     }
   };
-  return <>
-    <Lead title="脚本目录" description="按顺序加载配置目录中的脚本" />
-    <div
-      className={`stt-dropzone${dragOver ? " stt-dropzone-active" : ""}${!dropEnabled ? " stt-dropzone-off" : ""}`}
-      onDragEnter={(event) => { allowDrop(event, dropEnabled); if (dropEnabled) setDragOver(true); }}
-      onDragOver={(event) => { allowDrop(event, dropEnabled); if (dropEnabled) setDragOver(true); }}
-      onDragLeave={(event) => {
-        // 只在真正离开容器时取消高亮, 避免子节点抖动.
-        const next = (event as any).relatedTarget as Node | null;
-        if (next && (event.currentTarget as HTMLElement).contains(next)) return;
-        setDragOver(false);
-      }}
-      onDrop={(event) => {
-        allowDrop(event, dropEnabled);
-        setDragOver(false);
-        if (!dropEnabled) {
-          setLocalNote("拖放导入已关闭, 请到「工具」页打开");
-          return;
-        }
-        // DataTransfer 在 drop 回调返回后会失效; 必须同步摘 File,
-        // 目录 entry 的异步读取尽量在同一 tick 启动.
-        const dt = event.dataTransfer;
-        const syncFiles: File[] = [];
-        if (dt?.files) {
-          for (let i = 0; i < dt.files.length; i += 1) {
-            const f = dt.files.item(i);
-            if (f) syncFiles.push(f);
+  return (
+    <div className="stt-lua-page">
+      <div
+        className={`stt-dropzone${dragOver ? " stt-dropzone-active" : ""}${!dropEnabled ? " stt-dropzone-off" : ""}${importBusy ? " stt-dropzone-busy" : ""}`}
+        onDragEnter={(event) => { allowDrop(event, dropEnabled); if (dropEnabled) setDragOver(true); }}
+        onDragOver={(event) => { allowDrop(event, dropEnabled); if (dropEnabled) setDragOver(true); }}
+        onDragLeave={(event) => {
+          // 只在真正离开容器时取消高亮, 避免子节点抖动.
+          const next = (event as any).relatedTarget as Node | null;
+          if (next && (event.currentTarget as HTMLElement).contains(next)) return;
+          setDragOver(false);
+        }}
+        onDrop={(event) => {
+          allowDrop(event, dropEnabled);
+          setDragOver(false);
+          if (!dropEnabled) {
+            setLocalNote("拖放导入已关闭, 请到「工具」页打开");
+            return;
           }
-        }
-        void (async () => {
-          let files = syncFiles;
-          if (!files.length) {
-            try {
-              files = await filesFromDataTransfer(dt);
-            } catch {
-              files = [];
+          // DataTransfer 在 drop 回调返回后会失效; 必须同步摘 File,
+          // 目录 entry 的异步读取尽量在同一 tick 启动.
+          const dt = event.dataTransfer;
+          const syncFiles: File[] = [];
+          if (dt?.files) {
+            for (let i = 0; i < dt.files.length; i += 1) {
+              const f = dt.files.item(i);
+              if (f) syncFiles.push(f);
             }
           }
-          await importFiles(files, "drop");
-        })();
-      }}
-    >
-      <div className="stt-dropzone-title">{importBusy ? "正在导入…" : dropEnabled ? "拖入 .lua 文件 / 清单包 .zip / 文件夹" : "拖放导入已关闭"}</div>
-      <div className="stt-dropzone-detail">{dropEnabled ? "可一次多个 lua; zip 清单包内含 lua 与 manifest; 写入 config/lua 与 depotcache 并热重载。若拖入被系统禁止, 请点「选择文件」" : "在「工具」页打开「拖放导入」后可用"}</div>
-      {localNote ? <div className="stt-dropzone-local">{localNote}</div> : null}
-      {dropEnabled ? <label className="stt-dropzone-pick"><input type="file" accept=".lua,.zip,text/plain,text/*" multiple disabled={importBusy} onChange={(event) => { void importFiles(event.currentTarget.files, "picker"); event.currentTarget.value = ""; }} />{importBusy ? "导入中" : "选择文件"}</label> : null}
+          void (async () => {
+            let files = syncFiles;
+            if (!files.length) {
+              try {
+                files = await filesFromDataTransfer(dt);
+              } catch {
+                files = [];
+              }
+            }
+            await importFiles(files, "drop");
+          })();
+        }}
+      >
+        <div className="stt-dropzone-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 4v11m0 0-4-4m4 4 4-4" />
+            <path d="M4.5 17.5V19a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-1.5" />
+          </svg>
+        </div>
+        <div className="stt-dropzone-title">{importBusy ? "正在导入…" : dragOver ? "松开即可导入" : dropEnabled ? "拖入 .lua / .zip 清单包" : "拖放导入已关闭"}</div>
+        <div className="stt-dropzone-detail">{dropEnabled ? "支持多个文件与文件夹" : "在「工具」页打开「拖放导入」后可用"}</div>
+        {localNote ? <div className="stt-dropzone-local">{localNote}</div> : null}
+        {dropEnabled ? (
+          <label
+            className="stt-dropzone-pick"
+            tabIndex={0}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" && event.key !== " ") return;
+              event.preventDefault();
+              const input = event.currentTarget.querySelector("input") as HTMLInputElement | null;
+              if (input) input.click();
+            }}
+          >
+            <input type="file" accept=".lua,.zip,text/plain,text/*" multiple disabled={importBusy} onChange={(event) => { void importFiles(event.currentTarget.files, "picker"); event.currentTarget.value = ""; }} />
+            {importBusy ? "导入中" : "选择文件"}
+          </label>
+        ) : null}
+      </div>
     </div>
-    <FormRow title={snapshot.lua_dir} detail="总是加载, 不可移除" mono control={<span className="stt-spacer-value">内置</span>} />
-    {snapshot.lua_paths.map((path) => {
-      const isPending = pendingRemove === path;
-      const isConfirming = confirming === path;
-      return <FormRow key={path} title={path} mono control={isConfirming ? <div className="stt-actions"><Button onClick={() => setConfirming(null)}>取消</Button><Button danger disabled={isPending} onClick={() => { setPendingRemove(path); emitIntent({ kind: "remove_lua_path", value: path }); }}>{isPending ? "移除中" : "确认移除"}</Button></div> : <Button danger disabled={Boolean(pendingRemove)} onClick={() => setConfirming(path)}>移除</Button>} />;
-    })}
-    <div className="stt-row"><div className="stt-row-main"><div className="stt-row-title">添加脚本目录</div><div className="stt-row-detail">需要是存在的绝对路径</div></div><div className="stt-actions"><input className="stt-input" placeholder="输入脚本目录的绝对路径" value={draft} onInput={(event) => { setBusy(false); setPendingPath(null); setDraft((event.currentTarget as HTMLInputElement).value); }} onKeyDown={(event) => { if (event.key === "Enter") submit(); }} /><Button disabled={busy} onClick={submit}>{busy ? "添加中" : "添加"}</Button></div></div>
-  </>;
+  );
 }
 
 export function StatusPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   const enabled = snapshot.tools.filter((tool) => tool.enabled).length;
-  const rows: Array<[string, string, string]> = [["连接方式", snapshot.channel ? channelLabel(snapshot.channel) : "等待连接", "SteamTools 与客户端界面之间的连接"], ["已管理应用", String(snapshot.owned_count), "已添加入库的游戏数量"], ["已启用工具", `${enabled} / ${snapshot.tools.length}`, "当前打开的功能数量"], ["版本", `v${snapshot.version || "?"}`, ""], ["自动更新", snapshot.update_status || "检查中", "新版本就绪后重启 Steam 生效"]];
-  return <><Lead title="运行状态" description="当前会话的运行信息" />{rows.map(([title, value, detail]) => <FormRow key={title} title={title} detail={detail} control={<span className="stt-value-mono stt-spacer-value">{value}</span>} />)}</>;
+  const connected = Boolean(snapshot.channel);
+  return (
+    <div className="stt-status-page">
+      <div className="stt-in">
+        <div className="stt-in-r">
+          <span className="stt-in-t">连接状态</span>
+          <span className="stt-in-x">
+            <span className={`stt-in-dot${connected ? " stt-in-on" : ""}`} />
+            {connected ? "已连接" : "等待连接"}
+            <span className="stt-in-sub"> · {connected ? channelLabel(snapshot.channel) : "SteamTools 与客户端界面之间的连接"}</span>
+          </span>
+          <span className="stt-in-v">v{snapshot.version || "?"}</span>
+        </div>
+        <div className="stt-in-r"><span className="stt-in-t">已管理应用</span><span className="stt-in-x"><b>{snapshot.owned_count}</b></span></div>
+        <div className="stt-in-r"><span className="stt-in-t">已启用工具</span><span className="stt-in-x"><b>{enabled}</b> / {snapshot.tools.length}</span></div>
+        <div className="stt-in-r"><span className="stt-in-t">自动更新</span><span className="stt-in-x">{snapshot.update_status || "检查中"}</span></div>
+      </div>
+      <div className="stt-in stt-ab">
+        {snapshot.about.map(([label, text]) => (
+          <div key={label} className="stt-in-r">
+            <span className="stt-in-t">{label}</span>
+            <span className="stt-in-x">{text}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
 }
 
 export function PageBody({ page, snapshot }: { page: string; snapshot: ConfigSnapshot }) {
-  if (page === "source") return <SourcesPage snapshot={snapshot} />;
+  if (page === "source") return <ConfigPage snapshot={snapshot} />;
   if (page === "apps") return <AppsPage snapshot={snapshot} />;
   if (page === "lua") return <LuaPage snapshot={snapshot} />;
   if (page === "status") return <StatusPage snapshot={snapshot} />;
   return <ToolsPage snapshot={snapshot} />;
-}
-
-export function PageNotice({ snapshot }: { snapshot: ConfigSnapshot }) {
-  // 空 note 不占底部空间; 有内容时贴在 pane 底部.
-  return snapshot.note ? <Notice message={snapshot.note} /> : null;
 }

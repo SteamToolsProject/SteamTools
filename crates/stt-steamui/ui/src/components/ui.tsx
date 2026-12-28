@@ -9,13 +9,14 @@ export function Icon({ path }: { path: string }) {
   );
 }
 
-export function Button({ children, danger = false, onClick, disabled = false }: {
+export function Button({ children, danger = false, primary = false, onClick, disabled = false }: {
   children: ComponentChildren;
   danger?: boolean;
+  primary?: boolean;
   onClick?: JSX.MouseEventHandler<HTMLButtonElement>;
   disabled?: boolean;
 }) {
-  return <button type="button" className={`stt-button${danger ? " stt-button-danger" : ""}`} onClick={onClick} disabled={disabled}>{children}</button>;
+  return <button type="button" className={`stt-button${primary ? " stt-button-primary" : ""}${danger ? " stt-button-danger" : ""}`} onClick={onClick} disabled={disabled}>{children}</button>;
 }
 
 export function Toggle({ checked, onChange, label, disabled = false }: { checked: boolean; onChange: () => void; label: string; disabled?: boolean }) {
@@ -40,42 +41,20 @@ export function Segmented({ values, current, labels, label = "选项", onChange 
   );
 }
 
-export function FormRow({ title, detail, mono = false, control }: {
+export function FormRow({ title, detail, control }: {
   title: ComponentChildren;
   detail?: string;
-  mono?: boolean;
   control?: ComponentChildren;
 }) {
   return (
     <div className="stt-row">
       <div className="stt-row-main">
-        <div className={`stt-row-title${mono ? " stt-row-title-mono" : ""}`} title={typeof title === "string" ? title : undefined}>{title}</div>
+        <div className="stt-row-title" title={typeof title === "string" ? title : undefined}>{title}</div>
         {detail ? <div className="stt-row-detail" title={detail}>{detail}</div> : null}
       </div>
       {control ? <div className="stt-row-control">{control}</div> : null}
     </div>
   );
-}
-
-function channelText(channel: string): string {
-  if (channel === "pipe") return "高速通道";
-  if (channel.startsWith("127.")) return "兼容通道";
-  return channel;
-}
-
-export function Lead({ title, description, channel }: { title: string; description: string; channel?: string }) {
-  void title;
-  return (
-    <div className="stt-lead">
-      <div className="stt-description">{description}</div>
-      {channel !== undefined ? <div className="stt-channel"><span className="stt-channel-dot" /><span>{channel ? `通道已连接 · ${channelText(channel)}` : "等待通道"}</span></div> : null}
-    </div>
-  );
-}
-
-export function Notice({ message }: { message: string }) {
-  const error = message.startsWith("失败");
-  return <div className={`stt-note${error ? " stt-note-error" : ""}`} role={error ? "alert" : "status"}>{message}</div>;
 }
 
 export function EmptyState({ title, detail }: { title: string; detail: string }) {

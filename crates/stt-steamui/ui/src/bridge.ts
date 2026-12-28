@@ -29,13 +29,12 @@ export interface ConfigSnapshot {
   inject_enabled: boolean;
   inject_library_x64: string;
   inject_library_x86: string;
-  lua_paths: string[];
-  lua_dir: string;
   owned_count: number;
   epoch: number;
   channel: string;
   note: string;
   update_status: string;
+  about: [string, string][];
   managed: number[];
   managed_names: Record<string, string>;
   managed_capsules: Record<string, string>;
@@ -58,8 +57,6 @@ export type ConfigIntent =
   | { kind: "set_inject_enabled"; on: boolean }
   | { kind: "set_inject_library_x64"; value: string }
   | { kind: "set_inject_library_x86"; value: string }
-  | { kind: "add_lua_path"; value: string }
-  | { kind: "remove_lua_path"; value: string }
   | { kind: "refresh_app"; app_id: number }
   | { kind: "complete_dlc"; app_id: number }
   | { kind: "remove_app"; app_id: number }
@@ -107,13 +104,12 @@ export const EMPTY_SNAPSHOT: ConfigSnapshot = {
   inject_enabled: false,
   inject_library_x64: "",
   inject_library_x86: "",
-  lua_paths: [],
-  lua_dir: "",
   owned_count: 0,
   epoch: 0,
   channel: "",
   note: "",
   update_status: "",
+  about: [],
   managed: [],
   managed_names: {},
   managed_capsules: {},
