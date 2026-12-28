@@ -3,6 +3,7 @@
 use serde_json::Value;
 use stt_config::{ConfigIntent, ConfigSnapshot};
 
+use crate::ui_kit::UiInfobar;
 use crate::ui_notice::UiNotice;
 
 /// 一次 tick 最多认这么多条意图; 页面刷再多也没用.
@@ -185,19 +186,49 @@ pub const LIBRARY_MENU_JS: &str = r##"
 })()
 "##;
 
+/// 右键菜单里 DLC 那一项: 未解锁给解锁, 已解锁给状态或补全.
+fn library_menu_dlc_item(managed: bool, dlc_only: bool, missing_dlc: Option<u32>) -> String {
+    if managed {
+        return match missing_dlc {
+            Some(0) => "addStatus(\"已补全 DLC\");\n  ".to_owned(),
+            Some(n) => format!("add(\"补全 DLC ({n})\",\"complete_dlc\");\n  "),
+            None => "add(\"补全 DLC\",\"complete_dlc\");\n  ".to_owned(),
+        };
+    }
+    if dlc_only {
+        return match missing_dlc {
+            Some(0) => "addStatus(\"已解锁 DLC\");\n  ".to_owned(),
+            Some(n) => format!("add(\"补充解锁 {n} 个 DLC\",\"complete_dlc\");\n  "),
+            None => "add(\"补全 DLC\",\"complete_dlc\");\n  ".to_owned(),
+        };
+    }
+    "add(\"解锁 DLC\",\"complete_dlc\");\n  ".to_owned()
+}
+
 /// 在 Steam 已生成的菜单底部追加操作. 找不到原生菜单项时不改 DOM.
-pub fn library_menu_inject_js(app_id: u32, managed: bool, point: Option<(i32, i32)>) -> String {
+/// managed 是整包受管; dlc_only 是只解锁了 DLC 的已拥有主游戏;
+/// missing_dlc 是审计出的缺失 DLC 数, None = 还没审出来.
+pub fn library_menu_inject_js(
+    app_id: u32,
+    managed: bool,
+    dlc_only: bool,
+    missing_dlc: Option<u32>,
+    point: Option<(i32, i32)>,
+) -> String {
     let point = point.map_or_else(|| "null".to_owned(), |(x, y)| format!("{{x:{x},y:{y}}}"));
-    let refresh = if managed {
+    let refresh = if managed || dlc_only {
         "add(\"刷新清单\",\"refresh_app\");\n  "
     } else {
         ""
     };
     let remove = if managed {
         "add(\"移除入库\",\"remove_app\");\n  "
+    } else if dlc_only {
+        "add(\"移除 DLC 解锁\",\"remove_app\");\n  "
     } else {
         ""
     };
+    let unlock = library_menu_dlc_item(managed, dlc_only, missing_dlc);
     format!(
         r##"(function(){{
   var d=document,b=d.body,out={{s:"skip",w:window.innerWidth,h:window.innerHeight}},point={point};
@@ -263,6 +294,18 @@ pub fn library_menu_inject_js(app_id: u32, managed: bool, point: Option<(i32, i3
     }},true);
     parent.appendChild(row);
   }}
+  function addStatus(label){{
+    var row=sample.cloneNode(false);
+    if(row.removeAttribute){{row.removeAttribute("id");row.removeAttribute("aria-checked");}}
+    row.setAttribute("data-stt-menu-group","1");
+    row.setAttribute("role","menuitem");
+    row.setAttribute("aria-disabled","true");
+    row.textContent=label;
+    row.style.opacity="0.55";
+    row.style.cursor="default";
+    row.addEventListener("click",function(ev){{ev.preventDefault();ev.stopPropagation();}},true);
+    parent.appendChild(row);
+  }}
   var nativeSep=parent.querySelector('[role="separator"]'),sep;
   if(nativeSep){{sep=nativeSep.cloneNode(false);}}
   else{{
@@ -273,8 +316,8 @@ pub fn library_menu_inject_js(app_id: u32, managed: bool, point: Option<(i32, i3
   if(sep.removeAttribute)sep.removeAttribute("id");
   sep.setAttribute("data-stt-menu-group","1");
   parent.appendChild(sep);
-  {refresh}add("导出清单包","export_package");
-  {remove}fitPopup(popupRoot(parent));
+  {refresh}{unlock}{remove}add("导出清单包","export_package");
+  fitPopup(popupRoot(parent));
   out.s="injected";out.app_id={app_id};out.native_items=items.length;
   return out;
 }})()"##
@@ -298,6 +341,12 @@ pub fn managed_apps_js(ids: &[u32]) -> String {
     format!("window.__SteamToolsManaged=[{}];", list.join(","))
 }
 
+/// 只解锁了 DLC 的主游戏列表, 商店页据此区分整包入库与只写 DLC.
+pub fn dlc_only_apps_js(ids: &[u32]) -> String {
+    let list: Vec<String> = ids.iter().map(u32::to_string).collect();
+    format!("window.__SteamToolsDlcOnly=[{}];", list.join(","))
+}
+
 /// 工具关掉时把右键菜单也撤掉.
 pub const LIBRARY_MENU_TEARDOWN_JS: &str = r##"
 (function(){
@@ -306,6 +355,7 @@ pub const LIBRARY_MENU_TEARDOWN_JS: &str = r##"
   window.__SteamToolsMenuHandler=null;
   window.__SteamToolsMenuContext=null;
   window.__SteamToolsManaged=[];
+  window.__SteamToolsDlcOnly=[];
   return "off";
 })()
 "##;
@@ -376,6 +426,14 @@ pub trait PanelBridge {
     fn snapshot(&mut self) -> Option<ConfigSnapshot>;
     /// 受管 app, 宿主应缓存别每轮扫盘.
     fn managed_apps(&mut self) -> Vec<u32>;
+    /// 只解锁了 DLC 的已拥有主游戏.
+    fn dlc_only_apps(&mut self) -> Vec<u32> {
+        Vec::new()
+    }
+    /// 受管 app 的缺失 DLC 数; None = 还没审出来 (会顺带触发审计).
+    fn missing_dlc(&mut self, _app_id: u32) -> Option<u32> {
+        None
+    }
     /// 页面发回来的改动.
     fn on_intents(&mut self, intents: &[ConfigIntent]);
     /// 认不出导航行时的候选样本, 供勘察.
@@ -386,6 +444,10 @@ pub trait PanelBridge {
     }
     /// 提示已在页面上弹出来.
     fn on_notice_shown(&mut self, _app_id: u32) {}
+    /// 待推到 Steam 视图的信息条.
+    fn take_infobars(&mut self) -> Vec<UiInfobar> {
+        Vec::new()
+    }
 }
 
 /// 跨轮次记住的东西: 同一份快照不重复推.
@@ -460,7 +522,7 @@ impl PanelState {
     }
 
     /// 面板画在哪个视图, 网页视图优先.
-    fn owner(&self) -> Option<&str> {
+    pub(crate) fn owner(&self) -> Option<&str> {
         // 首轮用本轮数据, 不然要白等一轮.
         let seen = if self.views.is_empty() {
             &self.pending
@@ -506,6 +568,10 @@ impl PanelState {
 
     pub(crate) fn request_open(&mut self) {
         self.open = true;
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
     }
 }
 
@@ -574,6 +640,10 @@ pub(crate) fn panel_step(
     state.note_view(key, role.hosts_entry, tick.showing);
     // 提示只在当前可见的视图弹一次, 不在每个窗口各画一份.
     if tick.showing && state.owner() == Some(key) {
+        for bar in bridge.take_infobars() {
+            let js = crate::ui_kit::ui_infobar_js(&bar);
+            let _ = target.eval("ui_infobar", &js);
+        }
         if let Some(notice) = bridge.pending_notice() {
             let js = crate::ui_notice::export_done_notice_js(&notice);
             if let Ok(value) = target.eval("ui_notice", &js) {
@@ -818,8 +888,6 @@ fn parse_one(item: &Value) -> Option<ConfigIntent> {
         }
         "set_inject_library_x64" => ConfigIntent::set_inject_library_x64(value),
         "set_inject_library_x86" => ConfigIntent::set_inject_library_x86(value),
-        "add_lua_path" => ConfigIntent::add_lua_path(value),
-        "remove_lua_path" => ConfigIntent::remove_lua_path(value),
         "refresh_app" => ConfigIntent::refresh_app(app_id(item)?),
         "complete_dlc" => ConfigIntent::complete_dlc(app_id(item)?),
         "remove_app" => ConfigIntent::remove_app(app_id(item)?),
@@ -878,6 +946,11 @@ pub(crate) fn parse_library_menu_drain(value: &Value, app_id: u32) -> LibraryMen
             }
             Some("remove_app") => {
                 if let Some(intent) = ConfigIntent::remove_app(app_id) {
+                    intents.push(intent);
+                }
+            }
+            Some("complete_dlc") => {
+                if let Some(intent) = ConfigIntent::complete_dlc(app_id) {
                     intents.push(intent);
                 }
             }
@@ -976,8 +1049,7 @@ mod tests {
     fn intents_are_parsed_and_validated() {
         let tick = parse_panel_tick(&json!({"s":"already","q":[
             {"kind":"set_tool","id":"library_ux","on":false},
-            {"kind":"set_log_level","value":"info"},
-            {"kind":"add_lua_path","value":"D:/lua"}
+            {"kind":"set_log_level","value":"info"}
         ]}));
         assert_eq!(
             tick.intents,
@@ -987,7 +1059,6 @@ mod tests {
                     on: false
                 },
                 ConfigIntent::SetLogLevel("info".into()),
-                ConfigIntent::AddLuaPath("D:/lua".into()),
             ]
         );
         assert_eq!(tick.dropped, 0);
@@ -1131,7 +1202,6 @@ mod tests {
         assert!(PANEL_JS.contains("__SteamToolsPanel"));
         assert!(PANEL_JS.contains("stt-panel"));
         assert!(PANEL_JS.contains("set_tool"));
-        assert!(PANEL_JS.contains("add_lua_path"));
         assert!(PANEL_JS.contains("refresh_app"));
         assert!(PANEL_JS.contains("remove_app"));
         assert!(PANEL_JS.contains("import_lua"));
@@ -1156,7 +1226,10 @@ mod tests {
     #[test]
     fn injected_bundle_is_scoped_and_static() {
         assert!(PANEL_JS.matches("#stt-panel").count() >= 10);
-        assert!(!PANEL_JS.contains("body{"));
+        // CSS 压缩后 .stt-body{ 会撞上 body{ 字面量, 这里只排除无作用域的 body 规则.
+        assert!(!["}body{", "{body{", ",body{", "`body{"]
+            .iter()
+            .any(|p| PANEL_JS.contains(p)));
         assert!(!PANEL_JS.contains("fetch("));
         assert!(!PANEL_JS.contains("XMLHttpRequest"));
         assert!(!PANEL_JS.contains("WebSocket"));
@@ -1216,7 +1289,6 @@ mod tests {
     #[test]
     fn the_bundle_contains_local_draft_pages() {
         assert!(PANEL_JS.contains("catalog_url_template"));
-        assert!(PANEL_JS.contains("lua_paths"));
         assert!(PANEL_JS.contains("set_catalog_url_template"));
     }
 
@@ -1279,6 +1351,10 @@ mod tests {
                 self.seen.push("notice");
                 return Ok(json!("shown"));
             }
+            if js.contains("stt-ui-infobar") {
+                self.seen.push("infobar");
+                return Ok(json!("ok"));
+            }
             if js.starts_with("window.__SteamToolsManaged=") {
                 self.seen.push("managed");
                 return Ok(Value::Null);
@@ -1297,6 +1373,7 @@ mod tests {
         recon: Vec<String>,
         notice: Option<UiNotice>,
         shown_notice: Option<u32>,
+        infobars: Vec<UiInfobar>,
     }
 
     impl PanelBridge for FakeHost {
@@ -1329,6 +1406,9 @@ mod tests {
             if self.notice.as_ref().is_some_and(|n| n.app_id == app_id) {
                 self.notice = None;
             }
+        }
+        fn take_infobars(&mut self) -> Vec<UiInfobar> {
+            std::mem::take(&mut self.infobars)
         }
     }
 
@@ -1526,7 +1606,7 @@ mod tests {
 
     #[test]
     fn native_menu_actions_stay_on_the_active_target_until_the_host_drains_them() {
-        let js = library_menu_inject_js(42, true, None);
+        let js = library_menu_inject_js(42, true, false, None, None);
 
         assert!(js.contains("[role=\"menuitem\"]"));
         assert!(js.contains("sample.cloneNode(false)"));
@@ -1541,12 +1621,52 @@ mod tests {
         assert!(js.contains("刷新清单"));
         assert!(js.contains("导出清单包"));
         assert!(js.contains("移除入库"));
+        assert!(js.contains("补全 DLC"));
         assert!(!js.contains("打开 SteamTools"));
 
-        let export_only = library_menu_inject_js(42, false, None);
+        let export_only = library_menu_inject_js(42, false, false, None, None);
         assert!(export_only.contains("导出清单包"));
         assert!(!export_only.contains("刷新清单"));
         assert!(!export_only.contains("移除入库"));
+        // 未受管 (真拥有) 也能解锁 DLC.
+        assert!(export_only.contains("解锁 DLC"));
+        assert!(export_only.contains("complete_dlc"));
+
+        let dlc_only = library_menu_inject_js(42, false, true, None, None);
+        assert!(dlc_only.contains("刷新清单"));
+        assert!(dlc_only.contains("移除 DLC 解锁"));
+        assert!(dlc_only.contains("补全 DLC"));
+        assert!(dlc_only.contains("complete_dlc"));
+        assert!(!dlc_only.contains("移除入库"));
+    }
+
+    #[test]
+    fn library_menu_dlc_item_follows_audit_state() {
+        // 未受管: 解锁 DLC.
+        let locked = library_menu_inject_js(42, false, false, None, None);
+        assert!(locked.contains("add(\"解锁 DLC\",\"complete_dlc\")"));
+
+        // 只解锁 DLC 且没有新 DLC: 状态项, 不再给解锁动作.
+        let done = library_menu_inject_js(42, false, true, Some(0), None);
+        assert!(done.contains("addStatus(\"已解锁 DLC\")"));
+        assert!(!done.contains("complete_dlc"));
+
+        // 只解锁 DLC 但有新 DLC: 补充解锁 N 个.
+        let new_dlc = library_menu_inject_js(42, false, true, Some(3), None);
+        assert!(new_dlc.contains("add(\"补充解锁 3 个 DLC\",\"complete_dlc\")"));
+
+        // 整包受管且 DLC 齐全: 状态项.
+        let full_done = library_menu_inject_js(42, true, false, Some(0), None);
+        assert!(full_done.contains("addStatus(\"已补全 DLC\")"));
+        assert!(!full_done.contains("complete_dlc"));
+
+        // 整包受管但缺 DLC: 补全 DLC (N).
+        let full_missing = library_menu_inject_js(42, true, false, Some(2), None);
+        assert!(full_missing.contains("add(\"补全 DLC (2)\",\"complete_dlc\")"));
+
+        // 审计还没出来: 回退到可点的补全.
+        let unknown = library_menu_inject_js(42, false, true, None, None);
+        assert!(unknown.contains("add(\"补全 DLC\",\"complete_dlc\")"));
     }
 
     #[test]
@@ -1556,6 +1676,7 @@ mod tests {
             "q": [
                 {"kind": "refresh_app", "app_id": 999},
                 {"kind": "export_package"},
+                {"kind": "complete_dlc"},
                 {"kind": "remove_app"},
                 {"kind": "open_tools"},
                 {"kind": "unknown"}
@@ -1569,6 +1690,7 @@ mod tests {
             vec![
                 ConfigIntent::RefreshApp(42),
                 ConfigIntent::ExportPackage(42),
+                ConfigIntent::CompleteDlc(42),
                 ConfigIntent::RemoveApp(42)
             ]
         );
@@ -1615,6 +1737,11 @@ mod tests {
             "window.__SteamToolsManaged=[7,42];"
         );
         assert_eq!(managed_apps_js(&[]), "window.__SteamToolsManaged=[];");
+        assert_eq!(
+            dlc_only_apps_js(&[7, 42]),
+            "window.__SteamToolsDlcOnly=[7,42];"
+        );
+        assert_eq!(dlc_only_apps_js(&[]), "window.__SteamToolsDlcOnly=[];");
     }
 
     #[test]
@@ -1802,6 +1929,35 @@ mod tests {
         panel_step("t2", &mut hidden, &mut host, &mut state, role(true, false)).unwrap();
         assert!(!hidden.seen.contains(&"notice"));
         assert!(host.notice.is_some());
+    }
+
+    #[test]
+    fn pending_infobars_are_shown_once_in_a_visible_view() {
+        let bar = UiInfobar::new(
+            "stt-job-730",
+            crate::ui_kit::UiTone::Progress,
+            "正在解锁 DLC",
+        )
+        .message("AppID 730 · 已加入队列")
+        .duration(0);
+        let mut page = FakePage::new(json!({"s":"already","want":false,"has":false}));
+        let mut host = FakeHost {
+            infobars: vec![bar.clone()],
+            ..FakeHost::default()
+        };
+        let mut state = PanelState::default();
+        panel_step("t1", &mut page, &mut host, &mut state, role(true, false)).unwrap();
+        assert!(page.seen.contains(&"infobar"));
+        assert!(host.infobars.is_empty());
+
+        let mut hidden = FakePage::new(json!({"s":"already","want":false,"has":false,"vis":false}));
+        let mut host = FakeHost {
+            infobars: vec![bar],
+            ..FakeHost::default()
+        };
+        panel_step("t2", &mut hidden, &mut host, &mut state, role(true, false)).unwrap();
+        assert!(!hidden.seen.contains(&"infobar"));
+        assert_eq!(host.infobars.len(), 1);
     }
 
     #[test]

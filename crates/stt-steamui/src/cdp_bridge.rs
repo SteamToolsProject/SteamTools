@@ -26,6 +26,8 @@ pub struct StorePendingJob {
     pub stage: Option<String>,
     pub dlc_ids: Vec<u32>,
     pub reason: String,
+    /// 真拥有的主游戏只解锁 DLC.
+    pub dlc_only: bool,
 }
 
 impl StorePendingJob {
@@ -43,12 +45,19 @@ pub const CDP_STORE_INJECT_JS: &str = r##"
 (function(){
   window.__SteamToolsPending = window.__SteamToolsPending || [];
   window.__SteamToolsManaged = window.__SteamToolsManaged || [];
+  window.__SteamToolsDlcOnly = window.__SteamToolsDlcOnly || [];
   var href = String(location.href||"");
   var m = String(location.pathname||"").match(/^\/(?:agecheck\/)?app\/(\d+)(?:\/|$)/);
   var appId = m ? m[1] : null;
   if(!appId) return "no-appid";
   function isManaged(){
     var list = window.__SteamToolsManaged || [];
+    var id = Number(appId);
+    for(var i=0;i<list.length;i++){ if(Number(list[i])===id) return true; }
+    return false;
+  }
+  function isDlcOnly(){
+    var list = window.__SteamToolsDlcOnly || [];
     var id = Number(appId);
     for(var i=0;i<list.length;i++){ if(Number(list[i])===id) return true; }
     return false;
@@ -116,36 +125,93 @@ pub const CDP_STORE_INJECT_JS: &str = r##"
     wrap.onclick=null;
     setLabel(wrap, text, false);
   }
-  function enqueue(mode, stage, dlcIds, reason){
+  function enqueue(mode, stage, dlcIds, reason, dlcOnly){
     var item={app_id:Number(appId),mode:mode||"full",reason:reason||"store_btn",href:href,ts:Date.now()};
     if(stage) item.stage=stage;
     if(dlcIds && dlcIds.length) item.dlc_ids=dlcIds;
+    if(dlcOnly) item.dlc_only=true;
     window.__SteamToolsPending.push(item);
   }
-  function openMenu(wrap){
+  // 统一信息条: 点击后立刻给正向反馈, 结果由宿主回写同 id 覆盖.
+  function appName(){
+    var n=document.querySelector("#appHubAppName,.apphub_AppName");
+    return n && n.textContent ? String(n.textContent).trim() : "";
+  }
+  function jobBar(tone, title, detail, duration){
+    try{
+      if(window.__STTUI && window.__STTUI.infobar){
+        var name=appName();
+        var head=name ? (name+" · AppID "+appId) : ("AppID "+appId);
+        window.__STTUI.infobar({id:"stt-job-"+appId, tone:tone, title:title, message:detail ? (head+" · "+detail) : head, duration:duration});
+      }
+    }catch(e){}
+  }
+  function openMenu(wrap, dlcOnly){
     closeMenu();
     if(wrap.getAttribute("data-stt-busy")) return;
+    try{ if(window.__STTUI && window.__STTUI.ensureStyle) window.__STTUI.ensureStyle(); }catch(e){}
     var menu=document.createElement("div");
     menu.id="stt-store-menu";
+    menu.className="stt-ui-menu";
     menu.setAttribute("data-stt-store-menu","1");
-    // 贴近 Steam 上下文菜单: 深底 + 细边 + 轻阴影.
-    menu.style.cssText="position:absolute;z-index:2147483647;min-width:148px;background:#171a21;border:1px solid #3d4450;border-radius:2px;box-shadow:0 0 12px rgba(0,0,0,.55);padding:2px 0;font:13px/1.4 \"Motiva Sans\",Arial,sans-serif;color:#dcdedf;";
-    function addItem(text, fn){
+    menu.setAttribute("role","menu");
+    function addItem(title, hint, fn, primary){
       var row=document.createElement("div");
-      row.textContent=text;
-      row.style.cssText="padding:7px 14px;cursor:pointer;white-space:nowrap;";
-      row.onmouseenter=function(){row.style.background="#1a9fff"; row.style.color="#fff";};
-      row.onmouseleave=function(){row.style.background=""; row.style.color="";};
-      row.onclick=function(ev){try{ev.preventDefault();ev.stopPropagation();}catch(e){} closeMenu(); fn();};
+      row.className="stt-ui-menu-item"+(primary?" stt-ui-menu-item-primary":"");
+      row.setAttribute("role","menuitem");
+      row.tabIndex=0;
+      var text=document.createElement("span");
+      text.className="stt-ui-menu-text";
+      var t=document.createElement("span");
+      t.className="stt-ui-menu-title";
+      t.textContent=title;
+      text.appendChild(t);
+      if(hint){
+        var h=document.createElement("span");
+        h.className="stt-ui-menu-hint";
+        h.textContent=hint;
+        text.appendChild(h);
+      }
+      row.appendChild(text);
+      function run(ev){
+        try{ev.preventDefault();ev.stopPropagation();}catch(e){}
+        closeMenu();
+        fn();
+      }
+      row.onclick=run;
+      row.onkeydown=function(ev){ if(ev.key==="Enter"||ev.key===" ") run(ev); };
       menu.appendChild(row);
     }
-    addItem("全部添加 (含 DLC)", function(){ enqueue("full",null,null,"store_menu"); setBusy(wrap,"已排队"); });
-    addItem("仅游戏", function(){ enqueue("game_only",null,null,"store_menu"); setBusy(wrap,"已排队"); });
-    addItem("选择 DLC…", function(){ enqueue("select_dlc","list",null,"store_dlc"); setBusy(wrap,"加载 DLC…"); });
-    var rect=wrap.getBoundingClientRect();
-    menu.style.left=(rect.left+(window.scrollX||0))+"px";
-    menu.style.top=(rect.bottom+2+(window.scrollY||0))+"px";
+    function addSep(){
+      var sep=document.createElement("div");
+      sep.className="stt-ui-menu-sep";
+      menu.appendChild(sep);
+    }
+    if(dlcOnly){
+      addItem("解锁全部 DLC","自动识别并解锁全部 DLC",function(){ enqueue("full",null,null,"store_menu",true); setBusy(wrap,"已排队"); jobBar("progress","正在解锁 DLC","已加入队列",0); },true);
+      addSep();
+      addItem("选择 DLC…","手动勾选要解锁的 DLC",function(){ enqueue("select_dlc","list",null,"store_dlc",true); setBusy(wrap,"加载 DLC…"); jobBar("progress","正在读取 DLC 列表","",0); });
+    } else {
+      addItem("全部添加 (含 DLC)","游戏本体与全部 DLC",function(){ enqueue("full",null,null,"store_menu"); setBusy(wrap,"已排队"); jobBar("progress","正在添加入库","已加入队列",0); },true);
+      addItem("仅游戏","只添加游戏本体",function(){ enqueue("game_only",null,null,"store_menu"); setBusy(wrap,"已排队"); jobBar("progress","正在添加入库","仅游戏",0); });
+      addSep();
+      addItem("选择 DLC…","手动勾选要添加的 DLC",function(){ enqueue("select_dlc","list",null,"store_dlc"); setBusy(wrap,"加载 DLC…"); jobBar("progress","正在读取 DLC 列表","",0); });
+    }
+    menu.style.left="-9999px";
+    menu.style.top="-9999px";
     (document.body||document.documentElement).appendChild(menu);
+    var rect=wrap.getBoundingClientRect();
+    var mw=menu.offsetWidth||220, mh=menu.offsetHeight||120, gap=4, margin=8;
+    // 右缘对齐按钮, 不压右侧栏; 越界再翻转.
+    var left=rect.right-mw;
+    if(left<margin) left=rect.left;
+    if(left+mw>window.innerWidth-margin) left=window.innerWidth-margin-mw;
+    if(left<margin) left=margin;
+    var top=rect.bottom+gap;
+    if(top+mh>window.innerHeight-margin) top=rect.top-gap-mh;
+    if(top<margin) top=margin;
+    menu.style.left=(left+(window.scrollX||0))+"px";
+    menu.style.top=(top+(window.scrollY||0))+"px";
     setTimeout(function(){
       function onDoc(ev){
         if(menu.contains(ev.target) || wrap.contains(ev.target)) return;
@@ -180,18 +246,52 @@ pub const CDP_STORE_INJECT_JS: &str = r##"
       if(wrap.getAttribute("data-stt-busy")) return;
       enqueue("full",null,null,"store_btn");
       setBusy(wrap,"已排队");
+      jobBar("progress","正在添加入库","已加入队列",0);
     };
     if(parts.chev){
       parts.chev.onclick=function(ev){
         try{ev.preventDefault();ev.stopPropagation();}catch(e){}
         if(wrap.getAttribute("data-stt-busy")) return;
-        openMenu(wrap);
+        openMenu(wrap, false);
+      };
+    }
+  }
+  // 真拥有 / 只解锁 DLC: 蓝钮「解锁 DLC」; 已只写 DLC 时主文案换成已解锁, 主击改为开菜单.
+  function paintDlc(wrap, done){
+    wrap.className="btn_blue_steamui btn_medium";
+    wrap.style.cursor="pointer";
+    wrap.style.display="";
+    wrap.style.alignItems="";
+    wrap.removeAttribute("data-stt-busy");
+    var parts=setLabel(wrap, done ? "已解锁 DLC" : "解锁 DLC", true);
+    parts.main.style.cursor="pointer";
+    if(parts.chev) parts.chev.style.cursor="pointer";
+    parts.main.onclick=function(ev){
+      try{ev.preventDefault();ev.stopPropagation();}catch(e){}
+      if(wrap.getAttribute("data-stt-busy")) return;
+      if(done){ openMenu(wrap, true); return; }
+      enqueue("full",null,null,"store_dlc",true);
+      setBusy(wrap,"已排队");
+      jobBar("progress","正在解锁 DLC","已加入队列",0);
+    };
+    if(parts.chev){
+      parts.chev.onclick=function(ev){
+        try{ev.preventDefault();ev.stopPropagation();}catch(e){}
+        if(wrap.getAttribute("data-stt-busy")) return;
+        openMenu(wrap, true);
       };
     }
   }
   var host = anchorHost();
   var old = document.querySelector("[data-stt-store-btn]");
-  var locked = isManaged() || isOwnedUi();
+  var dlcOnly = isDlcOnly();
+  var managed = isManaged() && !dlcOnly;
+  var unlocked = !managed && (dlcOnly || isOwnedUi());
+  function paint(wrap){
+    if(managed) paintOwned(wrap);
+    else if(unlocked) paintDlc(wrap, dlcOnly);
+    else paintActive(wrap);
+  }
   if(old){
     if(old.getAttribute("data-stt-app") !== String(appId)){
       // app 变了: 重建
@@ -201,10 +301,10 @@ pub const CDP_STORE_INJECT_JS: &str = r##"
       if(old.getAttribute("data-stt-fallback") && host){
         toInline(old); host.appendChild(old);
       }
-      // busy 中不打断; 否则按 managed 重绘 (也清掉旧版 split 的 display:flex 残留).
+      // busy 中不打断; 否则按当前状态重绘 (也清掉旧版 split 的 display:flex 残留).
       if(!old.getAttribute("data-stt-busy")){
-        if(locked) paintOwned(old); else paintActive(old);
-      } else if(locked){
+        paint(old);
+      } else if(managed){
         paintOwned(old);
       }
       return old.getAttribute("data-stt-fallback") && host ? ("moved "+appId) : "already";
@@ -215,7 +315,7 @@ pub const CDP_STORE_INJECT_JS: &str = r##"
   btn.setAttribute("data-stt-store-btn","1");
   btn.setAttribute("data-stt-app", String(appId));
   btn.style.cssText="margin-left:2px;";
-  if(locked) paintOwned(btn); else paintActive(btn);
+  paint(btn);
   if(host){ host.appendChild(btn); return "near-cart "+appId; }
   toFixed(btn);
   (document.body||document.documentElement).appendChild(btn);
@@ -233,11 +333,15 @@ pub const STORE_TEARDOWN_JS: &str = r##"
   var b=document.querySelectorAll("[data-stt-store-btn]");
   var menu=document.getElementById("stt-store-menu");
   var picker=document.getElementById("stt-dlc-picker");
+  var bars=document.getElementById("stt-ui-infobars");
+  var overlays=document.querySelectorAll(".stt-ui-overlay");
   var n=b.length;
   for(var i=0;i<b.length;i++){ if(b[i].remove) b[i].remove(); }
   if(menu && menu.parentNode) menu.parentNode.removeChild(menu);
   if(picker && picker.parentNode) picker.parentNode.removeChild(picker);
-  if(!n && !menu && !picker) return "off";
+  if(bars && bars.parentNode) bars.parentNode.removeChild(bars);
+  for(var j=0;j<overlays.length;j++){ if(overlays[j].parentNode) overlays[j].parentNode.removeChild(overlays[j]); }
+  if(!n && !menu && !picker && !bars && !overlays.length) return "off";
   return "removed";
 })()
 "##;
@@ -257,36 +361,17 @@ pub fn store_missing_key_warn_js(app_id: u32, missing_text: &str) -> String {
         })
         .take(80)
         .collect();
-    format!(
-        r##"(function(){{
-  var d=document,wrap=d.getElementById("stt-missing-key");
-  var text="已添加入库, 但 AppID {app_id} 缺少{safe}, 暂时无法下载。可在 Steam 库中右键该游戏「刷新清单」重试, 数据齐全后可在库中下载。";
-  if(wrap){{ var old=wrap.querySelector(".stt-mk-body"); if(old) old.textContent=text; wrap.style.display=""; return "update"; }}
-  wrap=d.createElement("div");
-  wrap.id="stt-missing-key";
-  wrap.style.cssText="position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;";
-  var box=d.createElement("div");
-  box.style.cssText="max-width:420px;background:#1b2838;border:1px solid #4b6b80;border-radius:6px;padding:16px 20px;color:#c7d5e0;font:13px/1.5 Arial,sans-serif;box-shadow:0 8px 32px rgba(0,0,0,.5);";
-  var title=d.createElement("div");
-  title.textContent="缺少下载数据";
-  title.style.cssText="font-size:15px;font-weight:bold;color:#dbe9f4;margin-bottom:10px;";
-  var body=d.createElement("div");
-  body.className="stt-mk-body";
-  body.textContent=text;
-  var ok=d.createElement("button");
-  ok.textContent="知道了";
-  ok.style.cssText="margin-top:14px;padding:6px 18px;background:#66c0f4;border:none;border-radius:2px;color:#1b2838;font-size:13px;cursor:pointer;";
-  ok.addEventListener("click",function(){{ wrap.style.display="none"; }});
-  ok.addEventListener("keydown",function(ev){{
-    if(ev.key==="Escape"){{ wrap.style.display="none"; }}
-  }});
-  box.appendChild(title); box.appendChild(body); box.appendChild(ok);
-  wrap.appendChild(box);
-  (d.body||d.documentElement).appendChild(wrap);
-  try{{ ok.focus(); }}catch(e){{}}
-  return "shown";
-}})()"##
+    let text = format!(
+        "已添加入库, 但 AppID {app_id} 缺少{safe}, 暂时无法下载。可在 Steam 库中右键该游戏「刷新清单」重试, 数据齐全后可在库中下载。"
+    );
+    let modal = crate::ui_kit::UiModal::new(
+        "stt-missing-key",
+        crate::ui_kit::UiTone::Warning,
+        "缺少下载数据",
     )
+    .message(text)
+    .action(crate::ui_kit::UiAction::new("知道了").primary());
+    crate::ui_kit::ui_modal_js(&modal)
 }
 
 /// 把结果写回按钮, 只改对得上 app 的那个.
@@ -310,7 +395,7 @@ pub fn store_button_result_js(app_id: u32, ok: bool, label: &str) -> String {
     b.setAttribute('data-stt-app', id);\n    \
     b.className='btn_grey_steamui btn_medium';\n    \
     b.style.cursor='default';\n    \
-    if('{safe}'.indexOf('已添加')===0){{ b.removeAttribute('data-stt-busy'); }}\n    \
+    if('{safe}'.indexOf('已添加')===0||'{safe}'.indexOf('已解锁')===0){{ b.removeAttribute('data-stt-busy'); }}\n    \
     else {{ b.setAttribute('data-stt-busy','1'); }}\n    \
     b.innerHTML='';\n    \
     var sp=document.createElement('span');\n    \
@@ -320,68 +405,50 @@ pub fn store_button_result_js(app_id: u32, ok: bool, label: &str) -> String {
     )
 }
 
-/// 打开 DLC 多选浮层.
-pub fn store_dlc_picker_js(app_id: u32, items_json: &str, truncated: bool) -> String {
+/// 打开 DLC 多选浮层; dlc_only 时标题/按钮/空选行为换成解锁文案.
+pub fn store_dlc_picker_js(
+    app_id: u32,
+    items_json: &str,
+    truncated: bool,
+    dlc_only: bool,
+) -> String {
     let foot = if truncated {
         "列表已截断, 仅显示部分候选"
     } else {
         ""
     };
+    let title = if dlc_only {
+        "选择要解锁的 DLC"
+    } else {
+        "选择要添加的 DLC"
+    };
+    let ok_label = if dlc_only {
+        "确认解锁"
+    } else {
+        "确认添加"
+    };
+    let empty_text = if dlc_only {
+        "未找到可解锁的 DLC"
+    } else {
+        "未找到 DLC, 确认将仅添加主游戏"
+    };
+    let empty_guard = if dlc_only {
+        "if(!ids.length){ api.close(); return; }\n        "
+    } else {
+        ""
+    };
+    let commit_flag = if dlc_only { ",dlc_only:true" } else { "" };
+    let progress_title = if dlc_only {
+        "正在解锁 DLC"
+    } else {
+        "正在添加入库"
+    };
     format!(
-        r##"(function(){{
+        r##"{kit}
+;(function(){{
   var d=document, appId={app_id};
-  var old=d.getElementById("stt-dlc-picker");
-  if(old && old.parentNode) old.parentNode.removeChild(old);
   var items={items_json};
-  var wrap=d.createElement("div");
-  wrap.id="stt-dlc-picker";
-  wrap.style.cssText="position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;";
-  var box=d.createElement("div");
-  box.style.cssText="width:min(440px,92vw);max-height:80vh;display:flex;flex-direction:column;background:#1b2838;border:1px solid #4b6b80;border-radius:6px;padding:14px 16px;color:#c7d5e0;font:13px/1.45 Arial,sans-serif;box-shadow:0 8px 32px rgba(0,0,0,.5);";
-  var title=d.createElement("div");
-  title.textContent="选择要添加的 DLC";
-  title.style.cssText="font-size:15px;font-weight:bold;color:#dbe9f4;margin-bottom:8px;";
-  var sub=d.createElement("div");
-  sub.textContent="AppID "+appId+(items.length?(" · "+items.length+" 项"):" · 未找到 DLC");
-  sub.style.cssText="color:#8f98a0;margin-bottom:10px;font-size:12px;";
-  var tools=d.createElement("div");
-  tools.style.cssText="display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap;";
-  function mkBtn(t){{ var b=d.createElement("button"); b.textContent=t; b.style.cssText="padding:4px 10px;background:#2a475e;border:1px solid #4b6b80;border-radius:2px;color:#c7d5e0;cursor:pointer;font-size:12px;"; return b; }}
-  var all=mkBtn("全选"), none=mkBtn("全不选");
-  tools.appendChild(all); tools.appendChild(none);
-  var filter=d.createElement("input");
-  filter.placeholder="筛选…";
-  filter.style.cssText="flex:1;min-width:120px;padding:4px 8px;background:#0e1621;border:1px solid #4b6b80;border-radius:2px;color:#c7d5e0;";
-  tools.appendChild(filter);
-  var list=d.createElement("div");
-  list.style.cssText="overflow:auto;flex:1;min-height:120px;max-height:46vh;border:1px solid #2a475e;border-radius:3px;padding:4px 0;";
-  var checks=[];
-  function render(q){{
-    list.innerHTML=""; checks=[];
-    q=(q||"").toLowerCase();
-    for(var i=0;i<items.length;i++){{
-      var it=items[i]; var name=String(it.name||("DLC "+it.id));
-      if(q && name.toLowerCase().indexOf(q)<0 && String(it.id).indexOf(q)<0) continue;
-      var row=d.createElement("label");
-      row.style.cssText="display:flex;gap:8px;align-items:flex-start;padding:6px 10px;cursor:pointer;";
-      var cb=d.createElement("input"); cb.type="checkbox"; cb.checked=true; cb.value=String(it.id);
-      var tx=d.createElement("span"); tx.textContent=name+"  ("+it.id+")";
-      row.appendChild(cb); row.appendChild(tx); list.appendChild(row); checks.push(cb);
-    }}
-    if(!checks.length){{ var empty=d.createElement("div"); empty.textContent=items.length?"无匹配项":"未找到 DLC, 确认将仅添加主游戏"; empty.style.cssText="padding:16px;color:#8f98a0;"; list.appendChild(empty); }}
-  }}
-  render("");
-  all.onclick=function(){{ for(var i=0;i<checks.length;i++) checks[i].checked=true; }};
-  none.onclick=function(){{ for(var i=0;i<checks.length;i++) checks[i].checked=false; }};
-  filter.oninput=function(){{ render(filter.value); }};
-  var foot=d.createElement("div");
-  foot.textContent="{foot}";
-  foot.style.cssText="color:#8f98a0;font-size:11px;margin-top:6px;min-height:14px;";
-  var actions=d.createElement("div");
-  actions.style.cssText="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;";
-  var cancel=mkBtn("取消"); var ok=mkBtn("确认添加");
-  ok.style.background="#66c0f4"; ok.style.color="#1b2838"; ok.style.border="none";
-  function close(){{ if(wrap.parentNode) wrap.parentNode.removeChild(wrap); }}
+  var committed=false;
   function restoreBtn(){{
     var nodes=d.querySelectorAll("[data-stt-store-btn]");
     for(var i=0;i<nodes.length;i++){{
@@ -390,30 +457,135 @@ pub fn store_dlc_picker_js(app_id: u32, items_json: &str, truncated: bool) -> St
       b.removeAttribute("data-stt-busy");
     }}
   }}
-  cancel.onclick=function(){{ close(); restoreBtn(); }};
-  ok.onclick=function(){{
-    var ids=[];
-    for(var i=0;i<checks.length;i++){{ if(checks[i].checked) ids.push(Number(checks[i].value)); }}
-    window.__SteamToolsPending=window.__SteamToolsPending||[];
-    window.__SteamToolsPending.push({{app_id:Number(appId),mode:"select_dlc",stage:"commit",dlc_ids:ids,reason:"store_dlc",href:String(location.href||""),ts:Date.now()}});
-    close();
-    var nodes=d.querySelectorAll("[data-stt-store-btn]");
-    for(var j=0;j<nodes.length;j++){{
-      var b=nodes[j];
-      if(b.getAttribute("data-stt-app")!==String(appId)) continue;
-      b.setAttribute("data-stt-busy","1");
-      b.className="btn_grey_steamui btn_medium";
-      b.style.cursor="default";
-      b.innerHTML="";
-      var sp=d.createElement("span"); sp.setAttribute("data-stt-main","1"); sp.textContent="已排队"; b.appendChild(sp);
-    }}
-  }};
-  actions.appendChild(cancel); actions.appendChild(ok);
-  box.appendChild(title); box.appendChild(sub); box.appendChild(tools); box.appendChild(list); box.appendChild(foot); box.appendChild(actions);
-  wrap.appendChild(box);
-  (d.body||d.documentElement).appendChild(wrap);
+  if(window.__STTUI && window.__STTUI.closeInfobar) window.__STTUI.closeInfobar("stt-job-"+appId);
+  var nameEl=d.querySelector("#appHubAppName,.apphub_AppName");
+  var gameName=nameEl && nameEl.textContent ? String(nameEl.textContent).trim() : "";
+  var jobHead=gameName ? (gameName+" · AppID "+appId) : ("AppID "+appId);
+  var selected={{}};
+  for(var si=0;si<items.length;si++) selected[String(items[si].id)]=true;
+  window.__STTUI.modal({{
+    id:"stt-dlc-picker",
+    tone:"info",
+    icon:"list",
+    title:"{title}",
+    headline:gameName,
+    subtitle:"AppID "+appId+(items.length?(" · "+items.length+" 个 DLC"):" · 未找到 DLC"),
+    width:520,
+    onClose:function(){{ if(!committed) restoreBtn(); }},
+    content:function(body, api){{
+      var fwrap=d.createElement("div");
+      fwrap.className="stt-ui-picker-filter-wrap";
+      var fi=d.createElement("span");
+      fi.className="stt-ui-picker-filter-icon";
+      fi.innerHTML='<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+      var filter=d.createElement("input");
+      filter.className="stt-ui-picker-filter";
+      filter.placeholder="筛选 DLC 名称或 AppID…";
+      fwrap.appendChild(fi); fwrap.appendChild(filter);
+      body.appendChild(fwrap);
+      var bar=d.createElement("div");
+      bar.className="stt-ui-picker-bar";
+      var count=d.createElement("span");
+      count.className="stt-ui-picker-count";
+      var links=d.createElement("div");
+      links.className="stt-ui-picker-links";
+      function mkLink(t){{ var b=d.createElement("button"); b.type="button"; b.className="stt-ui-picker-link"; b.textContent=t; return b; }}
+      var all=mkLink("全选"), none=mkLink("全不选");
+      links.appendChild(all); links.appendChild(none);
+      bar.appendChild(count); bar.appendChild(links);
+      body.appendChild(bar);
+      var list=d.createElement("div");
+      list.className="stt-ui-picker-list";
+      body.appendChild(list);
+      var summary=d.createElement("span");
+      summary.className="stt-ui-foot-note";
+      api.foot.insertBefore(summary, api.foot.firstChild);
+      var checks=[];
+      function isSelected(id){{ return selected[String(id)]!==false; }}
+      function selectedCount(){{
+        var n=0;
+        for(var i=0;i<items.length;i++){{ if(isSelected(items[i].id)) n++; }}
+        return n;
+      }}
+      function updateCount(){{ summary.textContent="已选 "+selectedCount()+" / "+items.length+" 项"; }}
+      function render(q){{
+        list.innerHTML=""; checks=[];
+        q=(q||"").toLowerCase();
+        var shown=0;
+        for(var i=0;i<items.length;i++){{
+          var it=items[i];
+          var id=String(it.id);
+          var name=String(it.name||("DLC "+id));
+          if(q && name.toLowerCase().indexOf(q)<0 && id.indexOf(q)<0) continue;
+          shown++;
+          var row=d.createElement("label");
+          row.className="stt-ui-picker-row";
+          var cb=d.createElement("input");
+          cb.type="checkbox"; cb.value=id; cb.checked=isSelected(id);
+          (function(itemId, box){{
+            box.onchange=function(){{ selected[itemId]=box.checked; updateCount(); }};
+          }})(id, cb);
+          var tx=d.createElement("span");
+          tx.className="stt-ui-picker-name";
+          tx.textContent=name;
+          tx.title=name;
+          row.appendChild(cb); row.appendChild(tx);
+          if(name.indexOf(id)<0){{
+            var idEl=d.createElement("span");
+            idEl.className="stt-ui-picker-id";
+            idEl.textContent=id;
+            row.appendChild(idEl);
+          }}
+          list.appendChild(row); checks.push(cb);
+        }}
+        if(!shown){{
+          var empty=d.createElement("div");
+          empty.className="stt-ui-picker-empty";
+          empty.textContent=items.length?"无匹配项":"{empty_text}";
+          list.appendChild(empty);
+        }}
+        count.textContent=q?("匹配 "+shown+" / "+items.length+" 项"):("共 "+items.length+" 项");
+        updateCount();
+      }}
+      render("");
+      all.onclick=function(){{ for(var i=0;i<checks.length;i++){{ selected[checks[i].value]=true; checks[i].checked=true; }} updateCount(); }};
+      none.onclick=function(){{ for(var i=0;i<checks.length;i++){{ selected[checks[i].value]=false; checks[i].checked=false; }} updateCount(); }};
+      filter.oninput=function(){{ render(filter.value); }};
+      if("{foot}"){{
+        var foot=d.createElement("div");
+        foot.className="stt-ui-picker-foot";
+        foot.textContent="{foot}";
+        body.appendChild(foot);
+      }}
+    }},
+    actions:[
+      {{ label:"取消", kind:"secondary" }},
+      {{ label:"{ok_label}", kind:"primary", close:false, onClick:function(api){{
+        var ids=[];
+        for(var i=0;i<items.length;i++){{ if(selected[String(items[i].id)]!==false) ids.push(Number(items[i].id)); }}
+        {empty_guard}committed=true;
+        window.__SteamToolsPending=window.__SteamToolsPending||[];
+        window.__SteamToolsPending.push({{app_id:Number(appId),mode:"select_dlc",stage:"commit",dlc_ids:ids,reason:"store_dlc",href:String(location.href||""),ts:Date.now(){commit_flag}}});
+        api.close();
+        var nodes=d.querySelectorAll("[data-stt-store-btn]");
+        for(var j=0;j<nodes.length;j++){{
+          var b=nodes[j];
+          if(b.getAttribute("data-stt-app")!==String(appId)) continue;
+          b.setAttribute("data-stt-busy","1");
+          b.className="btn_grey_steamui btn_medium";
+          b.style.cursor="default";
+          b.innerHTML="";
+          var sp=d.createElement("span"); sp.setAttribute("data-stt-main","1"); sp.textContent="已排队"; b.appendChild(sp);
+        }}
+        if(window.__STTUI && window.__STTUI.infobar){{
+          window.__STTUI.infobar({{id:"stt-job-"+appId, tone:"progress", title:"{progress_title}", message:jobHead+" · 已选择 "+ids.length+" 个 DLC", duration:0}});
+        }}
+      }} }}
+    ]
+  }});
   return "picker";
-}})()"##
+}})()"##,
+        kit = crate::ui_kit::ui_kit_js()
     )
 }
 
@@ -427,15 +599,20 @@ pub fn store_dlc_picker_error_js(app_id: u32, message: &str) -> String {
         })
         .take(40)
         .collect();
+    let bar = crate::ui_kit::UiInfobar::new(
+        format!("stt-job-{app_id}"),
+        crate::ui_kit::UiTone::Danger,
+        "DLC 列表失败",
+    )
+    .message(format!("AppID {app_id} · {safe}"))
+    .duration(0);
     format!(
-        "(function(){{\n  var id=String({app_id});\n  \
+        "{}\n;(function(){{\n  var id=String({app_id});\n  \
   var nodes=document.querySelectorAll('[data-stt-store-btn]');\n  \
   for(var i=0;i<nodes.length;i++){{\n    var b=nodes[i];\n    \
     if(b.getAttribute('data-stt-app')!==id) continue;\n    \
-    b.removeAttribute('data-stt-busy');\n    \
-    b.className='btn_grey_steamui btn_medium';\n    b.style.cursor='default';\n    \
-    b.innerHTML=''; var sp=document.createElement('span');\n    \
-    sp.setAttribute('data-stt-main','1'); sp.textContent='{safe}'; b.appendChild(sp);\n  }}\n  return 'err';\n}})()"
+    b.removeAttribute('data-stt-busy');\n  }}\n  return 'err';\n}})()",
+        crate::ui_kit::ui_infobar_js(&bar)
     )
 }
 
@@ -579,6 +756,7 @@ pub fn poll_store_cdp(host_port: &str, inject_js: &str) -> StoreCdpPoll {
                             && j.mode == job.mode
                             && j.stage == job.stage
                             && j.dlc_ids == job.dlc_ids
+                            && j.dlc_only == job.dlc_only
                     }) {
                         out.pending_app_ids.push(job.app_id);
                         out.pending_jobs.push(job);
@@ -782,6 +960,45 @@ pub fn run_store_cdp_loop_with_js(
     }
 }
 
+/// 处理单个视图; 返回 (是否刚打开面板, 是否刚收到打开请求).
+fn poll_panel_target(
+    t: &PageTarget,
+    bridge: &mut dyn PanelBridge,
+    state: &mut PanelState,
+    enabled: bool,
+    on_log: &mut dyn FnMut(String),
+) -> (bool, bool) {
+    let mut ws = match WsClient::connect(&t.ws, Duration::from_millis(1500)) {
+        Ok(w) => w,
+        Err(_) => return (false, false),
+    };
+    let role = ViewRole {
+        enabled,
+        hosts_entry: hosts_nav_entry(&t.url, &t.title),
+    };
+    let mut page = WsEval {
+        ws: &mut ws,
+        target_id: &t.key,
+        url: &t.url,
+        on_log,
+    };
+    match panel_step(&t.key, &mut page, bridge, state, role) {
+        Ok(out) => {
+            let opened = out.opened;
+            let asked = out.asked;
+            log_panel_step(&out, &t.title, on_log);
+            (opened, asked)
+        }
+        Err(e) => {
+            on_log(format!(
+                "config_ui=page_err title={} {e}",
+                clip(&t.title, 32)
+            ));
+            (false, false)
+        }
+    }
+}
+
 /// 配置页一轮, 走端口通道.
 pub(crate) fn poll_panel_cdp(
     host_port: &str,
@@ -795,30 +1012,22 @@ pub(crate) fn poll_panel_cdp(
         return;
     };
     state.begin_round();
+    let mut opened = false;
+    let mut asked = false;
     for t in &targets {
         if !wants_panel_tick(&t.url, &t.title) {
             continue;
         }
-        let mut ws = match WsClient::connect(&t.ws, Duration::from_millis(1500)) {
-            Ok(w) => w,
-            Err(_) => continue,
-        };
-        let role = ViewRole {
-            enabled,
-            hosts_entry: hosts_nav_entry(&t.url, &t.title),
-        };
-        let mut page = WsEval {
-            ws: &mut ws,
-            target_id: &t.key,
-            url: &t.url,
-            on_log,
-        };
-        match panel_step(&t.key, &mut page, bridge, state, role) {
-            Ok(out) => log_panel_step(&out, &t.title, on_log),
-            Err(e) => on_log(format!(
-                "config_ui=page_err title={} {e}",
-                clip(&t.title, 32)
-            )),
+        let (o, a) = poll_panel_target(t, bridge, state, enabled, on_log);
+        opened |= o;
+        asked |= a;
+    }
+    // 入口和面板可能在不同视图: 本轮刚收到打开请求时, 立刻补一轮 owner, 不等下个 600ms.
+    if asked && !opened && state.is_open() {
+        if let Some(owner) = state.owner().map(str::to_owned) {
+            if let Some(t) = targets.iter().find(|t| t.key == owner) {
+                poll_panel_target(t, bridge, state, enabled, on_log);
+            }
         }
     }
     // 右键后 Steam 才创建独立 popup; 重新取一次 target, 不必等下一轮.
@@ -920,13 +1129,19 @@ fn poll_library_menu_cdp(
     else {
         return;
     };
-    let managed = bridge.managed_apps().contains(&app_id);
+    let dlc_only = bridge.dlc_only_apps().contains(&app_id);
+    let managed = !dlc_only && bridge.managed_apps().contains(&app_id);
+    let missing_dlc = if managed || dlc_only {
+        bridge.missing_dlc(app_id)
+    } else {
+        None
+    };
     if let Some(target) = targets.iter().find(|target| target.key == source_key) {
         let result =
             WsClient::connect(&target.ws, Duration::from_millis(1500)).and_then(|mut page| {
                 page.eval(
                     "library_menu_install",
-                    &library_menu_inject_js(app_id, managed, point),
+                    &library_menu_inject_js(app_id, managed, dlc_only, missing_dlc, point),
                 )
             });
         match result {
@@ -958,7 +1173,7 @@ fn poll_library_menu_cdp(
             WsClient::connect(&target.ws, Duration::from_millis(1500)).and_then(|mut page| {
                 page.eval(
                     "library_menu_install",
-                    &library_menu_inject_js(app_id, managed, None),
+                    &library_menu_inject_js(app_id, managed, dlc_only, missing_dlc, None),
                 )
             });
         let value = match result {
@@ -1282,12 +1497,17 @@ pub fn parse_pending_jobs(v: &Value) -> Vec<StorePendingJob> {
             .and_then(Value::as_str)
             .unwrap_or("store_btn")
             .to_owned();
+        let dlc_only = item
+            .get("dlc_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         out.push(StorePendingJob {
             app_id,
             mode,
             stage,
             dlc_ids,
             reason,
+            dlc_only,
         });
     }
     out
@@ -1867,6 +2087,52 @@ mod tests {
         assert!(s.contains("agecheck"));
         assert!(s.contains("已添加入库"));
         assert!(s.contains("添加入库"));
+        // 真拥有 / 只解锁 DLC 的第三态.
+        assert!(s.contains("__SteamToolsDlcOnly"));
+        assert!(s.contains("isDlcOnly"));
+        assert!(s.contains("解锁 DLC"));
+        assert!(s.contains("已解锁 DLC"));
+        assert!(s.contains("dlc_only=true"));
+        // 点击后立刻弹信息条, 结果由宿主回写同 id.
+        assert!(s.contains("jobBar"));
+        assert!(s.contains("__STTUI"));
+        assert!(s.contains("正在解锁 DLC"));
+        assert!(s.contains("正在添加入库"));
+        // 下拉菜单走套件样式, 右缘对齐按钮.
+        assert!(s.contains("stt-ui-menu"));
+        assert!(s.contains("stt-ui-menu-item"));
+        assert!(s.contains("stt-ui-menu-sep"));
+        assert!(s.contains("rect.right-mw"));
+    }
+
+    #[test]
+    fn dlc_picker_texts_follow_dlc_only() {
+        let normal = store_dlc_picker_js(730, "[]", false, false);
+        assert!(normal.contains("选择要添加的 DLC"));
+        assert!(normal.contains("确认添加"));
+        assert!(!normal.contains("dlc_only:true"));
+        assert!(!normal.contains("if(!ids.length)"));
+        // 走统一弹窗套件.
+        assert!(normal.contains("window.__STTUI.modal("));
+        assert!(normal.contains("stt-ui-picker-list"));
+        assert!(normal.contains("stt-ui-picker-filter-wrap"));
+        assert!(normal.contains("stt-ui-picker-bar"));
+        assert!(normal.contains("stt-ui-picker-link"));
+        assert!(normal.contains("stt-ui-picker-name"));
+        assert!(normal.contains("stt-ui-picker-id"));
+        assert!(normal.contains("stt-ui-foot-note"));
+        assert!(normal.contains("icon:\"list\""));
+        // 筛选不丢已选项, 已选计数跟着更新.
+        assert!(normal.contains("selected[itemId]=box.checked"));
+        assert!(normal.contains("已选 "));
+        let owned = store_dlc_picker_js(730, "[]", false, true);
+        assert!(owned.contains("选择要解锁的 DLC"));
+        assert!(owned.contains("确认解锁"));
+        assert!(owned.contains("未找到可解锁的 DLC"));
+        assert!(owned.contains("dlc_only:true"));
+        // 空选直接取消, 不入队.
+        assert!(owned.contains("if(!ids.length){ api.close(); return; }"));
+        assert!(owned.contains("正在解锁 DLC"));
     }
 
     #[test]
@@ -1878,6 +2144,8 @@ mod tests {
         assert!(js.contains("已添加入库 570"));
         // 最终文案以已添加开头就清 busy (含缺数据/未同步).
         assert!(js.contains("indexOf('已添加')===0"));
+        // 已解锁文案同样清 busy.
+        assert!(js.contains("indexOf('已解锁')===0"));
         // 危险字符不能原样进脚本.
         let bad = store_button_result_js(1, false, "失败: \"x\ny';pwn");
         assert!(bad.contains("失败:  x y  pwn"));
@@ -1900,9 +2168,10 @@ mod tests {
         assert!(js.contains("Depot 43, 7"));
         assert!(js.contains("stt-missing-key"));
         assert!(js.contains("刷新清单"));
-        // 已存在只更新文案.
-        assert!(js.contains("if(wrap)"));
-        assert!(js.contains("return \"update\""));
+        // 走统一弹窗套件, 同 id 重开会替换旧弹窗.
+        assert!(js.contains("window.__STTUI.modal("));
+        assert!(js.contains(r#""tone":"warning""#));
+        assert!(js.contains("知道了"));
     }
 
     #[test]
@@ -1920,7 +2189,6 @@ mod tests {
         let js = store_missing_key_warn_js(1, "下载密钥\"; alert(1); //");
         assert!(!js.contains("; //"));
         assert!(!js.contains("alert(1);"));
-        assert!(!js.contains("\\\""));
         assert!(js.contains("stt-missing-key"));
     }
 
@@ -1972,7 +2240,14 @@ mod tests {
         assert_eq!(jobs[0].mode, "select_dlc");
         assert_eq!(jobs[0].stage.as_deref(), Some("commit"));
         assert_eq!(jobs[0].dlc_ids, vec![1, 2]);
+        assert!(!jobs[0].dlc_only);
         assert!(jobs[0].is_dlc_commit());
+        let owned = parse_pending_jobs(&json!([{
+            "app_id": 730,
+            "mode": "full",
+            "dlc_only": true
+        }]));
+        assert!(owned[0].dlc_only);
     }
 
     /// 整个 /json/version 响应和 Browser 字段值两种输入都要能解析.

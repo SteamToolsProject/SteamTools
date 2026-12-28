@@ -467,10 +467,19 @@ fn poll_library_menu_pipe(
     else {
         return;
     };
-    let managed = bridge.managed_apps().contains(&app_id);
+    let dlc_only = bridge.dlc_only_apps().contains(&app_id);
+    let managed = !dlc_only && bridge.managed_apps().contains(&app_id);
+    let missing_dlc = if managed || dlc_only {
+        bridge.missing_dlc(app_id)
+    } else {
+        None
+    };
     if let Some(target) = targets.iter().find(|target| target.target_id == source_key) {
         let result = session.attach(&target.target_id).and_then(|sid| {
-            let value = session.eval_value(&sid, &library_menu_inject_js(app_id, managed, point));
+            let value = session.eval_value(
+                &sid,
+                &library_menu_inject_js(app_id, managed, dlc_only, missing_dlc, point),
+            );
             session.detach(&sid);
             value
         });
@@ -490,7 +499,10 @@ fn poll_library_menu_pipe(
         .filter(|target| is_popup_menu_target(&target.url, &target.title))
     {
         let result = session.attach(&target.target_id).and_then(|sid| {
-            let value = session.eval_value(&sid, &library_menu_inject_js(app_id, managed, None));
+            let value = session.eval_value(
+                &sid,
+                &library_menu_inject_js(app_id, managed, dlc_only, missing_dlc, None),
+            );
             session.detach(&sid);
             value
         });

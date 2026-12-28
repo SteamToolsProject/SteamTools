@@ -18,29 +18,33 @@ pub const STORE_INJECT_JS: &str = r##"
     );
   }
 
-  function enqueue(appId, reason) {
+  function enqueue(appId, reason, dlcOnly) {
     if (!appId) return;
     var id = String(appId);
-    window.__SteamToolsPending.push({
+    var item = {
       app_id: Number(id),
+      mode: "full",
       reason: reason || "click",
       href: String(location.href || ""),
       ts: Date.now(),
-    });
+    };
+    if (dlcOnly) item.dlc_only = true;
+    window.__SteamToolsPending.push(item);
     try {
       console.log("[SteamTools] queued app_id=" + id + " reason=" + (reason || "click"));
     } catch (e) {}
   }
 
-  // 借 Steam 自己的按钮类 (btn_blue_steamui / btn_grey_steamui + btn_medium),
+  // 借 Steam 自己的按钮类 (btn_blue_steamui + btn_medium),
   // 渐变/字号/圆角/高度与「添加至购物车」完全一致; 返回文字所在的 span.
+  // 已拥有时文案是「解锁 DLC」, 走只写 DLC 的入库.
   function styleBtn(el, owned) {
-    el.className = (owned ? "btn_grey_steamui" : "btn_blue_steamui") + " btn_medium";
+    el.className = "btn_blue_steamui btn_medium";
     el.setAttribute("role", "button");
     el.setAttribute("data-stt-store-btn", "1");
-    el.style.cssText = "cursor:" + (owned ? "default" : "pointer") + ";margin-left:2px;";
+    el.style.cssText = "cursor:pointer;margin-left:2px;";
     var label = document.createElement("span");
-    label.textContent = owned ? "已在库中" : "添加入库";
+    label.textContent = owned ? "解锁 DLC" : "添加入库";
     el.appendChild(label);
     return label;
   }
@@ -78,18 +82,27 @@ pub const STORE_INJECT_JS: &str = r##"
     var owned = isOwnedUi();
     var btn = document.createElement("a");
     var label = styleBtn(btn, owned);
-    if (!owned) {
-      btn.addEventListener("click", function (ev) {
-        try {
-          ev.preventDefault();
-          ev.stopPropagation();
-        } catch (e) {}
-        enqueue(appId, "store_btn");
-        label.textContent = "已排队";
-        btn.className = "btn_grey_steamui btn_medium";
-        btn.style.cursor = "default";
-      });
-    }
+    btn.addEventListener("click", function (ev) {
+      try {
+        ev.preventDefault();
+        ev.stopPropagation();
+      } catch (e) {}
+      enqueue(appId, owned ? "store_dlc" : "store_btn", owned);
+      label.textContent = "已排队";
+      btn.className = "btn_grey_steamui btn_medium";
+      btn.style.cursor = "default";
+      try {
+        if (window.__STTUI && window.__STTUI.infobar) {
+          window.__STTUI.infobar({
+            id: "stt-job-" + appId,
+            tone: "progress",
+            title: owned ? "正在解锁 DLC" : "正在添加入库",
+            message: "AppID " + appId + " · 已加入队列",
+            duration: 0,
+          });
+        }
+      } catch (e) {}
+    });
 
     var anchor = findAnchor();
     if (anchor) {
@@ -216,5 +229,11 @@ mod tests {
         // 外观借 Steam 自己的按钮类, 不再手写像素.
         assert!(STORE_INJECT_JS.contains("btn_blue_steamui"));
         assert!(STORE_INJECT_JS.contains("btn_medium"));
+        // 已拥有时不再是死按钮, 改成解锁 DLC.
+        assert!(STORE_INJECT_JS.contains("解锁 DLC"));
+        assert!(STORE_INJECT_JS.contains("dlc_only"));
+        // 点击后弹信息条 (套件在时).
+        assert!(STORE_INJECT_JS.contains("__STTUI"));
+        assert!(STORE_INJECT_JS.contains("正在解锁 DLC"));
     }
 }

@@ -9,6 +9,7 @@ mod library_detour;
 mod library_ux;
 mod store_debug;
 mod store_inject;
+mod ui_kit;
 mod ui_notice;
 
 pub use library_detour::{
@@ -30,9 +31,9 @@ pub use cef_debug::{
     take_devtools_pipe, take_launch_snapshot, wait_cef_debug_hook, CefDebugReport, CefDebugStatus,
 };
 pub use config_panel::{
-    managed_apps_js, nav_tick_js, panel_update_js, parse_panel_tick, snapshot_json, PanelBridge,
-    PanelState, PanelTick, ViewRole, LIBRARY_MENU_JS, LIBRARY_MENU_TEARDOWN_JS, NAV_TICK_JS,
-    PANEL_JS,
+    dlc_only_apps_js, managed_apps_js, nav_tick_js, panel_update_js, parse_panel_tick,
+    snapshot_json, PanelBridge, PanelState, PanelTick, ViewRole, LIBRARY_MENU_JS,
+    LIBRARY_MENU_TEARDOWN_JS, NAV_TICK_JS, PANEL_JS,
 };
 pub use install::{
     plan_library_ux_install, LibraryUxInstallReport, LibraryUxInstallStatus,
@@ -44,4 +45,8 @@ pub use store_debug::{
     rewrite_webhelper_cmdline, session_port_live, DebugChannel, LEGACY_CDP_PORT,
 };
 pub use store_inject::{app_id_from_store_path, STORE_INJECT_JS};
+pub use ui_kit::{
+    ui_close_infobar_js, ui_infobar_js, ui_kit_js, ui_modal_js, UiAction, UiInfobar, UiIntent,
+    UiModal, UiTone, UI_KIT_VERSION,
+};
 pub use ui_notice::{export_done_notice_js, UiNotice};
