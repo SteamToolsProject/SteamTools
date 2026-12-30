@@ -342,7 +342,8 @@ pub(crate) fn configure(config: &ConnectConfig) {
         state.config = Some(config.clone());
         state.failure = None;
         match state.session.as_ref() {
-            Some(session) => session.elevated != needs_elevation(config),
+            // 提权进程同时具备 TCP 和 TUN 能力, 切回 TCP 时不要销毁它.
+            Some(session) => !session_can_run(session.elevated, config),
             None => return,
         }
     };
@@ -366,6 +367,10 @@ pub(crate) fn configure(config: &ConnectConfig) {
 
 fn needs_elevation(config: &ConnectConfig) -> bool {
     config.mode == "tun" && !stt_platform::is_elevated()
+}
+
+fn session_can_run(elevated: bool, config: &ConnectConfig) -> bool {
+    elevated || !needs_elevation(config)
 }
 
 fn random_token() -> String {
@@ -540,7 +545,7 @@ fn prepare_session(
         if state
             .session
             .as_ref()
-            .is_some_and(|session| session.elevated == need)
+            .is_some_and(|session| session_can_run(session.elevated, &config))
         {
             return start_request(&mut state, |id| HelperCmd::Configure { id, config });
         }
@@ -1035,6 +1040,24 @@ mod tests {
         state.view = Arc::clone(&pushed);
         state.mark_started(7).unwrap();
         assert!(Arc::ptr_eq(&state.view, &pushed));
+    }
+
+    #[test]
+    fn elevated_helper_can_be_reused_for_tcp_and_tun() {
+        let tcp = ConnectConfig {
+            enabled: true,
+            mode: "tcp".into(),
+            ..Default::default()
+        };
+        let tun = ConnectConfig {
+            enabled: true,
+            mode: "tun".into(),
+            ..Default::default()
+        };
+        assert!(session_can_run(true, &tcp));
+        assert!(session_can_run(true, &tun));
+        assert!(session_can_run(false, &tcp));
+        assert_eq!(session_can_run(false, &tun), !needs_elevation(&tun));
     }
 
     #[test]
