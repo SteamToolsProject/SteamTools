@@ -20,7 +20,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release artifacts
-        run: cargo build -p stt-host -p stt-store-accel -p stt-loader-dwmapi -p stt-loader-xinput --release
+        run: |
+          cargo build -p stt-host -p stt-store-accel -p stt-loader-dwmapi -p stt-loader-xinput --release
+          cargo build -p stt-steamclient --bin stt-connect-helper --release
 
       - name: Extract changelog section for this tag
         shell: pwsh
@@ -50,6 +52,11 @@ jobs:
           $tag = "${{ github.ref_name }}"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/stbase.dll, target/release/dwmapi.dll, target/release/xinput1_4.dll dist/
+          New-Item -ItemType Directory -Force -Path dist/steamtools/connect | Out-Null
+          Copy-Item assets/steam_api64.dll dist/steamtools/connect/steam_api64.dll
+          Copy-Item assets/wintun.dll dist/steamtools/connect/wintun.dll
+          $connectHelper = ./tools/prepare-connect-helper.ps1 -DestinationDirectory dist/steamtools/connect
+          "CONNECT_HELPER_SOURCE=$connectHelper" >> $env:GITHUB_ENV
           Copy-Item LICENSE, README.md dist/
           # 自更新用的 SHA-256 清单 (sha256sum 格式: <hex>  <name>).
           Get-FileHash dist/stbase.dll, dist/dwmapi.dll, dist/xinput1_4.dll -Algorithm SHA256 |
@@ -78,7 +85,7 @@ jobs:
               -OutFile $isl -UseBasicParsing
           }
           $version = "${{ github.ref_name }}".TrimStart('v')
-          iscc /DVERSION=$version installer\steamtools.iss
+          iscc /DVERSION=$version "/DCONNECT_HELPER_SOURCE=$env:CONNECT_HELPER_SOURCE" installer\steamtools.iss
           Get-ChildItem dist | Select-Object Name, Length
 
       - name: Create GitHub Release

@@ -6,6 +6,9 @@
 #ifndef VERSION
   #define VERSION "0.0.0"
 #endif
+#ifndef CONNECT_HELPER_SOURCE
+  #define CONNECT_HELPER_SOURCE "..\target\release\stt-connect-helper.exe"
+#endif
 
 #define APP_NAME "SteamTools"
 #define APP_PUBLISHER "SteamTools Project"
@@ -47,11 +50,18 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "..\target\release\stbase.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "..\target\release\dwmapi.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "..\target\release\xinput1_4.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
+Source: "..\assets\steam_api64.dll"; DestDir: "{app}\steamtools\connect"; Flags: ignoreversion
+Source: "..\assets\wintun.dll"; DestDir: "{app}\steamtools\connect"; Flags: ignoreversion
+Source: "{#CONNECT_HELPER_SOURCE}"; DestDir: "{app}\steamtools\connect"; DestName: "SteamTools 联机组网.exe"; Flags: ignoreversion
 Source: "..\target\release\stbase.dll"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "..\target\release\dwmapi.dll"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "..\target\release\xinput1_4.dll"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "..\README.md"; DestDir: "{app}\steamtools"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}\steamtools"; Flags: ignoreversion
+
+[InstallDelete]
+; 旧版联机辅助程序叫 stt-connect-helper.exe, 升级后清掉.
+Type: files; Name: "{app}\steamtools\connect\stt-connect-helper.exe"
 
 [UninstallDelete]
 ; 数据目录整体删掉 (含 host.log / lua / pattern 缓存 / update staging).

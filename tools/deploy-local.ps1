@@ -28,6 +28,7 @@ function Warn([string]$msg) { Write-Host "[deploy] $msg" -ForegroundColor Yellow
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $Artifacts = @('stbase.dll', 'dwmapi.dll', 'xinput1_4.dll')
+$LegacyConnectHelperFile = 'stt-connect-helper.exe'
 
 function Find-SteamRoot {
     $candidates = @()
@@ -71,6 +72,14 @@ try {
     }
 
     Invoke-Step "cargo build --release" "cargo" @('build', '-p', 'stt-host', '-p', 'stt-store-accel', '-p', 'stt-loader-dwmapi', '-p', 'stt-loader-xinput', '--release')
+    Invoke-Step "cargo build connect helper --release" "cargo" @('build', '-p', 'stt-steamclient', '--bin', 'stt-connect-helper', '--release')
+    # 关闭 Steam 前完成签名检查, 失败时不打断用户.
+    if ($WhatIfPreference) {
+        $ConnectHelperFile = 'SteamTools 联机组网.exe'
+    } else {
+        $connectHelper = & "$PSScriptRoot\prepare-connect-helper.ps1" -DestinationDirectory (Join-Path $RepoRoot 'target\release\connect')
+        $ConnectHelperFile = Split-Path -Leaf $connectHelper
+    }
 
     foreach ($name in $Artifacts) {
         $built = Join-Path $RepoRoot "target\release\$name"
@@ -112,13 +121,22 @@ try {
             if (Get-Process -Name steam -ErrorAction SilentlyContinue) {
                 throw "Steam 未退出, 中止部署. 请先完全退出 Steam (含托盘图标) 再重试."
             }
+            # 提权后的联机辅助进程不是 steam 子进程, 等它随连接断开自行退出.
+            $helperNames = @($LegacyConnectHelperFile, $ConnectHelperFile) | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) }
+            $helperDeadline = (Get-Date).AddSeconds(10)
+            while ((($helperNames | ForEach-Object { Get-Process -Name $_ -ErrorAction SilentlyContinue }) | Select-Object -First 1) -and (Get-Date) -lt $helperDeadline) {
+                Start-Sleep -Milliseconds 200
+            }
+            if (($helperNames | ForEach-Object { Get-Process -Name $_ -ErrorAction SilentlyContinue }) | Select-Object -First 1) {
+                throw "联机辅助进程 ($($helperNames -join ', ')) 未退出 (可能以管理员身份运行), 请手动结束后再重试."
+            }
         }
     }
 
     $backupDir = Join-Path $env:TEMP ("steamtools-deploy-backup-" + (Get-Date -Format 'yyyyMMddHHmmss'))
     $backed = $false
     if ($WhatIfPreference) {
-        Log "[dryrun] 将备份已有 DLL 到 $backupDir 并复制三个新 DLL 到 Steam 根"
+        Log "[dryrun] 将备份已有 DLL 到 $backupDir 并复制三个新 DLL 到 Steam 根, 并安装 steamtools\connect\steam_api64.dll 与 $ConnectHelperFile"
     } else {
         foreach ($name in $Artifacts) {
             $dest = Join-Path $steamHome $name
@@ -140,6 +158,41 @@ try {
                 throw "复制 $name 失败 ($($_.Exception.Message)). 请完全退出 Steam 后重试; Steam 根目录在 Program Files 时请用管理员身份运行本脚本."
             }
             Log "installed $name"
+        }
+        $connectDll = Join-Path $RepoRoot 'assets\steam_api64.dll'
+        if (Test-Path -LiteralPath $connectDll) {
+            $connectDir = Join-Path $steamHome 'steamtools\connect'
+            New-Item -ItemType Directory -Force -Path $connectDir | Out-Null
+            Copy-Item -LiteralPath $connectDll -Destination (Join-Path $connectDir 'steam_api64.dll') -Force
+            Log "installed steamtools\connect\steam_api64.dll"
+        } else {
+            Warn "缺少 assets\steam_api64.dll, 联机工具将不可用"
+        }
+        $wintunDll = Join-Path $RepoRoot 'assets\wintun.dll'
+        if (Test-Path -LiteralPath $wintunDll) {
+            $connectDir = Join-Path $steamHome 'steamtools\connect'
+            New-Item -ItemType Directory -Force -Path $connectDir | Out-Null
+            Copy-Item -LiteralPath $wintunDll -Destination (Join-Path $connectDir 'wintun.dll') -Force
+            Log "installed steamtools\connect\wintun.dll"
+        } else {
+            Warn "缺少 assets\wintun.dll, TUN 模式将不可用"
+        }
+        if (Test-Path -LiteralPath $connectHelper) {
+            $connectDir = Join-Path $steamHome 'steamtools\connect'
+            New-Item -ItemType Directory -Force -Path $connectDir | Out-Null
+            Copy-Item -LiteralPath $connectHelper -Destination (Join-Path $connectDir $ConnectHelperFile) -Force
+            Log "installed steamtools\connect\$ConnectHelperFile"
+            $legacyHelper = Join-Path $connectDir $LegacyConnectHelperFile
+            if (Test-Path -LiteralPath $legacyHelper) {
+                try {
+                    Remove-Item -LiteralPath $legacyHelper -Force
+                    Log "removed old steamtools\connect\$LegacyConnectHelperFile"
+                } catch {
+                    Warn "未能删除旧联机辅助进程文件 $legacyHelper ($($_.Exception.Message))"
+                }
+            }
+        } else {
+            Warn "缺少 target\release\stt-connect-helper.exe, 联机工具将不可用"
         }
     }
 
