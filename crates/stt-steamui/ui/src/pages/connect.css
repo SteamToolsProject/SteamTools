@@ -6,6 +6,7 @@
   --ct-line: #ffffff18;
   --ct-link: #82c6f2;
   --ct-space: 22px;
+  --ct-ease: cubic-bezier(.2, .75, .25, 1);
   color: var(--ct-text);
   font-family: "Motiva Sans", "Segoe UI", "Microsoft YaHei UI", sans-serif;
   font-size: 14px;
@@ -52,8 +53,51 @@
 }
 #stt-panel .stt-connect .stt-button { min-height: 37px; padding-inline: 22px; font-size: 14px; }
 #stt-panel .stt-connect .stt-button:disabled { cursor: default; }
-#stt-panel .stt-connect .stt-segment { min-height: 33px; padding-inline: 16px; font-size: 13px; }
-#stt-panel .stt-connect .stt-segment:focus-visible { outline-offset: -2px; }
+#stt-panel .stt-connect .stt-segmented {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  isolation: isolate;
+}
+#stt-panel .stt-connect .stt-segment {
+  position: relative;
+  min-height: 33px;
+  padding-inline: 16px;
+  font-size: 13px;
+  transition: color .14s;
+}
+#stt-panel .stt-connect .stt-segment:focus-visible,
+#stt-panel .stt-ct-ports .stt-input:focus-visible { outline-offset: -2px; }
+/* 蓝色滑块与第一格同宽, 其他选项数量沿用面板原有的选中态. */
+#stt-panel .stt-connect .stt-segment:is(:first-child:nth-last-child(2), :nth-child(2):last-child) { background: transparent; }
+#stt-panel .stt-connect .stt-segment:first-child:nth-last-child(2)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: #0072c6;
+  transition: transform .2s var(--ct-ease);
+}
+#stt-panel .stt-connect .stt-segment[aria-pressed=false]::before { transform: translateX(100%); }
+#stt-panel .stt-ct-variants {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  min-width: 0;
+  overflow: clip;
+}
+#stt-panel .stt-ct-variants > div {
+  grid-area: 1 / 1;
+  transition: opacity .14s ease-out .05s, transform .2s var(--ct-ease), visibility .2s;
+}
+#stt-panel .stt-ct-variants > [inert] {
+  opacity: 0;
+  visibility: hidden;
+  transform: translateX(-8px);
+  transition-duration: .08s, .14s, .14s;
+  transition-delay: 0s;
+}
+#stt-panel .stt-ct-variants > [inert]:last-child { transform: translateX(8px); }
 #stt-panel .stt-ct-line,
 #stt-panel .stt-ct-mode,
 #stt-panel .stt-ct-address {
@@ -92,7 +136,7 @@
   color: #ccc;
   white-space: nowrap;
 }
-#stt-panel .stt-ct-state i { width: 6px; height: 6px; border-radius: 50%; background: #8a8a8a; }
+#stt-panel .stt-ct-state i { width: 6px; height: 6px; border-radius: 50%; background: #8a8a8a; transition: background-color .16s; }
 #stt-panel .stt-ct-state .stt-ct-live { background: #66c0f4; }
 #stt-panel .stt-ct-state .stt-ct-warn { background: #e8c87e; }
 #stt-panel .stt-ct-help { margin-right: 6px; cursor: auto; }
@@ -113,6 +157,14 @@
   border-radius: 4px;
   box-shadow: 0 10px 32px #0009;
   user-select: text;
+  transform-origin: 75% top;
+  transition: opacity .12s, transform .16s var(--ct-ease), visibility .16s;
+}
+#stt-panel .stt-ct-tips-pop[inert] {
+  visibility: hidden;
+  opacity: 0;
+  transform: translateY(-5px) scale(.98);
+  transition-duration: .1s;
 }
 #stt-panel .stt-ct-tips-pop b { color: #eee; margin-right: 8px; font-weight: 500; }
 #stt-panel .stt-ct-tips-pop p { margin: 10px 0; line-height: 21px; }
@@ -242,6 +294,24 @@
 #stt-panel .stt-ct-msg:first-child strong { margin-top: 0; }
 #stt-panel .stt-ct-self strong { color: #c1c8ce; }
 #stt-panel .stt-ct-chat-form { padding-top: 14px; }
+
+#stt-panel .stt-connect[data-enter] { animation: stt-ct-enter .21s var(--ct-ease); }
+#stt-panel .stt-connect[data-enter=back] { --ct-offset: -14px; }
+@keyframes stt-ct-enter {
+  from { opacity: .15; transform: translateX(var(--ct-offset, 14px)); }
+}
+#stt-panel .stt-ct-wire {
+  stroke-dasharray: 1;
+  animation: stt-ct-link-up .38s steps(24) .08s backwards;
+}
+#stt-panel .stt-ct-wire + path { animation: stt-overlay-in .12s .4s backwards; }
+@keyframes stt-ct-link-up { from { stroke-dashoffset: 1; } }
+#stt-panel .stt-ct-link[aria-busy=true] svg { animation: stt-ct-search .85s linear infinite; }
+@keyframes stt-ct-search { to { transform: rotate(1turn); } }
+#stt-panel .stt-ct-lobby,
+#stt-panel .stt-ct-member,
+#stt-panel .stt-ct-msg:last-child,
+#stt-panel .stt-ct-empty { animation: stt-overlay-in .16s ease-out; }
 
 @media (max-height: 720px), (max-width: 900px) {
   #stt-panel .stt-connect { --ct-space: 16px; gap: 14px; padding-block: 14px 16px; }

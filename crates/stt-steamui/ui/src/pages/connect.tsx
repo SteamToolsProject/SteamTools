@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import type { JSX } from "preact";
+import type { ComponentChildren, JSX } from "preact";
 import { ConfigSnapshot, ConnectSnapshot, emitIntent, saveRoomSetting, settingValue, type PendingSetting, type RoomSetting } from "../bridge";
 import { Button, Icon, Segmented, Toggle } from "../components/ui";
 import { chatError, portError, roomNameError, validRoomId } from "./connect-form";
@@ -52,19 +52,17 @@ function ConnectHelp({ c }: { c: ConnectSnapshot }) {
         <Icon path="M12 2a10 10 0 100 20 10 10 0 000-20zM9 9a3 3 0 116 0c0 2-3 2.5-3 5m0 3v.1" />
         <span>使用说明</span>
       </button>
-      {open && (
-        <div className="stt-ct-tips-pop" role="dialog" aria-label="模式说明与用法">
-          <div className="stt-ct-line">
-            <strong>{MODES[modeOf(c)]}</strong>
-            <button type="button" className="stt-close" aria-label="关闭说明" onClick={close}>×</button>
-          </div>
-          <p>{tun ? TUN_PERMISSION : "只支持 TCP 连接，无需虚拟网卡。需要 UDP 或局域网搜索时，请选 TUN 组网。"}</p>
-          <p><b>房主</b>{tun ? "创建房间，把房间号发给朋友。" : `先启动游戏服务器，确认游戏端口为 ${c.local_port}，再创建房间并分享房间号。`}</p>
-          <p><b>朋友</b>输入房间号加入，或在公开列表里找到房间。</p>
-          <p><b>进游戏后</b>{tun ? "在局域网里搜索游戏，或从成员列表复制开服者的虚拟 IP 直连。" : `所有人都连接 ${tcpAddress(c.bind_port)}，包括房主。`}</p>
-          <div className="stt-ct-warning">{PUBLIC_WARNING}建议使用小号。</div>
+      <div className="stt-ct-tips-pop" role="dialog" aria-label="模式说明与用法" inert={!open}>
+        <div className="stt-ct-line">
+          <strong>{MODES[modeOf(c)]}</strong>
+          <button type="button" className="stt-close" aria-label="关闭说明" onClick={close}>×</button>
         </div>
-      )}
+        <p>{tun ? TUN_PERMISSION : "只支持 TCP 连接，无需虚拟网卡。需要 UDP 或局域网搜索时，请选 TUN 组网。"}</p>
+        <p><b>房主</b>{tun ? "创建房间，把房间号发给朋友。" : `先启动游戏服务器，确认游戏端口为 ${c.local_port}，再创建房间并分享房间号。`}</p>
+        <p><b>朋友</b>输入房间号加入，或在公开列表里找到房间。</p>
+        <p><b>进游戏后</b>{tun ? "在局域网里搜索游戏，或从成员列表复制开服者的虚拟 IP 直连。" : `所有人都连接 ${tcpAddress(c.bind_port)}，包括房主。`}</p>
+        <div className="stt-ct-warning">{PUBLIC_WARNING}建议使用小号。</div>
+      </div>
     </div>
   );
 }
@@ -110,7 +108,7 @@ function LanArt({ pair = false }: { pair?: boolean }) {
     <svg className="stt-ct-art" aria-hidden="true" viewBox={pair ? "0 0 126 76" : "0 0 56 54"} shape-rendering="crispEdges">
       {pair ? (
         <>
-          <path fill="none" stroke="#4488b5" stroke-width="2" d="M39 39h14v6h4v15h4v4h9v-4h4V40h6"/>
+          <path className="stt-ct-wire" pathLength={1} fill="none" stroke="#4488b5" stroke-width="2" d="M39 39h14v6h4v15h4v4h9v-4h4V40h6"/>
           <path fill="#86d3ff" d="M56 48h2v5h-2zM73 55h2v3h-2zM60 20h6v2h-6zM54 13h2v2h2v2h-2v-2h-2zM68 15h2v-2h2v2h-2v2h-2z"/>
           {pc(4, 8)}{pc(77, 8, true)}
         </>
@@ -124,6 +122,16 @@ function ModePicker({ c }: { c: ConnectSnapshot }) {
     onChange={value => { if (value !== c.mode) emitIntent({ kind: "set_connect_mode", value }); }} />;
 }
 
+// 两种模式叠在同一格内, 按较高的内容占位. 切换时立即停用旧控件.
+function ModeContent({ mode, tcp, tun }: { mode: string; tcp: ComponentChildren; tun: ComponentChildren }) {
+  return (
+    <div className="stt-ct-variants">
+      <div inert={mode === "tun"}>{tcp}</div>
+      <div inert={mode !== "tun"}>{tun}</div>
+    </div>
+  );
+}
+
 function Setup({ c }: { c: ConnectSnapshot }) {
   return (
     <div className="stt-ct-setup">
@@ -132,9 +140,9 @@ function Setup({ c }: { c: ConnectSnapshot }) {
         <h2>通过 Steam 联机</h2>
         <p>双方启用联机后，用房间号连接，无需公网 IP。</p>
         <ModePicker c={c} />
-        <p>{c.mode === "tun"
-          ? <>支持 TCP、UDP 和局域网搜索。<br />{TUN_PERMISSION}</>
-          : <>适合能指定服务器端口的 TCP 游戏，无需虚拟网卡。<br />需要局域网搜索或 UDP 时，请选 TUN 组网。</>}</p>
+        <ModeContent mode={c.mode}
+          tcp={<p>适合能指定服务器端口的 TCP 游戏，无需虚拟网卡。<br />需要局域网搜索或 UDP 时，请选 TUN 组网。</p>}
+          tun={<p>支持 TCP、UDP 和局域网搜索。<br />{TUN_PERMISSION}</p>} />
         <Button primary onClick={() => setEnabled(true)}>启用联机工具</Button>
       </div>
       <div className="stt-ct-warning">{PUBLIC_WARNING}建议使用小号。</div>
@@ -217,13 +225,8 @@ function CreateRoom({ c, busy }: LobbyProps) {
       <h2>创建房间</h2>
       <input className="stt-input" aria-label="房间名" placeholder="房间名称" value={room.value} disabled={locked} aria-invalid={!!nameError}
         onInput={e => room.edit(e.currentTarget.value)} onBlur={saveRoom} onKeyDown={blurOnEnter} />
-      {c.mode === "tun" ? (
-        <div className="stt-ct-options">
-          <div className="stt-ct-line">虚拟 IP <span>自动分配</span></div>
-          <p>进房后可在成员列表复制对方的 IP。</p>
-        </div>
-      ) : (
-        <div className="stt-ct-options">
+      <div className="stt-ct-options">
+        <ModeContent mode={c.mode} tcp={<>
           <div className="stt-ct-ports">
             <label>房间端口<input className="stt-input" inputMode="numeric" placeholder="8888" value={bind.value} disabled={locked}
               onInput={e => bind.edit(e.currentTarget.value)} onBlur={savePorts} onKeyDown={blurOnEnter} /></label>
@@ -232,8 +235,11 @@ function CreateRoom({ c, busy }: LobbyProps) {
               onInput={e => local.edit(e.currentTarget.value)} onBlur={savePorts} onKeyDown={blurOnEnter} /></label>
           </div>
           <p>{portsError || <>游戏内连接 <span className="stt-ct-num">{tcpAddress(Number(bind.value))}</span></>}</p>
-        </div>
-      )}
+        </>} tun={<>
+          <div className="stt-ct-line">虚拟 IP <span>自动分配</span></div>
+          <p>进房后可在成员列表复制对方的 IP。</p>
+        </>} />
+      </div>
       <div className="stt-ct-options">
         <div className="stt-ct-line">显示在公开列表
           <Toggle checked={c.publish} disabled={locked} label="显示在公开列表" onChange={() => emitIntent({ kind: "set_connect_publish", on: !c.publish })} />
@@ -273,7 +279,7 @@ function JoinRoom({ c, busy }: LobbyProps) {
       </div>
       <div className="stt-ct-line stt-ct-listhead">
         <span>公开房间{c.lobbies.length > 0 && <small>{c.lobbies.length}</small>}</span>
-        <button type="button" className="stt-ct-link" disabled={!c.active || c.searching} onClick={refresh} aria-label="刷新列表">
+        <button type="button" className="stt-ct-link" disabled={!c.active || c.searching} aria-busy={c.searching} onClick={refresh} aria-label="刷新列表">
           <Icon path={REFRESH} />{c.searching ? "搜索中…" : "刷新"}
         </button>
       </div>
@@ -430,13 +436,22 @@ function Room({ c }: { c: ConnectSnapshot }) {
 export function ConnectPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   const c = snapshot.connect;
   const busy = !c.active || roomPending(c);
+  const step = !c.enabled ? 0 : c.lobby_id ? 2 : 1;
+  const previous = useRef(step);
+  const page = useRef<HTMLDivElement>(null);
+  // 首次打开由面板处理. 仅跨步骤时标记方向, 避免状态回写重播动画.
+  useLayoutEffect(() => {
+    if (previous.current === step) return;
+    page.current!.dataset.enter = step > previous.current ? "next" : "back";
+    previous.current = step;
+  }, [step]);
   return (
-    <div className="stt-connect">
+    <div key={step} className="stt-connect" ref={page}>
       {!c.enabled ? <Setup c={c} /> : c.lobby_id ? <Room key={c.lobby_id} c={c} /> : (
         <>
           <div className="stt-ct-mode">
             <ModePicker c={c} />
-            <span>{c.mode === "tun" ? TUN_PERMISSION : "仅转发 TCP 连接，无需虚拟网卡。"}</span>
+            <ModeContent mode={c.mode} tcp="仅转发 TCP 连接，无需虚拟网卡。" tun={TUN_PERMISSION} />
           </div>
           <div className="stt-ct-split">
             <CreateRoom c={c} busy={busy} />
