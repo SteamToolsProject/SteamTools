@@ -1,0 +1,15 @@
+[package]
+name = "stt-connect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure wire/state logic for built-in LAN multiplayer"
+
+[dependencies]
+# 节点身份与协议里用到 SHA-256, 复用现有锁定的版本.
+sha2 = "0.10"
+thiserror = "2"
+
+[lints]
+workspace = true

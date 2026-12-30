@@ -10,6 +10,7 @@ members = [
     "crates/stt-steamui",
     "crates/stt-steamclient",
     "crates/stt-store-accel",
+    "crates/stt-connect",
     "crates/stt-update",
     "crates/stt-host",
     "crates/stt-loader-dwmapi",
@@ -25,6 +26,7 @@ default-members = [
     "crates/stt-steamui",
     "crates/stt-steamclient",
     "crates/stt-store-accel",
+    "crates/stt-connect",
     "crates/stt-update",
     "crates/stt-host",
 ]
@@ -45,6 +47,7 @@ stt-hook = { path = "crates/stt-hook" }
 stt-steamui = { path = "crates/stt-steamui" }
 stt-steamclient = { path = "crates/stt-steamclient", default-features = false }
 stt-store-accel = { path = "crates/stt-store-accel" }
+stt-connect = { path = "crates/stt-connect" }
 stt-update = { path = "crates/stt-update" }
 
 [workspace.lints.rust]

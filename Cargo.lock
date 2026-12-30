@@ -662,6 +662,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stt-connect"
+version = "0.3.6"
+dependencies = [
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "stt-core"
 version = "0.3.6"
 
