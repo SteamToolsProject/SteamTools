@@ -2,6 +2,42 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
+use stt_steamclient::{
+    configure_connect, connect_start_with_helper, connect_status, set_connect_helper_path,
+    ConnectConfig, ConnectStatus,
+};
+
+#[test]
+fn preparation_only_runs_when_enabled_and_reports_errors_without_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.exe");
+    set_connect_helper_path(Some(path.clone()));
+    configure_connect(ConnectConfig::default());
+    assert!(connect_start_with_helper(|_| panic!("disabled")).is_err());
+    assert!(matches!(connect_status(), ConnectStatus::Disabled));
+
+    let enabled = ConnectConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    configure_connect(enabled.clone());
+    let result = connect_start_with_helper(|helper| {
+        assert_eq!(helper, path);
+        Err("component unavailable".to_owned())
+    });
+    assert_eq!(result.unwrap_err(), "component unavailable");
+    assert!(matches!(connect_status(), ConnectStatus::Failed(e) if e == "component unavailable"));
+
+    configure_connect(enabled);
+    let result = connect_start_with_helper(|helper| {
+        configure_connect(ConnectConfig::default());
+        std::fs::write(helper, []).unwrap();
+        Ok(Vec::new())
+    });
+    assert_eq!(result.unwrap_err(), "工具未启用");
+    assert!(matches!(connect_status(), ConnectStatus::Disabled));
+    set_connect_helper_path(None);
+}
 
 #[test]
 fn connect_helper_reports_disabled_start_and_failed_leave_over_stdio() {

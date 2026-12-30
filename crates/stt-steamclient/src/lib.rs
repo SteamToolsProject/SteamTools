@@ -52,7 +52,7 @@ pub use connect::{
     ConnectChatEntry, ConnectConfig, ConnectLobbyInfo, ConnectMemberInfo, ConnectProbe,
     ConnectStatus, ConnectTunRoute, ConnectView, CONNECT_HELPER_FILE_NAME,
 };
-pub use connect_proxy::run_connect_helper;
+pub use connect_proxy::{connect_start_with_helper, run_connect_helper};
 pub use denuvo::{DenuvoAuthStage, DenuvoAuthState, END_DENUVO_VERIFICATION_HANDSHAKE};
 pub use download::{
     plan_download_kit, DownloadCapability, DownloadCapabilityReport, DownloadCapabilityStatus,

@@ -4,9 +4,10 @@
 //! 独立联机辅助子进程; 本模块负责拉起子进程, 经 JSON 行转发命令与状态.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -186,6 +187,7 @@ impl HelperProcess {
 
 struct Session {
     generation: u64,
+    _components: Vec<File>,
     process: HelperProcess,
     writer: TcpStream,
     next_id: u64,
@@ -423,7 +425,11 @@ fn accept_helper(listener: &TcpListener, token: &str) -> Result<TcpStream, Strin
     Ok(stream)
 }
 
-fn spawn_helper(helper: &PathBuf, config: &ConnectConfig) -> Result<Session, String> {
+fn spawn_helper(
+    helper: &Path,
+    config: &ConnectConfig,
+    components: Vec<File>,
+) -> Result<Session, String> {
     let (dll, wintun) = connect_paths();
     let listener =
         TcpListener::bind("127.0.0.1:0").map_err(|err| format!("联机辅助通道创建失败: {err}"))?;
@@ -495,6 +501,7 @@ fn spawn_helper(helper: &PathBuf, config: &ConnectConfig) -> Result<Session, Str
     };
     let mut session = Session {
         generation,
+        _components: components,
         process,
         writer,
         next_id: 1,
@@ -511,7 +518,9 @@ fn spawn_helper(helper: &PathBuf, config: &ConnectConfig) -> Result<Session, Str
     Ok(session)
 }
 
-fn prepare_session() -> Result<PendingReply, String> {
+fn prepare_session(
+    prepare: impl Fn(&Path) -> Result<Vec<File>, String>,
+) -> Result<PendingReply, String> {
     let mut state = lock_state();
     if state.active {
         return Err("已启动".to_owned());
@@ -541,10 +550,17 @@ fn prepare_session() -> Result<PendingReply, String> {
             .clone()
             .ok_or_else(|| "未配置联机辅助程序".to_owned())?;
         drop(state);
+        let components = prepare(&helper)?;
         if !helper.is_file() {
             return Err(format!("缺少联机辅助程序 {}", helper.display()));
         }
-        let mut session = spawn_helper(&helper, &config)?;
+        // 解压期间可能已关闭工具或切换模式, 不要再弹过期的授权框.
+        state = lock_state();
+        if needs_elevation(state.enabled_config()?) != need {
+            continue;
+        }
+        drop(state);
+        let mut session = spawn_helper(&helper, &config, components)?;
         state = lock_state();
         if state.session.is_some() || state.active {
             session.process.kill();
@@ -554,8 +570,11 @@ fn prepare_session() -> Result<PendingReply, String> {
     }
 }
 
-pub(crate) fn start() -> Result<ConnectProbe, String> {
-    let configure_rx = prepare_session().inspect_err(|err| {
+/// 仅在需要创建子进程时准备文件, 复用会话时跳过磁盘操作.
+pub fn connect_start_with_helper(
+    prepare: impl Fn(&Path) -> Result<Vec<File>, String>,
+) -> Result<ConnectProbe, String> {
+    let configure_rx = prepare_session(prepare).inspect_err(|err| {
         let mut state = lock_state();
         if !state.active && state.enabled_config().is_ok() {
             state.failure = Some(err.clone());

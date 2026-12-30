@@ -1073,7 +1073,7 @@ pub fn connect_start() -> Result<ConnectProbe, String> {
         return Err("已启动".into());
     }
     if proxy::is_configured() {
-        return proxy::start();
+        return proxy::connect_start_with_helper(|_| Ok(Vec::new()));
     }
     let config = CONNECT_CONFIG
         .lock()
