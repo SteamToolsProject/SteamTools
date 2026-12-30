@@ -40,7 +40,11 @@ OutputDir=..\dist
 OutputBaseFilename=SteamTools-Setup-{#VERSION}
 Compression=lzma2
 SolidCompression=yes
-WizardStyle=modern
+WizardStyle=modern dark
+WizardSizePercent=100
+WizardSmallImageFile=rail.png
+SetupIconFile=rail.ico
+DisableWelcomePage=yes
 UninstallDisplayName={#APP_NAME} {#VERSION}
 UninstallDisplayIcon={app}\stbase.dll
 ; 权限模式由用户选择. 锁定的文件不能推迟到重启后静默覆盖.
@@ -254,10 +258,13 @@ begin
   if FileExists(Base + 'xinput1_4.dll') then AddName(Result, 'xinput1_4.dll');
 end;
 
+#include "wizard.iss"
+
 procedure InitializeWizard;
 begin
   if (SteamFound = '') and (ExpandConstant('{param:DIR|}') = '') then
     WizardForm.DirEdit.Text := '';
+  BuildLayout;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -267,19 +274,8 @@ begin
   begin
     ReviewedDir := WizardDirValue;
     ReviewedFiles := ExistingFiles(ReviewedDir);
-    WizardForm.ReadyMemo.Text := ReviewedDir;
-    if ReviewedFiles <> '' then
-    begin
-      WizardForm.ReadyMemo.Lines.Add(Ui('将替换以下同名文件，可能影响其他工具。', 'Replacing these files may affect other tools.'));
-      WizardForm.ReadyMemo.Lines.Add(ReviewedFiles);
-      WizardForm.NextButton.Caption := Ui('替换并安装', 'Replace files');
-    end;
-  end
-  else if (CurPageID = wpFinished) and (FailedFiles <> '') then
-  begin
-    WizardForm.FinishedHeadingLabel.Caption := Ui('文件校验失败', 'Verification failed');
-    WizardForm.FinishedLabel.Caption := FailedFiles;
   end;
+  ShowPage(CurPageID);
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -306,6 +302,7 @@ begin
     Result := Ui('发现其他工具的同名文件风险，请使用交互安装确认。', 'Possible file conflict. Review in interactive setup.')
   else if IsSteamRunning() then
     Result := Ui('请从托盘完全退出 Steam 后重试。', 'Exit Steam from the system tray and retry.');
+  BlockReason := Result;
 end;
 
 procedure VerifyBundledFile(const FileName: string);
