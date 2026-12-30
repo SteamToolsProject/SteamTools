@@ -277,7 +277,9 @@ Lua 常用指令：
 | `dwmapi.dll` | `target\release\dwmapi.dll`（`stt-loader-dwmapi`） |
 | `xinput1_4.dll` | `target\release\xinput1_4.dll`（`stt-loader-xinput`） |
 
-`tools/build-product.ps1` 先按独立的 `connect` 配置编译助手，再将准备好的助手路径传给宿主构建脚本。请用此入口构建发布版，直接构建 release 宿主缺少 `STT_CONNECT_HELPER` 时会中止。普通 debug 构建仍可使用外置助手。`-Verify` 会离线检查内嵌内容、解压结果和助手启动。运行 `pwsh tools/package-product.ps1` 可生成 `dist/SteamTools-local-win64.zip`。
+`tools/build-product.ps1` 用 `connect` 配置编译助手，用默认 `release` 编译两个加载器。宿主单独使用 `host-release` 配置优化体积，解压和哈希校验仍按速度优化。脚本将三个 DLL 统一放入 `target/release`。请用此入口构建发布版，直接构建发布宿主缺少 `STT_CONNECT_HELPER` 时会中止。普通 debug 构建仍可使用外置助手。
+
+`-Verify` 会离线检查内嵌内容、解压结果和助手启动。运行 `pwsh tools/package-product.ps1` 生成 `dist/SteamTools-local-win64.zip`。支持 `SmallestSize` 的 .NET 运行时使用最高压缩级别，旧版回退到 `Optimal`。
 
 **联机助手的可选代码签名**
 
