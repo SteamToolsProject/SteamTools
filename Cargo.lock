@@ -731,7 +731,10 @@ dependencies = [
 name = "stt-steamclient"
 version = "0.3.6"
 dependencies = [
+ "serde",
+ "serde_json",
  "stt-config",
+ "stt-connect",
  "stt-core",
  "stt-hook",
  "stt-metadata",

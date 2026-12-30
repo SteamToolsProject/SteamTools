@@ -1,6 +1,8 @@
 //! steamclient 的 package 与 ownership 逻辑.
 
 mod cloud;
+mod connect;
+mod connect_proxy;
 mod denuvo;
 mod download;
 mod hooks;
@@ -39,6 +41,18 @@ mod verified;
 mod wire;
 
 pub use cloud::{configure_cloud, is_cloud_active, set_cloud_account_id, sync_cloud_apps};
+pub use connect::{
+    clear_connect_start_failure, configure_connect, connect_create_lobby,
+    connect_helper_configured, connect_is_ready, connect_join_lobby, connect_last_error,
+    connect_leave_lobby, connect_lobby_data, connect_lobby_id, connect_lobby_owner,
+    connect_member_count, connect_phase, connect_probe_minimal, connect_pump,
+    connect_refresh_lobbies, connect_send_chat, connect_shutdown, connect_start, connect_status,
+    connect_steam_id, connect_view, set_connect_helper_path, set_connect_library_path,
+    set_connect_tun_library_path, ConnectChatEntry, ConnectConfig, ConnectLobbyInfo,
+    ConnectMemberInfo, ConnectProbe, ConnectStatus, ConnectTunRoute, ConnectView,
+    CONNECT_HELPER_FILE_NAME,
+};
+pub use connect_proxy::run_connect_helper;
 pub use denuvo::{DenuvoAuthStage, DenuvoAuthState, END_DENUVO_VERIFICATION_HANDSHAKE};
 pub use download::{
     plan_download_kit, DownloadCapability, DownloadCapabilityReport, DownloadCapabilityStatus,

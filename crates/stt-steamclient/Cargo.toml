@@ -16,12 +16,20 @@ download-request-code = []
 [dependencies]
 stt-core = { workspace = true }
 stt-config = { workspace = true }
+stt-connect = { workspace = true }
 stt-metadata = { workspace = true }
 stt-hook = { workspace = true }
 stt-platform = { workspace = true }
 thiserror = "2"
+# 联机辅助进程与宿主经 JSON 行通信; 复用已锁定版本.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # 解压 Steam 云端压缩封装 (单条目 z 的 ZIP), 复用 workspace 已锁定的 zip 版本.
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[[bin]]
+name = "stt-connect-helper"
+path = "src/bin/stt-connect-helper.rs"
 
 [dev-dependencies]
 # install plan tests write temp pattern TOML
