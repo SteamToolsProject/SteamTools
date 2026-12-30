@@ -4072,6 +4072,7 @@ fn connect_error_is_transient(err: &str) -> bool {
     err.contains("ConnectToGlobalUser failed")
         || err.contains("Cannot create IPC pipe")
         || err.contains("Steam 未运行")
+        || err.contains("联机辅助进程已退出")
 }
 
 fn run_connect_worker(root: PathBuf) {
@@ -5221,6 +5222,12 @@ mod tests {
     ))]
     use std::time::Instant;
     use stt_steamui::PanelBridge;
+
+    #[test]
+    fn helper_exit_during_start_is_retryable() {
+        assert!(connect_error_is_transient("联机辅助进程已退出"));
+        assert!(!connect_error_is_transient("缺少联机辅助程序"));
+    }
 
     #[cfg(all(
         feature = "download-manifest",

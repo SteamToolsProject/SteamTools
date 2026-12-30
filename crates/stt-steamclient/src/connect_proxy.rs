@@ -348,7 +348,7 @@ pub(crate) fn configure(config: &ConnectConfig) {
         }
     };
     if restart {
-        // 模式切换需要不同的权限级别, 关掉旧辅助进程让后台线程按新配置重启.
+        // 旧辅助进程能力不足时, 关掉它让后台线程按新配置重启.
         shutdown();
         return;
     }
