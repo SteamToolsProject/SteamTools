@@ -34,25 +34,76 @@ function writePanelPos(pos: PanelPos): void {
   }
 }
 
-/// 把目标位置夹到可视区里, 至少留 120px 宽 / 48px 高可见.
-function clampPanelPos(el: HTMLElement | null, current: PanelPos, next: PanelPos): PanelPos {
-  if (!el) return next;
-  const rect = el.getBoundingClientRect();
-  const baseLeft = rect.left - current.x;
-  const baseTop = rect.top - current.y;
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
-  const keepX = Math.min(120, rect.width);
-  const keepY = Math.min(48, rect.height);
-  let x = next.x;
-  let y = next.y;
-  const left = baseLeft + x;
-  const top = baseTop + y;
-  if (left + rect.width < keepX) x += keepX - (left + rect.width);
-  else if (left > vw - keepX) x -= left - (vw - keepX);
-  if (top < 0) y -= top;
-  else if (top > vh - keepY) y -= top - (vh - keepY);
-  return { x, y };
+// 外层只负责平移, 不受内层开场动画影响. 拖动中每帧至多写一次样式.
+function usePanelDrag() {
+  const layer = useRef<HTMLDivElement>(null);
+  const pos = useRef<PanelPos>({ x: 0, y: 0 });
+  const drag = useRef<{ id: number; dx: number; dy: number } | null>(null);
+  const limit = useRef({ x: 0, top: 0, bottom: 0 });
+  const frame = useRef<number | null>(null);
+  function paint() {
+    frame.current = null;
+    const { x, y } = pos.current;
+    if (layer.current) layer.current.style.transform = `translate(${x}px, ${y}px)`;
+  }
+  function move(x: number, y: number) {
+    const bounds = limit.current;
+    pos.current = {
+      x: Math.max(-bounds.x, Math.min(x, bounds.x)),
+      y: Math.max(bounds.top, Math.min(y, bounds.bottom))
+    };
+  }
+  function flush() {
+    if (frame.current !== null) cancelAnimationFrame(frame.current);
+    paint();
+  }
+  useLayoutEffect(() => {
+    pos.current = readPanelPos();
+    function resize() {
+      const el = layer.current;
+      if (!el) return;
+      const { width, height } = el.getBoundingClientRect();
+      const top = (height - window.innerHeight) / 2;
+      limit.current = {
+        x: (window.innerWidth + width) / 2 - Math.min(120, width),
+        top,
+        bottom: top + window.innerHeight - Math.min(48, height)
+      };
+      move(pos.current.x, pos.current.y);
+      flush();
+    }
+    resize();
+    window.addEventListener("resize", resize);
+    return () => {
+      window.removeEventListener("resize", resize);
+      if (frame.current !== null) cancelAnimationFrame(frame.current);
+    };
+  }, []);
+  function start(event: PointerEvent) {
+    if (event.button !== 0 || drag.current || (event.target as Element).closest("button, input, a, select, textarea")) return;
+    drag.current = { id: event.pointerId, dx: pos.current.x - event.clientX, dy: pos.current.y - event.clientY };
+    try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId); } catch { /* 捕获失败也能拖 */ }
+    event.preventDefault();
+  }
+  function update(event: PointerEvent) {
+    const d = drag.current;
+    if (!d || d.id !== event.pointerId) return;
+    move(event.clientX + d.dx, event.clientY + d.dy);
+    if (frame.current === null) frame.current = requestAnimationFrame(paint);
+  }
+  function finish(event: PointerEvent) {
+    if (drag.current?.id !== event.pointerId) return;
+    drag.current = null;
+    flush();
+    writePanelPos(pos.current);
+  }
+  function reset() {
+    drag.current = null;
+    move(0, 0);
+    flush();
+    writePanelPos(pos.current);
+  }
+  return { layer, start, update, finish, reset };
 }
 
 // 同一条快照错误只提示一次, 切页和轮询不重新弹出已经关闭的信息条.
@@ -98,10 +149,8 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
   });
   const [dir, setDir] = useState(0);
   const closeRef = useRef<HTMLButtonElement>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLElement>(null);
-  const [pos, setPos] = useState<PanelPos>(() => readPanelPos());
-  const drag = useRef<{ id: number; startX: number; startY: number; baseX: number; baseY: number } | null>(null);
+  const drag = usePanelDrag();
   const selectPage = (next: Page) => {
     if (next === page) return;
     const order = PAGES.map((item) => item.id);
@@ -124,48 +173,9 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
     document.getElementById("stt-ui-infobars")?.classList.add("stt-ui-infobars-panel");
     return () => { document.getElementById("stt-ui-infobars")?.classList.remove("stt-ui-infobars-panel"); };
   }, []);
-  useEffect(() => {
-    // 还原的位置可能来自更大的窗口, 拉回可视区.
-    setPos((current) => clampPanelPos(dialogRef.current, current, current));
-  }, []);
-  useEffect(() => {
-    const onResize = () => setPos((current) => clampPanelPos(dialogRef.current, current, current));
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-  const onHeaderPointerDown = (event: PointerEvent) => {
-    if (event.button !== 0) return;
-    const target = event.target as HTMLElement | null;
-    if (target && target.closest("button, input, a, select, textarea")) return;
-    drag.current = { id: event.pointerId, startX: event.clientX, startY: event.clientY, baseX: pos.x, baseY: pos.y };
-    try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId); } catch { /* 捕获失败也能拖 */ }
-    event.preventDefault();
-  };
-  const onHeaderPointerMove = (event: PointerEvent) => {
-    const d = drag.current;
-    if (!d || d.id !== event.pointerId) return;
-    const next = { x: d.baseX + (event.clientX - d.startX), y: d.baseY + (event.clientY - d.startY) };
-    setPos((current) => clampPanelPos(dialogRef.current, current, next));
-  };
-  const endDrag = (event: PointerEvent) => {
-    const d = drag.current;
-    if (!d || d.id !== event.pointerId) return;
-    drag.current = null;
-    try { (event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId); } catch { /* 已释放 */ }
-    setPos((current) => {
-      const clamped = clampPanelPos(dialogRef.current, current, current);
-      writePanelPos(clamped);
-      return clamped;
-    });
-  };
-  const resetPos = () => {
-    drag.current = null;
-    setPos({ x: 0, y: 0 });
-    writePanelPos({ x: 0, y: 0 });
-  };
   return (
-    <div className="stt-dialog-pos" style={{ transform: `translate(${pos.x}px, ${pos.y}px)` }}>
-      <div ref={dialogRef} className="stt-dialog" role="dialog" aria-modal="true" aria-label="SteamTools 设置">
+    <div className="stt-dialog-pos" ref={drag.layer}>
+      <div className="stt-dialog" role="dialog" aria-modal="true" aria-label="SteamTools 设置">
         <aside className="stt-sidebar">
           <div className="stt-brand" title="SteamTools">
             <svg className="stt-brand-logo" viewBox="0 0 256 256" aria-hidden="true">
@@ -181,7 +191,7 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
           <div className="stt-sidebar-footer" title={`版本 v${snapshot.version || "?"}`}>v{snapshot.version || "?"}</div>
         </aside>
         <section className="stt-pane">
-          <header className={`stt-header${page === "connect" ? " stt-header-connect" : ""}`} title="拖动移动面板, 双击居中" onPointerDown={onHeaderPointerDown} onPointerMove={onHeaderPointerMove} onPointerUp={endDrag} onPointerCancel={endDrag} onDblClick={resetPos}>
+          <header className={`stt-header${page === "connect" ? " stt-header-connect" : ""}`} title="拖动移动面板, 双击居中" onPointerDown={drag.start} onPointerMove={drag.update} onPointerUp={drag.finish} onPointerCancel={drag.finish} onLostPointerCapture={drag.finish} onDblClick={drag.reset}>
             <h1 className={`stt-title${dir ? " stt-title-anim" : ""}`} key={page}>
               <span className="stt-drag-grip" aria-hidden="true">
                 <svg viewBox="0 0 10 16" fill="currentColor"><circle cx="3" cy="3.5" r="1.1" /><circle cx="7" cy="3.5" r="1.1" /><circle cx="3" cy="8" r="1.1" /><circle cx="7" cy="8" r="1.1" /><circle cx="3" cy="12.5" r="1.1" /><circle cx="7" cy="12.5" r="1.1" /></svg>
@@ -263,6 +273,9 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
     window.__SteamToolsWant = false;
     window.__SteamToolsClosed = true;
     window.__SteamToolsClose = null;
+    window.__SteamToolsPanel = undefined;
+    gotoPage = undefined;
+    setSnapshot = undefined;
     cleanup();
     const finish = () => { render(null, root); root.remove(); };
     if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {

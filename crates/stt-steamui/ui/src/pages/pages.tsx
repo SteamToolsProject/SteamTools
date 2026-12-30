@@ -1,5 +1,5 @@
 import { h } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ConfigIntent, ConfigSnapshot, emitIntent } from "../bridge";
 import { Button, EmptyState, FormRow, Icon, Segmented, Toggle } from "../components/ui";
 import { ConnectPage, TUN_PERMISSION } from "./connect";
@@ -27,34 +27,53 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
   connect: "Steam 联机组网 (TCP 端口转发 / TUN 虚拟网卡)",
 };
 
-function appNameFromSteamDom(appId: number): string {
-  if (typeof document === "undefined") return `Steam 应用 ${appId}`;
-  const id = String(appId);
-  const selectors = [
-    `[data-appid="${id}"]`,
-    `[data-app-id="${id}"]`,
-    `img[src*="/apps/${id}/"]`,
-    `a[href*="/app/${id}/"]`,
-  ];
+function appLabel(node: HTMLElement): string | null {
   const clean = (value: string | null | undefined): string | null => {
     const text = (value || "").replace(/\s+/g, " ").trim();
-    if (!text || text === id || /^\d+$/.test(text) || text.length > 90) return null;
+    if (!text || /^\d+$/.test(text) || text.length > 90) return null;
     return text;
   };
-  for (const selector of selectors) {
+  for (const attr of ["aria-label", "data-tooltip-text", "title", "alt"]) {
+    const label = clean(node.getAttribute(attr));
+    if (label) return label;
+  }
+  let current: HTMLElement | null = node;
+  for (let depth = 0; current && depth < 7; depth += 1, current = current.parentElement) {
+    const value = clean(current.textContent);
+    if (value && !value.includes("刷新") && !value.includes("移除")) return value;
+  }
+  return null;
+}
+
+// 按来源优先级批量补名称. 已有名称时不查页面, 不读面板内的封面.
+function appNames(snapshot: ConfigSnapshot) {
+  const names = new Map<number, string>();
+  const missing = new Set<number>();
+  for (const id of snapshot.managed) {
+    const name = snapshot.managed_names[id];
+    if (name) names.set(id, name);
+    else missing.add(id);
+  }
+  if (typeof document === "undefined") return names;
+  const sources: [string, (el: HTMLElement) => string | null | undefined][] = [
+    ["[data-appid]", el => el.getAttribute("data-appid")],
+    ["[data-app-id]", el => el.getAttribute("data-app-id")],
+    ['img[src*="/apps/"]', el => el.getAttribute("src")?.match(/\/apps\/(\d+)\//)?.[1]],
+    ['a[href*="/app/"]', el => el.getAttribute("href")?.match(/\/app\/(\d+)\//)?.[1]]
+  ];
+  for (const [selector, read] of sources) {
+    if (!missing.size) break;
     for (const node of Array.from(document.querySelectorAll<HTMLElement>(selector))) {
-      for (const labelled of [node.getAttribute("aria-label"), node.getAttribute("data-tooltip-text"), node.getAttribute("title"), node.getAttribute("alt")]) {
-        const value = clean(labelled);
-        if (value) return value;
-      }
-      let current: HTMLElement | null = node;
-      for (let depth = 0; current && depth < 7; depth += 1, current = current.parentElement) {
-        const value = clean(current.innerText || current.textContent);
-        if (value && !value.includes("刷新") && !value.includes("移除")) return value;
+      const id = Number(read(node));
+      if (!missing.has(id) || node.closest("#stt-panel")) continue;
+      const name = appLabel(node);
+      if (name) {
+        names.set(id, name);
+        missing.delete(id);
       }
     }
   }
-  return `Steam 应用 ${appId}`;
+  return names;
 }
 
 const TOOL_ICONS: Record<string, string> = {
@@ -321,20 +340,80 @@ const REFRESH_ICON = "M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6";
 const TRASH_ICON = "M3 6h18M8 6V4h8v2m1 0-1 14H8L7 6m4 4v6m4-6v6";
 const GAMEPAD_ICON = "M6.5 8.5h11a3.5 3.5 0 013.4 4.3l-.7 3.4a2 2 0 01-3.5.9l-1.3-1.6H8.6l-1.3 1.6a2 2 0 01-3.5-.9l-.7-3.4a3.5 3.5 0 013.4-4.3z";
 
+// 卡片等高, 用上下留白保持滚动条长度. 额外保留几行供滚轮和键盘导航.
+function useCardWindow(count: number, keyword: string) {
+  const grid = useRef<HTMLDivElement>(null);
+  const [range, setRange] = useState({ first: 0, columns: 2, rows: 12, stride: 106 });
+  useLayoutEffect(() => {
+    const el = grid.current;
+    const body = el?.closest<HTMLElement>(".stt-body");
+    if (!el || !body || count <= 32) return;
+    let columns = 2, stride = 106, header = 0, rows = 12;
+    let frame: number | null = null;
+    const update = () => {
+      frame = null;
+      const first = Math.max(0, Math.floor((body.scrollTop - header) / stride) - 3);
+      setRange(old => old.first === first && old.columns === columns && old.rows === rows && old.stride === stride
+        ? old : { first, columns, rows, stride });
+    };
+    const scroll = () => { if (frame === null) frame = requestAnimationFrame(update); };
+    const measure = () => {
+      const card = el.firstElementChild;
+      if (!(card instanceof HTMLElement) || !card.offsetHeight) return;
+      if (frame !== null) cancelAnimationFrame(frame);
+      const style = getComputedStyle(el);
+      columns = style.gridTemplateColumns.split(" ").length;
+      stride = card.offsetHeight + (parseFloat(style.rowGap) || 0);
+      header = (el.previousElementSibling as HTMLElement | null)?.offsetHeight || 0;
+      rows = Math.ceil(body.clientHeight / stride) + 8;
+      update();
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(body);
+    if (el.previousElementSibling) observer.observe(el.previousElementSibling);
+    body.addEventListener("scroll", scroll, { passive: true });
+    return () => {
+      observer.disconnect();
+      body.removeEventListener("scroll", scroll);
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [count, keyword]);
+  const { columns, rows, stride } = range;
+  const total = Math.ceil(count / columns);
+  const first = count <= 32 ? 0 : Math.min(range.first, Math.max(0, total - rows));
+  const end = count <= 32 ? total : Math.min(total, first + rows);
+  return {
+    grid, from: first * columns, to: end * columns,
+    style: { paddingTop: 14 + first * stride, paddingBottom: 10 + (total - end) * stride }
+  };
+}
+
+function CardArt({ id, local }: { id: number; local: string }) {
+  const [failed, setFailed] = useState("");
+  const src = local || capsuleUrl(id);
+  return src !== failed ? (
+    <img className="stt-card-art" src={src} alt="" loading="lazy" decoding="async" onError={() => setFailed(src)} />
+  ) : (
+    <div className="stt-card-art stt-card-art-empty" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d={GAMEPAD_ICON} /><path d="M7.5 11v3M6 12.5h3M15.5 11.5h.01M17.5 13.5h.01" /></svg>
+    </div>
+  );
+}
+
 export function AppsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   const [busy, setBusy] = useState<Record<string, string>>({});
   const [confirming, setConfirming] = useState<number | null>(null);
-  const [artStage, setArtStage] = useState<Record<string, number>>({});
   const [query, setQuery] = useState("");
-  const managedKey = snapshot.managed.join(",");
-  const nameKey = snapshot.managed.map((id) => `${id}:${snapshot.managed_names[String(id)] || ""}`).join(",");
-  const names = useMemo(() => new Map(snapshot.managed.map((id) => [id, snapshot.managed_names[String(id)] || appNameFromSteamDom(id)])), [managedKey, nameKey, snapshot.note]);
+  const managedKey = useMemo(() => snapshot.managed.join(","), [snapshot.managed]);
+  const nameKey = useMemo(() => JSON.stringify(snapshot.managed_names), [snapshot.managed_names]);
+  const names = useMemo(() => appNames(snapshot), [managedKey, nameKey, snapshot.note]);
   useEffect(() => {
     if (snapshot.note.startsWith("正在")) return;
     setBusy({});
     setConfirming(null);
   }, [managedKey, snapshot.note]);
-  const missingCount = snapshot.managed.reduce((n, id) => n + ((snapshot.managed_missing_dlc[String(id)] || 0) > 0 ? 1 : 0), 0);
+  const missingCount = useMemo(() => snapshot.managed.reduce((n, id) => n + ((snapshot.managed_missing_dlc[id] || 0) > 0 ? 1 : 0), 0), [snapshot]);
   const keyword = query.trim().toLowerCase();
   const filtered = useMemo(() => {
     if (!keyword) return snapshot.managed;
@@ -342,7 +421,8 @@ export function AppsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
       const name = (names.get(id) || `Steam 应用 ${id}`).toLowerCase();
       return name.includes(keyword) || String(id).includes(keyword);
     });
-  }, [managedKey, nameKey, keyword]);
+  }, [names, keyword]);
+  const cards = useCardWindow(filtered.length, keyword);
   if (!snapshot.managed.length) {
     return <EmptyState title="还没有添加游戏" detail="在 Steam 商店详情页点「添加入库」, 游戏会出现在这里" />;
   }
@@ -363,24 +443,14 @@ export function AppsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
       {filtered.length === 0 ? (
         <EmptyState title="没有匹配的游戏" detail="换个关键词试试" />
       ) : (
-        <div className="stt-card-grid">
-          {filtered.map((id) => {
+        <div className="stt-card-grid" ref={cards.grid} style={cards.style}>
+          {filtered.slice(cards.from, cards.to).map((id) => {
             const missingDlc = snapshot.managed_missing_dlc[String(id)] || 0;
             const name = names.get(id) || `Steam 应用 ${id}`;
-            const localArt = snapshot.managed_capsules[String(id)] || "";
-            const stage = artStage[String(id)] || 0;
-            const artSrc = localArt || (stage === 0 ? capsuleUrl(id) : "");
-            const failArt = () => setArtStage((old) => ({ ...old, [String(id)]: 1 }));
             return (
               <div key={id} className={`stt-card${confirming === id ? " stt-card-confirm" : ""}`}>
                 <div className="stt-card-art-wrap">
-                  {artSrc ? (
-                    <img className="stt-card-art" src={artSrc} alt="" onError={failArt} />
-                  ) : (
-                    <div className="stt-card-art stt-card-art-empty" aria-hidden="true">
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d={GAMEPAD_ICON} /><path d="M7.5 11v3M6 12.5h3M15.5 11.5h.01M17.5 13.5h.01" /></svg>
-                    </div>
-                  )}
+                  <CardArt id={id} local={snapshot.managed_capsules[id]} />
                 </div>
                 <div className="stt-card-body">
                   <div className="stt-card-title" title={name}>{name}</div>
