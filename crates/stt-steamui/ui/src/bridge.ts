@@ -40,6 +40,8 @@ export interface ConnectSnapshot {
   bind_port: number;
   local_port: number;
   room_name: string;
+  max_room_name_bytes?: number;
+  max_chat_bytes?: number;
   publish: boolean;
   status: string;
   active: boolean;
@@ -157,6 +159,27 @@ declare global {
 export function emitIntent(intent: ConfigIntent): void {
   const queue = window.__SteamToolsIntents ?? (window.__SteamToolsIntents = []);
   queue.push(intent);
+}
+
+const roomFields = ["set_connect_room_name", "set_connect_bind_port", "set_connect_local_port"] as const;
+export type RoomSetting = Extract<ConfigIntent, { kind: typeof roomFields[number] }>;
+export type PendingSetting = { intent: RoomSetting; before: string };
+export const settingValue = (intent: RoomSetting) => "port" in intent ? String(intent.port) : intent.value;
+
+// 失焦和点击建房可能连续触发. 只能撤回尚未交给宿主且没有跨过建房动作的草稿.
+export function saveRoomSetting(intent: RoomSetting, saved: string, pending?: PendingSetting): PendingSetting | undefined {
+  const queue = window.__SteamToolsIntents ?? (window.__SteamToolsIntents = []);
+  const index = pending ? queue.lastIndexOf(pending.intent) : -1;
+  const queued = index >= 0 && queue.slice(index + 1).every(item => roomFields.some(field => field === item.kind));
+  const before = !pending ? saved : queued ? pending.before : settingValue(pending.intent);
+  if (settingValue(intent) === before) {
+    if (!queued) return pending;
+    queue.splice(index, 1);
+    return before === saved ? undefined : { intent, before: saved };
+  }
+  if (queued) queue[index] = intent;
+  else queue.push(intent);
+  return { intent, before };
 }
 
 export const EMPTY_SNAPSHOT: ConfigSnapshot = {

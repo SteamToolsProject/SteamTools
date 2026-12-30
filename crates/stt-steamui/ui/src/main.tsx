@@ -1,9 +1,11 @@
 import { render } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import css from "./panel.css";
+import connectCSS from "./pages/connect.css";
 import { ConfigSnapshot, EMPTY_SNAPSHOT, emitIntent } from "./bridge";
 import { SideNav, Page, PAGES, isPage, pageTitle } from "./components/nav";
 import { PageBody } from "./pages/pages";
+import { ConnectHeader } from "./pages/connect";
 import { LoadingState } from "./components/ui";
 
 type PanelPos = { x: number; y: number };
@@ -179,7 +181,7 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
           <div className="stt-sidebar-footer" title={`版本 v${snapshot.version || "?"}`}>v{snapshot.version || "?"}</div>
         </aside>
         <section className="stt-pane">
-          <header className="stt-header" title="拖动移动面板, 双击居中" onPointerDown={onHeaderPointerDown} onPointerMove={onHeaderPointerMove} onPointerUp={endDrag} onPointerCancel={endDrag} onDblClick={resetPos}>
+          <header className={`stt-header${page === "connect" ? " stt-header-connect" : ""}`} title="拖动移动面板, 双击居中" onPointerDown={onHeaderPointerDown} onPointerMove={onHeaderPointerMove} onPointerUp={endDrag} onPointerCancel={endDrag} onDblClick={resetPos}>
             <h1 className={`stt-title${dir ? " stt-title-anim" : ""}`} key={page}>
               <span className="stt-drag-grip" aria-hidden="true">
                 <svg viewBox="0 0 10 16" fill="currentColor"><circle cx="3" cy="3.5" r="1.1" /><circle cx="7" cy="3.5" r="1.1" /><circle cx="3" cy="8" r="1.1" /><circle cx="7" cy="8" r="1.1" /><circle cx="3" cy="12.5" r="1.1" /><circle cx="7" cy="12.5" r="1.1" /></svg>
@@ -187,7 +189,9 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
               {pageTitle(page)}
             </h1>
             <div className="stt-header-actions">
-              <span className={`stt-connection${snapshot.channel ? " stt-connection-on" : ""}`}><span className="stt-connection-dot" />{snapshot.channel ? "已连接" : "等待连接"}</span>
+              {page === "connect" && snapshot.tools.length ? <ConnectHeader snapshot={snapshot} /> : (
+                <span className={`stt-connection${snapshot.channel ? " stt-connection-on" : ""}`}><span className="stt-connection-dot" />{snapshot.channel ? "已连接" : "等待连接"}</span>
+              )}
               <button ref={closeRef} type="button" className="stt-close" aria-label="关闭设置" onClick={onClose}><span aria-hidden="true">×</span></button>
             </div>
           </header>
@@ -215,7 +219,7 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
   const root = documentRoot.createElement("div");
   root.id = "stt-panel";
   const style = documentRoot.createElement("style");
-  style.textContent = css;
+  style.textContent = css + connectCSS;
   root.appendChild(style);
   (documentRoot.body || documentRoot.documentElement).appendChild(root);
 

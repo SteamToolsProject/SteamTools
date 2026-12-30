@@ -28,16 +28,17 @@ export function Toggle({ checked, onChange, label, disabled = false }: { checked
   );
 }
 
-export function Segmented({ values, current, labels, label = "选项", onChange }: {
+export function Segmented({ values, current, labels, label = "选项", disabled = false, onChange }: {
   values: string[];
   current: string;
   labels?: Record<string, string>;
   label?: string;
+  disabled?: boolean;
   onChange: (value: string) => void;
 }) {
   return (
     <div className="stt-segmented" role="group" aria-label={label}>
-      {values.map((value) => <button type="button" key={value} className={`stt-segment${value === current ? " stt-segment-active" : ""}`} aria-pressed={value === current} onClick={() => onChange(value)}>{labels?.[value] ?? value}</button>)}
+      {values.map((value) => <button type="button" key={value} disabled={disabled} className={`stt-segment${value === current ? " stt-segment-active" : ""}`} aria-pressed={value === current} onClick={() => onChange(value)}>{labels?.[value] ?? value}</button>)}
     </div>
   );
 }
