@@ -4,7 +4,8 @@
 # "checksums 格式"的假设漂移. 跑法:
 #   pwsh tools/smoke-release.ps1
 #
-# 前置: 先跑 cargo build --release (本脚本不负责构建).
+# 前置: 先跑 tools/build-product.ps1 与 tools/package-product.ps1.
+param([string]$Tag)
 
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -18,14 +19,14 @@ function Fail([string]$msg) {
 foreach ($name in @('stbase.dll', 'dwmapi.dll', 'xinput1_4.dll')) {
     $path = Join-Path $RepoRoot "target\release\$name"
     if (-not (Test-Path $path)) {
-        Fail "缺少 release 产物 target/release/$name; 先跑 cargo build --release"
+        Fail "缺少 release 产物 target/release/$name; 先跑 pwsh tools/build-product.ps1"
     }
 }
 
 # 2. checksums.sha256 与产物一致 (sha256sum 格式: <hex>  <name>).
 $checksumsPath = Join-Path $RepoRoot 'dist\checksums.sha256'
 if (-not (Test-Path $checksumsPath)) {
-    Fail "缺少 dist/checksums.sha256; 先跑 tools/release.ps1 或手工生成"
+    Fail "缺少 dist/checksums.sha256; 先跑 tools/package-product.ps1"
 }
 $lines = Get-Content $checksumsPath
 if ($lines.Count -ne 3) {
@@ -51,5 +52,29 @@ foreach ($name in @('stbase.dll', 'dwmapi.dll', 'xinput1_4.dll', 'checksums.sha2
     }
 }
 Write-Host "[smoke] 资产 URL 布局与自更新客户端假设一致" -ForegroundColor Green
+
+if ($Tag) {
+    $path = Join-Path $RepoRoot "dist/SteamTools-$Tag-win64.zip"
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($path)
+    try {
+        $expected = @('stbase.dll', 'dwmapi.dll', 'xinput1_4.dll', 'checksums.sha256', 'README.md', 'LICENSE')
+        if (Compare-Object -ReferenceObject $expected -DifferenceObject @($zip.Entries.FullName) -CaseSensitive) {
+            Fail "ZIP 清单错误: $($zip.Entries.FullName -join ', ')"
+        }
+        foreach ($entry in $zip.Entries) {
+            $stream = $entry.Open()
+            try {
+                $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+            } finally {
+                $stream.Dispose()
+            }
+            $original = Get-FileHash -LiteralPath (Join-Path $RepoRoot "dist/$($entry.Name)") -Algorithm SHA256
+            if ($actual -ne $original.Hash) { Fail "ZIP 内容校验失败: $($entry.Name)" }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    Write-Host "[smoke] ZIP 仅含三个 DLL、校验清单、README 和 LICENSE, 六项内容校验通过" -ForegroundColor Green
+}
 
 Write-Host "[smoke] 全部通过" -ForegroundColor Green

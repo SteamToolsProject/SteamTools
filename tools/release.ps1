@@ -76,28 +76,14 @@ try {
     }
 
     # ---------- 3. 构建与打包 ----------
-    Invoke-Step "cargo build --release" {
-        cargo build -p stt-host -p stt-store-accel -p stt-loader-dwmapi -p stt-loader-xinput --release
-    }
-    Invoke-Step "cargo build connect helper --release" {
-        cargo build -p stt-steamclient --bin stt-connect-helper --release
+    Invoke-Step "build product" {
+        & "$PSScriptRoot\build-product.ps1" -Verify:(!$SkipChecks)
     }
     $dist = Join-Path $RepoRoot 'dist'
-    New-Item -ItemType Directory -Force -Path $dist | Out-Null
-    Copy-Item target/release/stbase.dll      $dist -Force
-    Copy-Item target/release/dwmapi.dll      $dist -Force
-    Copy-Item target/release/xinput1_4.dll   $dist -Force
-    New-Item -ItemType Directory -Force -Path (Join-Path $dist 'steamtools\connect') | Out-Null
-    Copy-Item assets/steam_api64.dll         (Join-Path $dist 'steamtools\connect\steam_api64.dll') -Force
-    Copy-Item assets/wintun.dll              (Join-Path $dist 'steamtools\connect\wintun.dll') -Force
-    $connectHelper = & "$PSScriptRoot\prepare-connect-helper.ps1" -DestinationDirectory (Join-Path $dist 'steamtools\connect')
-    Copy-Item LICENSE $dist -Force
-    Copy-Item README.md $dist -Force
-    # 自更新用的 SHA-256 清单 (sha256sum 格式: <hex>  <name>).
-    Get-FileHash $dist/stbase.dll, $dist/dwmapi.dll, $dist/xinput1_4.dll -Algorithm SHA256 |
-        ForEach-Object { "{0}  {1}" -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf) } |
-        Set-Content -Path (Join-Path $dist 'checksums.sha256') -Encoding ascii
-    Log "产物已复制到 dist/ (含 checksums.sha256)"
+    Invoke-Step "package product" {
+        & "$PSScriptRoot\package-product.ps1" -Tag $Version
+        & "$PSScriptRoot\smoke-release.ps1" -Tag $Version
+    }
 
     # ---------- 3.5 安装器 (可选) ----------
     $iscc = Get-Command iscc -ErrorAction SilentlyContinue
@@ -124,7 +110,7 @@ try {
                     -OutFile $isl -UseBasicParsing
             }
             $ver = $Version.TrimStart('v')
-            & $iscc.FullName "/DVERSION=$ver" "/DCONNECT_HELPER_SOURCE=$connectHelper" (Join-Path $RepoRoot 'installer\steamtools.iss')
+            & $iscc.FullName "/DVERSION=$ver" (Join-Path $RepoRoot 'installer\steamtools.iss')
         }
         Log "安装器已生成: dist/SteamTools-Setup-$($Version.TrimStart('v')).exe"
     } else {

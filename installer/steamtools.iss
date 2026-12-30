@@ -1,13 +1,10 @@
 ; SteamTools Inno Setup 安装器
 ;
-; 构建: iscc /DVERSION=0.1.0 installer/steamtools.iss
+; 构建: 先运行 pwsh tools/build-product.ps1, 再运行 iscc /DVERSION=0.1.0 installer/steamtools.iss
 ; 安装器把 3 个 DLL 放进 Steam 根目录, 注册卸载信息; 卸载时删文件与数据目录.
 
 #ifndef VERSION
   #define VERSION "0.0.0"
-#endif
-#ifndef CONNECT_HELPER_SOURCE
-  #define CONNECT_HELPER_SOURCE "..\target\release\stt-connect-helper.exe"
 #endif
 
 #define APP_NAME "SteamTools"
@@ -50,9 +47,6 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "..\target\release\stbase.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "..\target\release\dwmapi.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "..\target\release\xinput1_4.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
-Source: "..\assets\steam_api64.dll"; DestDir: "{app}\steamtools\connect"; Flags: ignoreversion
-Source: "..\assets\wintun.dll"; DestDir: "{app}\steamtools\connect"; Flags: ignoreversion
-Source: "{#CONNECT_HELPER_SOURCE}"; DestDir: "{app}\steamtools\connect"; DestName: "SteamTools 联机组网.exe"; Flags: ignoreversion
 Source: "..\target\release\stbase.dll"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "..\target\release\dwmapi.dll"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "..\target\release\xinput1_4.dll"; DestDir: "{tmp}"; Flags: dontcopy

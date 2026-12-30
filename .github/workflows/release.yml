@@ -20,9 +20,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release artifacts
-        run: |
-          cargo build -p stt-host -p stt-store-accel -p stt-loader-dwmapi -p stt-loader-xinput --release
-          cargo build -p stt-steamclient --bin stt-connect-helper --release
+        shell: pwsh
+        run: ./tools/build-product.ps1 -Verify
 
       - name: Extract changelog section for this tag
         shell: pwsh
@@ -49,22 +48,8 @@ jobs:
       - name: Package artifacts
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/stbase.dll, target/release/dwmapi.dll, target/release/xinput1_4.dll dist/
-          New-Item -ItemType Directory -Force -Path dist/steamtools/connect | Out-Null
-          Copy-Item assets/steam_api64.dll dist/steamtools/connect/steam_api64.dll
-          Copy-Item assets/wintun.dll dist/steamtools/connect/wintun.dll
-          $connectHelper = ./tools/prepare-connect-helper.ps1 -DestinationDirectory dist/steamtools/connect
-          "CONNECT_HELPER_SOURCE=$connectHelper" >> $env:GITHUB_ENV
-          Copy-Item LICENSE, README.md dist/
-          # 自更新用的 SHA-256 清单 (sha256sum 格式: <hex>  <name>).
-          Get-FileHash dist/stbase.dll, dist/dwmapi.dll, dist/xinput1_4.dll -Algorithm SHA256 |
-            ForEach-Object { "{0}  {1}" -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf) } |
-            Set-Content -Path dist/checksums.sha256 -Encoding ascii
-          # 便携 zip (不用安装器时手动解压).
-          Compress-Archive -Path dist/* -DestinationPath "SteamTools-$tag-win64.zip"
-          Get-ChildItem dist, SteamTools-$tag-win64.zip | Select-Object Name, Length
+          ./tools/package-product.ps1 -Tag $env:GITHUB_REF_NAME
+          ./tools/smoke-release.ps1 -Tag $env:GITHUB_REF_NAME
 
       - name: Build installer (Inno Setup)
         shell: pwsh
@@ -85,7 +70,7 @@ jobs:
               -OutFile $isl -UseBasicParsing
           }
           $version = "${{ github.ref_name }}".TrimStart('v')
-          iscc /DVERSION=$version "/DCONNECT_HELPER_SOURCE=$env:CONNECT_HELPER_SOURCE" installer\steamtools.iss
+          iscc /DVERSION=$version installer\steamtools.iss
           Get-ChildItem dist | Select-Object Name, Length
 
       - name: Create GitHub Release
@@ -98,7 +83,7 @@ jobs:
           gh release create $tag `
             --title "SteamTools $tag" `
             --notes-file release-notes.txt `
-            SteamTools-$tag-win64.zip `
+            dist/SteamTools-$tag-win64.zip `
             target/release/stbase.dll `
             target/release/dwmapi.dll `
             target/release/xinput1_4.dll `

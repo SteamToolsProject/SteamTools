@@ -38,6 +38,11 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
+              - 'assets/*.dll'
+              - 'tools/build-product.ps1'
+              - 'tools/prepare-connect-helper.ps1'
+              - 'tools/package-product.ps1'
+              - 'tools/smoke-release.ps1'
               - '.github/workflows/ci.yml'
             ui:
               - 'crates/stt-steamui/ui/**'
@@ -95,7 +100,11 @@ jobs:
         with:
           sccache-version: 0.17.0
       - name: Release build (product artifacts)
-        run: cargo build -p stt-host -p stt-store-accel -p stt-loader-dwmapi -p stt-loader-xinput --release
+        shell: pwsh
+        run: |
+          ./tools/build-product.ps1 -Verify
+          ./tools/package-product.ps1
+          ./tools/smoke-release.ps1 -Tag local
 
   ui:
     needs: changes
