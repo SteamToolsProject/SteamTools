@@ -3,6 +3,7 @@
 // crate 名由产物 DLL 决定, 只能用 allow, expect 会报 unfulfilled.
 #![allow(non_snake_case)]
 
+mod connect_bundle;
 mod host_log;
 #[cfg(feature = "download-request-code")]
 mod manifest_code;
@@ -4074,22 +4075,19 @@ fn connect_error_is_transient(err: &str) -> bool {
 }
 
 fn run_connect_worker(root: PathBuf) {
-    let connect_dir = stt_platform::data_dir(&root).join("connect");
-    let dll = connect_dir.join("steam_api64.dll");
-    let wintun = connect_dir.join("wintun.dll");
-    let helper = connect_dir.join(stt_steamclient::CONNECT_HELPER_FILE_NAME);
-    append_host_log(
-        &root,
-        &format!(
-            "connect_dll present={} name=steam_api64.dll; helper present={} name={}; wintun present={} admin={} proxy={}",
-            dll.is_file(),
-            helper.is_file(),
-            stt_steamclient::CONNECT_HELPER_FILE_NAME,
-            wintun.is_file(),
-            stt_platform::is_elevated(),
-            stt_steamclient::connect_helper_configured()
-        ),
-    );
+    let prepare = |helper: &Path| {
+        let files = connect_bundle::prepare(helper)?;
+        append_host_log(
+            &root,
+            &format!(
+                "connect_helper name={} verified={} admin={}",
+                stt_steamclient::CONNECT_HELPER_FILE_NAME,
+                files.len(),
+                stt_platform::is_elevated(),
+            ),
+        );
+        Ok(files)
+    };
     let mut last_wait = String::new();
     loop {
         if matches!(
@@ -4098,7 +4096,7 @@ fn run_connect_worker(root: PathBuf) {
         ) {
             return;
         }
-        let probe = match stt_steamclient::connect_start() {
+        let probe = match stt_steamclient::connect_start_with_helper(prepare) {
             Ok(probe) => probe,
             Err(err) => {
                 if matches!(

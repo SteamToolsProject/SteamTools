@@ -56,3 +56,11 @@ unused = { level = "deny", priority = -2 }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
+
+# 仅压缩联机助手的代码体积, 不改宿主和加载器的优化设置.
+[profile.connect]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"

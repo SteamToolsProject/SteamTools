@@ -1,0 +1,27 @@
+# 构建可分发的三个 DLL. 先构建独立助手, 避免宿主 build.rs 递归调用 Cargo.
+param([switch]$Verify)
+
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$previousHelper = $env:STT_CONNECT_HELPER
+Push-Location $repo
+try {
+    cargo build --locked --profile connect -p stt-steamclient --bin stt-connect-helper
+    if ($LASTEXITCODE -ne 0) { throw '联机助手构建失败.' }
+
+    $stage = if ($env:STT_CONNECT_SIGN_THUMBPRINT) { 'signed' } else { 'unsigned' }
+    $env:STT_CONNECT_HELPER = & "$PSScriptRoot\prepare-connect-helper.ps1" -DestinationDirectory (Join-Path $repo "target\connect\$stage")
+    if (-not $env:STT_CONNECT_HELPER -or -not (Test-Path -LiteralPath $env:STT_CONNECT_HELPER -PathType Leaf)) {
+        throw '没有可内嵌的联机助手.'
+    }
+    cargo build --locked --release -p stt-host -p stt-store-accel -p stt-loader-dwmapi -p stt-loader-xinput
+    if ($LASTEXITCODE -ne 0) { throw '宿主或加载器构建失败.' }
+
+    if ($Verify) {
+        cargo test --locked --release -p stt-host --lib connect_bundle::tests -- --test-threads=1 --nocapture
+        if ($LASTEXITCODE -ne 0) { throw '联机组件解压验证失败.' }
+    }
+} finally {
+    $env:STT_CONNECT_HELPER = $previousHelper
+    Pop-Location
+}

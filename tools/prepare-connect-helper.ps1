@@ -6,7 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$source = Join-Path (Split-Path -Parent $PSScriptRoot) 'target\release\stt-connect-helper.exe'
+$source = Join-Path (Split-Path -Parent $PSScriptRoot) 'target\connect\stt-connect-helper.exe'
 $info = (Get-Item -LiteralPath $source).VersionInfo
 $name = $info.FileDescription
 if ($name -cne 'SteamTools 联机组网' -or $info.OriginalFilename -cne "$name.exe") {

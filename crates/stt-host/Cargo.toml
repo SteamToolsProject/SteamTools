@@ -36,9 +36,14 @@ stt-store-accel = { workspace = true }
 stt-update = { workspace = true }
 serde_json = { version = "1", optional = true }
 thiserror = "2"
-
-[dev-dependencies]
+# 与工作区现有 ZIP 共用纯 Rust 解码器. 临时文件只在组件需修复时创建.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+sha2 = "0.10"
 tempfile = "3"
+
+[build-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+sha2 = "0.10"
 
 [lints]
 workspace = true

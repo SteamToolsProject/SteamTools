@@ -685,7 +685,9 @@ dependencies = [
 name = "stt-host"
 version = "0.3.6"
 dependencies = [
+ "flate2",
  "serde_json",
+ "sha2",
  "stt-catalog",
  "stt-config",
  "stt-core",
