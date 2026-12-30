@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::intent::{
     CATALOG_MODES, CLOUD_MODES, CONNECT_MODES, IPC_FORGE_MODES, LOG_LEVELS, MANIFEST_SOURCES,
+    MAX_CONNECT_CHAT_BYTES, MAX_CONNECT_ROOM_NAME,
 };
 use crate::tools::ToolId;
 use crate::ConfigState;
@@ -92,6 +93,8 @@ pub struct ConnectSnapshot {
     pub bind_port: u16,
     pub local_port: u16,
     pub room_name: String,
+    pub max_room_name_bytes: usize,
+    pub max_chat_bytes: usize,
     pub publish: bool,
     pub status: String,
     pub active: bool,
@@ -268,6 +271,8 @@ impl ConfigSnapshot {
                 bind_port: host.connect.bind_port,
                 local_port: host.connect.local_port,
                 room_name: host.connect.room_name.clone(),
+                max_room_name_bytes: MAX_CONNECT_ROOM_NAME,
+                max_chat_bytes: MAX_CONNECT_CHAT_BYTES,
                 publish: host.connect.publish,
                 status: if !tools.is_enabled(ToolId::Connect) {
                     "已关闭".to_owned()
@@ -583,6 +588,8 @@ mod tests {
         assert!(snap.connect.modes.contains(&"tun"));
         assert_eq!(snap.connect.bind_port, 8888);
         assert_eq!(snap.connect.local_port, 25565);
+        assert_eq!(snap.connect.max_room_name_bytes, MAX_CONNECT_ROOM_NAME);
+        assert_eq!(snap.connect.max_chat_bytes, MAX_CONNECT_CHAT_BYTES);
         assert!(snap.connect.publish);
 
         state.apply_host(

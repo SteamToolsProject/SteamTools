@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ConfigError, Result};
+use crate::intent::{valid_connect_room_name, CONNECT_MODES, MAX_CONNECT_ROOM_NAME};
 use crate::tools::{default_tool_enabled_map, ToolId};
 
 pub const HOST_TOML_NAME: &str = "steamtools.toml";
@@ -242,7 +243,7 @@ impl Default for ConnectSection {
 
 impl ConnectSection {
     pub fn validate(&self) -> Result<()> {
-        if !matches!(self.mode.trim(), "tcp" | "tun") {
+        if !CONNECT_MODES.contains(&self.mode.trim()) {
             return Err(ConfigError::Invalid(
                 "connect.mode must be tcp or tun".into(),
             ));
@@ -250,11 +251,10 @@ impl ConnectSection {
         if self.bind_port == 0 || self.local_port == 0 || self.remote_port == 0 {
             return Err(ConfigError::Invalid("connect ports must not be 0".into()));
         }
-        let room = self.room_name.trim();
-        if room.is_empty() || room.len() > 64 || room.contains(['\0', '\n', '\r']) {
-            return Err(ConfigError::Invalid(
-                "connect.room_name must be 1..=64 chars without control characters".into(),
-            ));
+        if !valid_connect_room_name(self.room_name.trim()) {
+            return Err(ConfigError::Invalid(format!(
+                "connect.room_name must be 1..={MAX_CONNECT_ROOM_NAME} UTF-8 bytes without NUL or line breaks"
+            )));
         }
         Ok(())
     }
@@ -731,7 +731,9 @@ pub struct ToolsSection {
 
 impl HostConfig {
     pub fn parse_str(s: &str) -> Result<Self> {
-        let config: Self = toml::from_str(s)?;
+        let mut config: Self = toml::from_str(s)?;
+        config.connect.mode = config.connect.mode.trim().to_owned();
+        config.connect.room_name = config.connect.room_name.trim().to_owned();
         config.catalog.validate()?;
         config.manifest.validate()?;
         config.store_accel.validate()?;
@@ -811,6 +813,24 @@ mod tests {
         assert_eq!(c.connect.local_port, 25565);
         assert_eq!(c.connect.remote_port, 25565);
         assert!(c.connect.publish);
+    }
+
+    #[test]
+    fn connect_room_name_matches_panel_byte_limit() {
+        let name = "房".repeat(21) + "a";
+        for (value, valid) in [(&name, true), (&(name.clone() + "b"), false)] {
+            let input = format!("[connect]\nmode = ' tcp '\nroom_name = ' {value} '");
+            let parsed = HostConfig::parse_str(&input);
+            assert_eq!(parsed.is_ok(), valid);
+            assert_eq!(
+                crate::ConfigIntent::set_connect_room_name(value).is_some(),
+                valid
+            );
+            if let Ok(config) = parsed {
+                assert_eq!(config.connect.mode, "tcp");
+                assert_eq!(config.connect.room_name, name);
+            }
+        }
     }
 
     #[test]

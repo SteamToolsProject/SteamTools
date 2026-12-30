@@ -29,10 +29,17 @@ pub const CLOUD_MODES: &[&str] = &["local", "steam760"];
 
 /// 允许的联机组网模式.
 pub const CONNECT_MODES: &[&str] = &["tcp", "tun"];
-pub const MAX_CONNECT_ROOM_NAME: usize = 48;
+/// 与已有 TOML 配置保持一致, 长度按 UTF-8 字节计算.
+pub const MAX_CONNECT_ROOM_NAME: usize = 64;
 pub const MAX_CONNECT_CHAT_BYTES: usize = 512;
 /// SteamID64 最多 20 位十进制.
 const MAX_LOBBY_ID_LEN: usize = 20;
+
+pub(crate) fn valid_connect_room_name(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed.len() <= MAX_CONNECT_ROOM_NAME
+        && !trimmed.contains(['\0', '\n', '\r'])
+}
 
 pub const CATALOG_MODES: &[&str] = &["disabled", "custom_http", "lua", "community", "mock"];
 
@@ -197,13 +204,7 @@ impl ConfigIntent {
 
     pub fn set_connect_room_name(name: &str) -> Option<Self> {
         let trimmed = name.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_CONNECT_ROOM_NAME
-            || trimmed.contains(['\0', '\n', '\r'])
-        {
-            return None;
-        }
-        Some(Self::SetConnectRoomName(trimmed.to_owned()))
+        valid_connect_room_name(trimmed).then(|| Self::SetConnectRoomName(trimmed.to_owned()))
     }
 
     pub fn set_connect_publish(on: bool) -> Self {
@@ -961,6 +962,15 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "this is not = = toml\n"
         );
+    }
+
+    #[test]
+    fn connect_id_and_chat_accept_exact_limits() {
+        assert!(ConfigIntent::connect_join("18446744073709551615").is_some());
+        assert!(ConfigIntent::connect_join("18446744073709551616").is_none());
+        let text = "消息".repeat(85) + "ok";
+        assert!(ConfigIntent::connect_send_chat(&text).is_some());
+        assert!(ConfigIntent::connect_send_chat(&(text + "!")).is_none());
     }
 
     #[test]
