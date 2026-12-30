@@ -2369,10 +2369,9 @@ impl HostPanel {
                     .map(|()| "已请求加入房间".to_owned())
                     .map_err(stt_config::ConfigError::Invalid)
             }
-            ConfigIntent::ConnectLeave => {
-                stt_steamclient::connect_leave_lobby();
-                Ok("已离开房间".to_owned())
-            }
+            ConfigIntent::ConnectLeave => stt_steamclient::connect_try_leave_lobby()
+                .map(|()| "已离开房间".to_owned())
+                .map_err(stt_config::ConfigError::Invalid),
             ConfigIntent::ConnectSendChat { text } => stt_steamclient::connect_send_chat(text)
                 .map(|()| "已发送聊天".to_owned())
                 .map_err(stt_config::ConfigError::Invalid),
@@ -3928,7 +3927,7 @@ fn connect_id_string(id: u64) -> String {
 
 fn connect_runtime_facts(state: &ConfigState) -> stt_config::ConnectRuntimeFacts {
     let enabled = state.tools().is_enabled(ToolId::Connect);
-    let view = stt_steamclient::connect_view();
+    let view = stt_steamclient::connect_shared_view();
     let start_error = match stt_steamclient::connect_status() {
         stt_steamclient::ConnectStatus::Failed(reason) => {
             if reason == "未启动" {
@@ -3950,7 +3949,7 @@ fn connect_runtime_facts(state: &ConfigState) -> stt_config::ConnectRuntimeFacts
     };
     stt_config::ConnectRuntimeFacts {
         active: view.active,
-        phase: format!("{:?}", view.phase).to_lowercase(),
+        phase: view.phase.as_str().to_owned(),
         effective_mode: view.mode.clone(),
         steam_id: connect_id_string(view.steam_id),
         lobby_id: connect_id_string(view.lobby_id),
@@ -4010,7 +4009,7 @@ fn connect_detail(state: &ConfigState) -> String {
         return "已关闭".to_owned();
     }
     let config = &state.host().connect;
-    let view = stt_steamclient::connect_view();
+    let view = stt_steamclient::connect_shared_view();
     let mode = if view.mode.is_empty() {
         config.mode.as_str()
     } else {
@@ -4018,9 +4017,8 @@ fn connect_detail(state: &ConfigState) -> String {
     };
     match stt_steamclient::connect_status() {
         stt_steamclient::ConnectStatus::Active => {
-            let lobby = stt_steamclient::connect_lobby_id();
-            if lobby != 0 {
-                let members = stt_steamclient::connect_member_count();
+            if view.lobby_id != 0 {
+                let members = view.members.len();
                 if mode == "tun" {
                     if view.tun_ip.is_empty() {
                         format!("已连接: tun 模式, IP 协商中, 房间成员 {members}")
@@ -4127,63 +4125,56 @@ fn run_connect_worker(root: PathBuf) {
         append_host_log(
             &root,
             &format!(
-                "connect_probe steam_running={} init={} sockets={} messages={} matchmaking={} steam_id_set={} node={}",
+                "connect_probe steam_running={} init={} sockets={} messages={} matchmaking={} steam_id_set={}",
                 probe.steam_running,
                 probe.init_ok,
                 probe.networking_sockets,
                 probe.networking_messages,
                 probe.matchmaking,
                 probe.steam_id != 0,
-                probe.node_id.short_hex()
             ),
         );
-        let mut last_lobby = 0u64;
-        let mut last_phase = stt_steamclient::connect_phase();
-        let mut last_tun = String::new();
+        let mut previous = std::sync::Arc::new(stt_steamclient::ConnectView::default());
         while stt_steamclient::connect_is_ready() {
             stt_steamclient::connect_pump();
-            let lobby = stt_steamclient::connect_lobby_id();
-            let phase = stt_steamclient::connect_phase();
-            if lobby != last_lobby || phase != last_phase {
-                let view = stt_steamclient::connect_view();
-                if !view.error.is_empty() {
-                    append_host_log(
-                        &root,
-                        &format!("connect_room_error {}", clip_infobar_text(&view.error)),
-                    );
-                }
+            let view = stt_steamclient::connect_shared_view();
+            if !view.error.is_empty() && view.error != previous.error {
+                append_host_log(
+                    &root,
+                    &format!("connect_room_error {}", clip_infobar_text(&view.error)),
+                );
+            }
+            if view.lobby_id != previous.lobby_id || view.phase != previous.phase {
                 append_host_log(
                     &root,
                     &format!(
-                        "connect_room phase={:?} mode={} lobby_set={} members={} tun_ip={} tun_device={} routes={}",
-                        phase,
+                        "connect_room phase={:?} mode={} lobby_set={} members={} tun_ip_set={} tun_device={} routes={}",
+                        view.phase,
                         view.mode,
-                        lobby != 0,
+                        view.lobby_id != 0,
                         view.members.len(),
-                        view.tun_ip,
+                        !view.tun_ip.is_empty(),
                         view.tun_device,
                         view.routes.len()
                     ),
                 );
-                last_lobby = lobby;
-                last_phase = phase;
             }
-            let view = stt_steamclient::connect_view();
-            if view.mode == "tun" && !view.tun_ip.is_empty() {
-                let tun_key = format!("{}|{}|{}", view.tun_ip, view.tun_device, view.routes.len());
-                if tun_key != last_tun {
-                    append_host_log(
-                        &root,
-                        &format!(
-                            "connect_tun ip={} device={} routes={}",
-                            view.tun_ip,
-                            view.tun_device,
-                            view.routes.len()
-                        ),
-                    );
-                    last_tun = tun_key;
-                }
+            if view.mode == "tun"
+                && !view.tun_ip.is_empty()
+                && (view.tun_ip != previous.tun_ip
+                    || view.tun_device != previous.tun_device
+                    || view.routes.len() != previous.routes.len())
+            {
+                append_host_log(
+                    &root,
+                    &format!(
+                        "connect_tun ip_set=true device={} routes={}",
+                        view.tun_device,
+                        view.routes.len()
+                    ),
+                );
             }
+            previous = view;
             std::thread::sleep(Duration::from_millis(10));
         }
         if matches!(
