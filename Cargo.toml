@@ -57,10 +57,23 @@ unused = { level = "deny", priority = -2 }
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 
-# 仅压缩联机助手的代码体积, 不改宿主和加载器的优化设置.
+# 联机助手独立构建和签名.
 [profile.connect]
 inherits = "release"
 opt-level = "s"
 lto = true
 codegen-units = 1
 strip = "symbols"
+
+# 宿主优先减小体积, 保留联机组件解压和校验的速度.
+[profile.host-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+
+[profile.host-release.package.sha2]
+opt-level = 3
+
+[profile.host-release.package.zlib-rs]
+opt-level = 3

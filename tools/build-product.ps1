@@ -14,11 +14,23 @@ try {
     if (-not $env:STT_CONNECT_HELPER -or -not (Test-Path -LiteralPath $env:STT_CONNECT_HELPER -PathType Leaf)) {
         throw '没有可内嵌的联机助手.'
     }
-    cargo build --locked --release -p stt-host -p stt-store-accel -p stt-loader-dwmapi -p stt-loader-xinput
-    if ($LASTEXITCODE -ne 0) { throw '宿主或加载器构建失败.' }
+    cargo build --locked --release -p stt-loader-dwmapi -p stt-loader-xinput
+    if ($LASTEXITCODE -ne 0) { throw '加载器构建失败.' }
+    cargo build --locked --profile host-release -p stt-host -p stt-store-accel
+    if ($LASTEXITCODE -ne 0) { throw '宿主构建失败.' }
+
+    # 保留发布目录约定. 替换目录项, 避免写穿 Cargo 已有的硬链接.
+    $hostDll = Join-Path $repo 'target\release\stbase.dll'
+    $temp = "$hostDll.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [IO.File]::Copy((Join-Path $repo 'target\host-release\stbase.dll'), $temp)
+        [IO.File]::Move($temp, $hostDll, $true)
+    } finally {
+        [IO.File]::Delete($temp)
+    }
 
     if ($Verify) {
-        cargo test --locked --release -p stt-host --lib connect_bundle::tests -- --test-threads=1 --nocapture
+        cargo test --locked --profile host-release -p stt-host --lib connect_bundle::tests -- --test-threads=1 --nocapture
         if ($LASTEXITCODE -ne 0) { throw '联机组件解压验证失败.' }
     }
 } finally {
