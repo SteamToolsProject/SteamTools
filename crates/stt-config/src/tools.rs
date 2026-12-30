@@ -11,6 +11,8 @@ pub enum ToolId {
     StoreAccel,
     /// 拖入本地 lua 包.
     LuaDrop,
+    /// 内置联机组网.
+    Connect,
 }
 
 impl ToolId {
@@ -21,6 +23,7 @@ impl ToolId {
         ToolId::DownloadKit,
         ToolId::StoreAccel,
         ToolId::LuaDrop,
+        ToolId::Connect,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -31,6 +34,7 @@ impl ToolId {
             ToolId::DownloadKit => "download_kit",
             ToolId::StoreAccel => "store_accel",
             ToolId::LuaDrop => "lua_drop",
+            ToolId::Connect => "connect",
         }
     }
 
@@ -42,6 +46,7 @@ impl ToolId {
             "download_kit" => Some(Self::DownloadKit),
             "store_accel" => Some(Self::StoreAccel),
             "lua_drop" => Some(Self::LuaDrop),
+            "connect" => Some(Self::Connect),
             _ => None,
         }
     }
@@ -66,6 +71,7 @@ impl ToolId {
             ToolId::DownloadKit => "下载数据",
             ToolId::StoreAccel => "商店加速",
             ToolId::LuaDrop => "拖放导入",
+            ToolId::Connect => "联机组网",
         }
     }
 
@@ -92,7 +98,7 @@ pub fn builtin_manifests() -> Vec<ToolManifest> {
             id,
             name: id.display_name(),
             default_enabled: id.default_enabled(),
-            needs_client: matches!(id, ToolId::DownloadKit),
+            needs_client: matches!(id, ToolId::DownloadKit | ToolId::Connect),
         })
         .collect()
 }
@@ -164,6 +170,7 @@ mod tests {
         assert!(reg.is_enabled(ToolId::DownloadKit));
         assert!(reg.is_enabled(ToolId::LuaDrop));
         assert!(!reg.is_enabled(ToolId::StoreAccel));
+        assert!(!reg.is_enabled(ToolId::Connect));
     }
 
     /// id 是配置里的键, 改了会丢掉用户的开关.

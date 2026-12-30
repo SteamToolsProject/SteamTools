@@ -147,6 +147,7 @@ fn sync_configured_from_state(state: &ConfigState, steam_root: &Path) {
         &host.inject.library_x86,
         steam_root,
     );
+    sync_connect_from_state(state, steam_root);
     if let Some(set) = configured_apps() {
         {
             let mut g = set
@@ -160,6 +161,42 @@ fn sync_configured_from_state(state: &ConfigState, steam_root: &Path) {
     } else {
         // runtime 未注册时仍推一份给 hooks 侧.
         stt_steamclient::set_configured_apps(ids);
+    }
+}
+
+static CONNECT_WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// 把 `[connect]` 与联机开关同步给 Steam 适配层; 开着就确保后台泵在跑.
+fn sync_connect_from_state(state: &ConfigState, steam_root: &Path) {
+    let connect = &state.host().connect;
+    let enabled = state.tools().is_enabled(ToolId::Connect);
+    let connect_dir = stt_platform::data_dir(steam_root).join("connect");
+    stt_steamclient::set_connect_library_path(Some(connect_dir.join("steam_api64.dll")));
+    stt_steamclient::set_connect_tun_library_path(Some(connect_dir.join("wintun.dll")));
+    stt_steamclient::set_connect_helper_path(Some(
+        connect_dir.join(stt_steamclient::CONNECT_HELPER_FILE_NAME),
+    ));
+    stt_steamclient::configure_connect(stt_steamclient::ConnectConfig {
+        enabled,
+        mode: connect.mode.clone(),
+        bind_port: connect.bind_port,
+        local_port: connect.local_port,
+        room_name: connect.room_name.clone(),
+        publish: connect.publish,
+        remote_port: connect.remote_port,
+    });
+    if !enabled {
+        return;
+    }
+    ensure_connect_worker(steam_root);
+}
+
+fn ensure_connect_worker(steam_root: &Path) {
+    if CONNECT_WORKER_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if !spawn_connect_worker(steam_root) {
+        CONNECT_WORKER_RUNNING.store(false, Ordering::Release);
     }
 }
 
@@ -483,6 +520,7 @@ fn intent_error_infobar(intent: &ConfigIntent, error: &str) -> UiInfobar {
             format!("stt-job-{}", intent.app_target().unwrap_or(0)),
             "导出失败",
         ),
+        _ if intent.is_connect_action() => ("stt-connect-feedback".to_owned(), "联机操作失败"),
         _ => ("stt-config-error".to_owned(), "操作失败"),
     };
     UiInfobar::new(id, UiTone::Danger, title)
@@ -1223,6 +1261,12 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
     let package = setup_package_layer(steam_root, &state, &patterns);
     append_host_log(steam_root, "package=setup end");
     setup_ipc_layer(steam_root, &state, &patterns);
+    let connect_dir = stt_platform::data_dir(steam_root).join("connect");
+    stt_steamclient::set_connect_library_path(Some(connect_dir.join("steam_api64.dll")));
+    stt_steamclient::set_connect_tun_library_path(Some(connect_dir.join("wintun.dll")));
+    stt_steamclient::set_connect_helper_path(Some(
+        connect_dir.join(stt_steamclient::CONNECT_HELPER_FILE_NAME),
+    ));
     sync_configured_from_state(&state, steam_root);
     #[cfg(feature = "download-request-code")]
     manifest_code::spawn_resolver_worker(steam_root, &state);
@@ -2302,6 +2346,40 @@ impl HostPanel {
         Ok(format!("已打开导出目录 {}", path.display()))
     }
 
+    fn apply_connect_intent(&mut self, intent: &ConfigIntent) -> stt_config::Result<String> {
+        if !self.state.tools().is_enabled(ToolId::Connect) {
+            return Err(stt_config::ConfigError::Invalid(
+                "联机组网工具未开启".into(),
+            ));
+        }
+        // 工具刚开时后台泵可能还在启动, 这里再确保一次.
+        ensure_connect_worker(&self.steam_root);
+        match intent {
+            ConfigIntent::ConnectCreate => stt_steamclient::connect_create_lobby()
+                .map(|()| "已请求创建房间".to_owned())
+                .map_err(stt_config::ConfigError::Invalid),
+            ConfigIntent::ConnectRefresh => stt_steamclient::connect_refresh_lobbies()
+                .map(|()| "正在搜索房间".to_owned())
+                .map_err(stt_config::ConfigError::Invalid),
+            ConfigIntent::ConnectJoin { lobby_id } => {
+                let id = lobby_id
+                    .parse::<u64>()
+                    .map_err(|_| stt_config::ConfigError::Invalid("房间号无效".into()))?;
+                stt_steamclient::connect_join_lobby(id)
+                    .map(|()| "已请求加入房间".to_owned())
+                    .map_err(stt_config::ConfigError::Invalid)
+            }
+            ConfigIntent::ConnectLeave => {
+                stt_steamclient::connect_leave_lobby();
+                Ok("已离开房间".to_owned())
+            }
+            ConfigIntent::ConnectSendChat { text } => stt_steamclient::connect_send_chat(text)
+                .map(|()| "已发送聊天".to_owned())
+                .map_err(stt_config::ConfigError::Invalid),
+            _ => Err(stt_config::ConfigError::Invalid("不是联机动作".into())),
+        }
+    }
+
     fn apply_import_intent(&mut self, intent: &ConfigIntent) -> stt_config::Result<String> {
         match intent {
             ConfigIntent::ImportLua { files } => self.import_lua_files(files),
@@ -2505,13 +2583,16 @@ impl stt_steamui::PanelBridge for HostPanel {
         self.request_dlc_audits(&managed);
         // 先算视图再 move managed 进 facts, 免得借用已移动的值.
         let missing_dlc = self.missing_dlc_view(&managed);
+        let mut tool_details = self.details.clone();
+        tool_details.insert(ToolId::Connect.as_str(), connect_detail(&self.state));
         let facts = stt_config::HostFacts {
-            tool_details: self.details.clone(),
+            tool_details,
             update_status: update_status(),
             managed,
             managed_names: self.managed_names.clone(),
             managed_capsules: self.managed_capsules.clone(),
             managed_missing_dlc: missing_dlc,
+            connect_runtime: connect_runtime_facts(&self.state),
         };
         let note = shared_note(&self.note);
         Some(ConfigSnapshot::new(
@@ -2575,6 +2656,8 @@ impl stt_steamui::PanelBridge for HostPanel {
             // app / 导入意图不写 toml, 只有宿主这儿能处理.
             let done = if intent.is_import() {
                 self.apply_import_intent(intent)
+            } else if intent.is_connect_action() {
+                self.apply_connect_intent(intent)
             } else {
                 match intent.app_target() {
                     Some(app_id) => self.apply_app_intent(intent, app_id),
@@ -2589,16 +2672,21 @@ impl stt_steamui::PanelBridge for HostPanel {
                         Some(&previous_store_accel),
                         &self.state,
                     );
+                    if intent.touches_connect() {
+                        sync_connect_from_state(&self.state, &self.steam_root);
+                    }
                     append_host_log(&self.steam_root, &format!("config_ui=saved {done}"));
                     // 导入/刷新/补全自己已经写过 note; 其它意图统一 "已保存".
-                    if !matches!(
-                        intent,
-                        ConfigIntent::RefreshApp(_)
-                            | ConfigIntent::CompleteDlc(_)
-                            | ConfigIntent::ExportPackage(_)
-                            | ConfigIntent::OpenExportFolder(_)
-                            | ConfigIntent::ImportLua { .. }
-                    ) {
+                    if !intent.is_connect_action()
+                        && !matches!(
+                            intent,
+                            ConfigIntent::RefreshApp(_)
+                                | ConfigIntent::CompleteDlc(_)
+                                | ConfigIntent::ExportPackage(_)
+                                | ConfigIntent::OpenExportFolder(_)
+                                | ConfigIntent::ImportLua { .. }
+                        )
+                    {
                         set_shared_note(&self.note, format!("已保存 {done}"));
                     }
                     if let Some(bar) = config_saved_infobar(intent) {
@@ -3826,7 +3914,289 @@ fn tool_details(context: ToolDetailsContext<'_>) -> stt_config::ToolDetails {
             "已启用: 在「脚本目录」页拖入 .lua 文件".to_owned()
         },
     );
+    d.insert(ToolId::Connect.as_str(), connect_detail(state));
     d
+}
+
+fn connect_id_string(id: u64) -> String {
+    if id == 0 {
+        String::new()
+    } else {
+        id.to_string()
+    }
+}
+
+fn connect_runtime_facts(state: &ConfigState) -> stt_config::ConnectRuntimeFacts {
+    let enabled = state.tools().is_enabled(ToolId::Connect);
+    let view = stt_steamclient::connect_view();
+    let start_error = match stt_steamclient::connect_status() {
+        stt_steamclient::ConnectStatus::Failed(reason) => {
+            if reason == "未启动" {
+                String::new()
+            } else {
+                reason
+            }
+        }
+        stt_steamclient::ConnectStatus::NotSteam => "Steam 未运行".to_owned(),
+        stt_steamclient::ConnectStatus::LibraryMissing => "缺少 steam_api64.dll".to_owned(),
+        _ => String::new(),
+    };
+    let error = if !enabled {
+        String::new()
+    } else if !view.error.is_empty() {
+        view.error.clone()
+    } else {
+        start_error
+    };
+    stt_config::ConnectRuntimeFacts {
+        active: view.active,
+        phase: format!("{:?}", view.phase).to_lowercase(),
+        effective_mode: view.mode.clone(),
+        steam_id: connect_id_string(view.steam_id),
+        lobby_id: connect_id_string(view.lobby_id),
+        host_id: connect_id_string(view.host_id),
+        is_host: view.is_host,
+        listening: view.listening,
+        local_clients: view.local_clients,
+        searching: view.searching,
+        tun_ip: view.tun_ip.clone(),
+        tun_device: view.tun_device.clone(),
+        routes: view
+            .routes
+            .iter()
+            .map(|route| stt_config::ConnectTunRouteView {
+                ip: route.ip.clone(),
+                steam_id: route.steam_id.to_string(),
+                name: route.name.clone(),
+                is_local: route.is_local,
+            })
+            .collect(),
+        members: view
+            .members
+            .iter()
+            .map(|m| stt_config::ConnectMemberView {
+                steam_id: m.steam_id.to_string(),
+                name: m.name.clone(),
+            })
+            .collect(),
+        lobbies: view
+            .lobbies
+            .iter()
+            .map(|l| stt_config::ConnectLobbyView {
+                id: l.id.to_string(),
+                name: l.name.clone(),
+                host_name: l.host_name.clone(),
+                host_id: l.host_id.to_string(),
+                mode: l.mode.clone(),
+                members: l.members,
+            })
+            .collect(),
+        chat: view
+            .chat
+            .iter()
+            .map(|c| stt_config::ConnectChatView {
+                sender_id: c.sender_id.to_string(),
+                sender_name: c.sender_name.clone(),
+                text: c.text.clone(),
+            })
+            .collect(),
+        invite_lobby: connect_id_string(view.invite_lobby),
+        error,
+    }
+}
+
+fn connect_detail(state: &ConfigState) -> String {
+    if !state.tools().is_enabled(ToolId::Connect) {
+        return "已关闭".to_owned();
+    }
+    let config = &state.host().connect;
+    let view = stt_steamclient::connect_view();
+    let mode = if view.mode.is_empty() {
+        config.mode.as_str()
+    } else {
+        view.mode.as_str()
+    };
+    match stt_steamclient::connect_status() {
+        stt_steamclient::ConnectStatus::Active => {
+            let lobby = stt_steamclient::connect_lobby_id();
+            if lobby != 0 {
+                let members = stt_steamclient::connect_member_count();
+                if mode == "tun" {
+                    if view.tun_ip.is_empty() {
+                        format!("已连接: tun 模式, IP 协商中, 房间成员 {members}")
+                    } else {
+                        format!(
+                            "已连接: tun 模式, 虚拟 IP {}, 房间成员 {members}",
+                            view.tun_ip
+                        )
+                    }
+                } else {
+                    format!("已连接: {mode} 模式, 房间成员 {members}")
+                }
+            } else if mode == "tun" {
+                "已启动: tun 模式".to_owned()
+            } else {
+                format!(
+                    "已启动: {mode} 模式, 本机 {} -> {}",
+                    config.bind_port, config.local_port
+                )
+            }
+        }
+        stt_steamclient::ConnectStatus::Failed(reason) => format!("启动失败: {reason}"),
+        stt_steamclient::ConnectStatus::Disabled
+        | stt_steamclient::ConnectStatus::NotSteam
+        | stt_steamclient::ConnectStatus::LibraryMissing => {
+            if mode == "tun" {
+                "待启动: tun 模式".to_owned()
+            } else {
+                format!(
+                    "待启动: {mode} 模式, 本机 {} -> {}",
+                    config.bind_port, config.local_port
+                )
+            }
+        }
+    }
+}
+
+fn spawn_connect_worker(steam_root: &Path) -> bool {
+    let root = steam_root.to_path_buf();
+    std::thread::Builder::new()
+        .name("connect".into())
+        .spawn(move || {
+            run_connect_worker(root);
+            CONNECT_WORKER_RUNNING.store(false, Ordering::Release);
+        })
+        .is_ok()
+}
+
+fn connect_error_is_transient(err: &str) -> bool {
+    err.contains("ConnectToGlobalUser failed")
+        || err.contains("Cannot create IPC pipe")
+        || err.contains("Steam 未运行")
+}
+
+fn run_connect_worker(root: PathBuf) {
+    let connect_dir = stt_platform::data_dir(&root).join("connect");
+    let dll = connect_dir.join("steam_api64.dll");
+    let wintun = connect_dir.join("wintun.dll");
+    let helper = connect_dir.join(stt_steamclient::CONNECT_HELPER_FILE_NAME);
+    append_host_log(
+        &root,
+        &format!(
+            "connect_dll present={} name=steam_api64.dll; helper present={} name={}; wintun present={} admin={} proxy={}",
+            dll.is_file(),
+            helper.is_file(),
+            stt_steamclient::CONNECT_HELPER_FILE_NAME,
+            wintun.is_file(),
+            stt_platform::is_elevated(),
+            stt_steamclient::connect_helper_configured()
+        ),
+    );
+    let mut last_wait = String::new();
+    loop {
+        if matches!(
+            stt_steamclient::connect_status(),
+            stt_steamclient::ConnectStatus::Disabled
+        ) {
+            return;
+        }
+        let probe = match stt_steamclient::connect_start() {
+            Ok(probe) => probe,
+            Err(err) => {
+                if matches!(
+                    stt_steamclient::connect_status(),
+                    stt_steamclient::ConnectStatus::Disabled
+                ) {
+                    return;
+                }
+                if connect_error_is_transient(&err) {
+                    // Steam 还没登录完, 清掉错误让界面显示"连接中", 稍后重试.
+                    stt_steamclient::clear_connect_start_failure();
+                    if err != last_wait {
+                        append_host_log(&root, &format!("connect_wait {err}"));
+                        last_wait = err;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                append_host_log(&root, &format!("connect_start=err {err}"));
+                return;
+            }
+        };
+        last_wait.clear();
+        append_host_log(
+            &root,
+            &format!(
+                "connect_probe steam_running={} init={} sockets={} messages={} matchmaking={} steam_id_set={} node={}",
+                probe.steam_running,
+                probe.init_ok,
+                probe.networking_sockets,
+                probe.networking_messages,
+                probe.matchmaking,
+                probe.steam_id != 0,
+                probe.node_id.short_hex()
+            ),
+        );
+        let mut last_lobby = 0u64;
+        let mut last_phase = stt_steamclient::connect_phase();
+        let mut last_tun = String::new();
+        while stt_steamclient::connect_is_ready() {
+            stt_steamclient::connect_pump();
+            let lobby = stt_steamclient::connect_lobby_id();
+            let phase = stt_steamclient::connect_phase();
+            if lobby != last_lobby || phase != last_phase {
+                let view = stt_steamclient::connect_view();
+                if !view.error.is_empty() {
+                    append_host_log(
+                        &root,
+                        &format!("connect_room_error {}", clip_infobar_text(&view.error)),
+                    );
+                }
+                append_host_log(
+                    &root,
+                    &format!(
+                        "connect_room phase={:?} mode={} lobby_set={} members={} tun_ip={} tun_device={} routes={}",
+                        phase,
+                        view.mode,
+                        lobby != 0,
+                        view.members.len(),
+                        view.tun_ip,
+                        view.tun_device,
+                        view.routes.len()
+                    ),
+                );
+                last_lobby = lobby;
+                last_phase = phase;
+            }
+            let view = stt_steamclient::connect_view();
+            if view.mode == "tun" && !view.tun_ip.is_empty() {
+                let tun_key = format!("{}|{}|{}", view.tun_ip, view.tun_device, view.routes.len());
+                if tun_key != last_tun {
+                    append_host_log(
+                        &root,
+                        &format!(
+                            "connect_tun ip={} device={} routes={}",
+                            view.tun_ip,
+                            view.tun_device,
+                            view.routes.len()
+                        ),
+                    );
+                    last_tun = tun_key;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if matches!(
+            stt_steamclient::connect_status(),
+            stt_steamclient::ConnectStatus::Disabled
+        ) {
+            return;
+        }
+        // 辅助进程退出 (Steam 重启等), 稍后重试.
+        append_host_log(&root, "connect_retry helper exited");
+        stt_steamclient::clear_connect_start_failure();
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }
 
 fn store_accel_runtime_active(port: u16) -> bool {

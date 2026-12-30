@@ -40,6 +40,9 @@ pub struct HostConfig {
     /// 游戏进程库注入.
     #[serde(default)]
     pub inject: InjectSection,
+    /// 内置联机组网.
+    #[serde(default)]
+    pub connect: ConnectSection,
     /// 工具 id 对应是否启用, 缺省走工具默认值.
     #[serde(default)]
     pub tools: ToolsSection,
@@ -171,6 +174,86 @@ impl InjectSection {
         {
             return Err(ConfigError::Invalid(
                 "inject.enabled requires library_x64 or library_x86".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 内置联机组网设置; 开关走工具 id `connect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectSection {
+    /// `tcp` 只转发单端口, `tun` 走虚拟网卡.
+    #[serde(default = "default_connect_mode")]
+    pub mode: String,
+    /// 本机监听端口 (只绑定回环).
+    #[serde(default = "default_connect_bind_port")]
+    pub bind_port: u16,
+    /// 房主侧转发到的本机端口.
+    #[serde(default = "default_connect_local_port")]
+    pub local_port: u16,
+    /// 房间名.
+    #[serde(default = "default_connect_room_name")]
+    pub room_name: String,
+    /// 是否公开到大厅列表.
+    #[serde(default = "default_connect_publish")]
+    pub publish: bool,
+    /// 访客侧目标端口 (tcp 模式).
+    #[serde(default = "default_connect_remote_port")]
+    pub remote_port: u16,
+}
+
+fn default_connect_mode() -> String {
+    "tcp".into()
+}
+
+fn default_connect_bind_port() -> u16 {
+    8888
+}
+
+fn default_connect_local_port() -> u16 {
+    25565
+}
+
+fn default_connect_room_name() -> String {
+    "ConnectTool 房间".into()
+}
+
+fn default_connect_publish() -> bool {
+    true
+}
+
+fn default_connect_remote_port() -> u16 {
+    25565
+}
+
+impl Default for ConnectSection {
+    fn default() -> Self {
+        Self {
+            mode: default_connect_mode(),
+            bind_port: default_connect_bind_port(),
+            local_port: default_connect_local_port(),
+            room_name: default_connect_room_name(),
+            publish: default_connect_publish(),
+            remote_port: default_connect_remote_port(),
+        }
+    }
+}
+
+impl ConnectSection {
+    pub fn validate(&self) -> Result<()> {
+        if !matches!(self.mode.trim(), "tcp" | "tun") {
+            return Err(ConfigError::Invalid(
+                "connect.mode must be tcp or tun".into(),
+            ));
+        }
+        if self.bind_port == 0 || self.local_port == 0 || self.remote_port == 0 {
+            return Err(ConfigError::Invalid("connect ports must not be 0".into()));
+        }
+        let room = self.room_name.trim();
+        if room.is_empty() || room.len() > 64 || room.contains(['\0', '\n', '\r']) {
+            return Err(ConfigError::Invalid(
+                "connect.room_name must be 1..=64 chars without control characters".into(),
             ));
         }
         Ok(())
@@ -655,6 +738,7 @@ impl HostConfig {
         config.update.validate()?;
         config.cloud.validate()?;
         config.inject.validate()?;
+        config.connect.validate()?;
         Ok(config)
     }
 
@@ -721,6 +805,29 @@ mod tests {
         assert!(c.is_tool_enabled(ToolId::CatalogAdd));
         assert!(c.is_tool_enabled(ToolId::LibraryUx));
         assert!(!c.is_tool_enabled(ToolId::StoreAccel));
+        assert!(!c.is_tool_enabled(ToolId::Connect));
+        assert_eq!(c.connect.mode, "tcp");
+        assert_eq!(c.connect.bind_port, 8888);
+        assert_eq!(c.connect.local_port, 25565);
+        assert_eq!(c.connect.remote_port, 25565);
+        assert!(c.connect.publish);
+    }
+
+    #[test]
+    fn parse_connect_section_and_validate() {
+        let c = HostConfig::parse_str(
+            "[connect]\nmode = \"tun\"\nbind_port = 9000\nlocal_port = 25566\nremote_port = 25567\nroom_name = \"room\"\npublish = false\n",
+        )
+        .unwrap();
+        assert_eq!(c.connect.mode, "tun");
+        assert_eq!(c.connect.bind_port, 9000);
+        assert_eq!(c.connect.local_port, 25566);
+        assert_eq!(c.connect.remote_port, 25567);
+        assert_eq!(c.connect.room_name, "room");
+        assert!(!c.connect.publish);
+        assert!(HostConfig::parse_str("[connect]\nmode = \"bogus\"\n").is_err());
+        assert!(HostConfig::parse_str("[connect]\nbind_port = 0\n").is_err());
+        assert!(HostConfig::parse_str("[connect]\nroom_name = \"\"\n").is_err());
     }
 
     #[test]

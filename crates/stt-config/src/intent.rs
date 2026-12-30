@@ -27,6 +27,13 @@ pub const IPC_FORGE_MODES: &[&str] = &["off", "record", "forge"];
 /// 允许的云存档后端模式.
 pub const CLOUD_MODES: &[&str] = &["local", "steam760"];
 
+/// 允许的联机组网模式.
+pub const CONNECT_MODES: &[&str] = &["tcp", "tun"];
+pub const MAX_CONNECT_ROOM_NAME: usize = 48;
+pub const MAX_CONNECT_CHAT_BYTES: usize = 512;
+/// SteamID64 最多 20 位十进制.
+const MAX_LOBBY_ID_LEN: usize = 20;
+
 pub const CATALOG_MODES: &[&str] = &["disabled", "custom_http", "lua", "community", "mock"];
 
 const MAX_PATH_LEN: usize = 260;
@@ -58,6 +65,21 @@ pub enum ConfigIntent {
     SetInjectEnabled(bool),
     SetInjectLibraryX64(String),
     SetInjectLibraryX86(String),
+    SetConnectMode(String),
+    SetConnectBindPort(u16),
+    SetConnectLocalPort(u16),
+    SetConnectRoomName(String),
+    SetConnectPublish(bool),
+    /// 以下联机动作不写 toml, 由宿主直接调 Steam 适配层.
+    ConnectCreate,
+    ConnectRefresh,
+    ConnectJoin {
+        lobby_id: String,
+    },
+    ConnectLeave,
+    ConnectSendChat {
+        text: String,
+    },
     /// 重新拉一次清单并覆盖那个 app 的 lua.
     RefreshApp(u32),
     /// 补全 DLC: 强制按全量 DLC 模式重拉一次, 无视全局 auto_dlc 开关.
@@ -157,6 +179,101 @@ impl ConfigIntent {
 
     pub fn set_inject_library_x86(path: &str) -> Option<Self> {
         sane_path(path).map(Self::SetInjectLibraryX86)
+    }
+
+    pub fn set_connect_mode(mode: &str) -> Option<Self> {
+        CONNECT_MODES
+            .contains(&mode)
+            .then(|| Self::SetConnectMode(mode.to_owned()))
+    }
+
+    pub fn set_connect_bind_port(port: u16) -> Option<Self> {
+        (port != 0).then_some(Self::SetConnectBindPort(port))
+    }
+
+    pub fn set_connect_local_port(port: u16) -> Option<Self> {
+        (port != 0).then_some(Self::SetConnectLocalPort(port))
+    }
+
+    pub fn set_connect_room_name(name: &str) -> Option<Self> {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_CONNECT_ROOM_NAME
+            || trimmed.contains(['\0', '\n', '\r'])
+        {
+            return None;
+        }
+        Some(Self::SetConnectRoomName(trimmed.to_owned()))
+    }
+
+    pub fn set_connect_publish(on: bool) -> Self {
+        Self::SetConnectPublish(on)
+    }
+
+    pub fn connect_create() -> Self {
+        Self::ConnectCreate
+    }
+
+    pub fn connect_refresh() -> Self {
+        Self::ConnectRefresh
+    }
+
+    pub fn connect_join(lobby_id: &str) -> Option<Self> {
+        let trimmed = lobby_id.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_LOBBY_ID_LEN
+            || !trimmed.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        trimmed.parse::<u64>().ok().filter(|id| *id != 0)?;
+        Some(Self::ConnectJoin {
+            lobby_id: trimmed.to_owned(),
+        })
+    }
+
+    pub fn connect_leave() -> Self {
+        Self::ConnectLeave
+    }
+
+    pub fn connect_send_chat(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_CONNECT_CHAT_BYTES || trimmed.contains('\0') {
+            return None;
+        }
+        Some(Self::ConnectSendChat {
+            text: trimmed.to_owned(),
+        })
+    }
+
+    /// 联机动作类意图, 由宿主转给 Steam 适配层.
+    pub fn is_connect_action(&self) -> bool {
+        matches!(
+            self,
+            Self::ConnectCreate
+                | Self::ConnectRefresh
+                | Self::ConnectJoin { .. }
+                | Self::ConnectLeave
+                | Self::ConnectSendChat { .. }
+        )
+    }
+
+    /// 改 [connect] 或联机开关的意图, 宿主落盘后要立即同步运行态.
+    pub fn touches_connect(&self) -> bool {
+        matches!(
+            self,
+            Self::SetConnectMode(_)
+                | Self::SetConnectBindPort(_)
+                | Self::SetConnectLocalPort(_)
+                | Self::SetConnectRoomName(_)
+                | Self::SetConnectPublish(_)
+        ) || matches!(
+            self,
+            Self::SetTool {
+                id: ToolId::Connect,
+                ..
+            }
+        )
     }
 
     pub fn refresh_app(app_id: u32) -> Option<Self> {
@@ -337,6 +454,31 @@ impl ConfigIntent {
                 host.inject.validate()?;
                 Ok("inject.library_x86 已更新".into())
             }
+            Self::SetConnectMode(mode) => {
+                host.connect.mode = mode.clone();
+                host.connect.validate()?;
+                Ok(format!("connect.mode={mode}"))
+            }
+            Self::SetConnectBindPort(port) => {
+                host.connect.bind_port = *port;
+                host.connect.validate()?;
+                Ok(format!("connect.bind_port={port}"))
+            }
+            Self::SetConnectLocalPort(port) => {
+                host.connect.local_port = *port;
+                host.connect.validate()?;
+                Ok(format!("connect.local_port={port}"))
+            }
+            Self::SetConnectRoomName(name) => {
+                host.connect.room_name = name.clone();
+                host.connect.validate()?;
+                Ok("connect.room_name 已更新".into())
+            }
+            Self::SetConnectPublish(on) => {
+                host.connect.publish = *on;
+                host.connect.validate()?;
+                Ok(format!("connect.publish={on}"))
+            }
             // 这些不动 toml, 由宿主接手.
             Self::RefreshApp(_)
             | Self::CompleteDlc(_)
@@ -344,7 +486,12 @@ impl ConfigIntent {
             | Self::ExportPackage(_)
             | Self::OpenExportFolder(_)
             | Self::ImportLua { .. }
-            | Self::ImportPackageChunk { .. } => {
+            | Self::ImportPackageChunk { .. }
+            | Self::ConnectCreate
+            | Self::ConnectRefresh
+            | Self::ConnectJoin { .. }
+            | Self::ConnectLeave
+            | Self::ConnectSendChat { .. } => {
                 Err(ConfigError::Invalid("该意图不写 toml, 应由宿主处理".into()))
             }
         }
@@ -370,8 +517,8 @@ pub fn apply_intent(
     intent: &ConfigIntent,
 ) -> Result<String> {
     debug_assert!(
-        intent.app_target().is_none() && !intent.is_import(),
-        "app/导入意图该走宿主, 不该进 apply_intent"
+        intent.app_target().is_none() && !intent.is_import() && !intent.is_connect_action(),
+        "app/导入/联机动作意图该走宿主, 不该进 apply_intent"
     );
     let mut host = state.host();
     let note = intent.apply_to(&mut host)?;
@@ -453,6 +600,26 @@ pub fn save_host_change(steam_root: &Path, intent: &ConfigIntent) -> Result<Path
             let table = table_at(&mut doc, &["inject"])?;
             table["library_x86"] = toml_edit::value(path.as_str());
         }
+        ConfigIntent::SetConnectMode(mode) => {
+            let table = table_at(&mut doc, &["connect"])?;
+            table["mode"] = toml_edit::value(mode.as_str());
+        }
+        ConfigIntent::SetConnectBindPort(port) => {
+            let table = table_at(&mut doc, &["connect"])?;
+            table["bind_port"] = toml_edit::value(*port as i64);
+        }
+        ConfigIntent::SetConnectLocalPort(port) => {
+            let table = table_at(&mut doc, &["connect"])?;
+            table["local_port"] = toml_edit::value(*port as i64);
+        }
+        ConfigIntent::SetConnectRoomName(name) => {
+            let table = table_at(&mut doc, &["connect"])?;
+            table["room_name"] = toml_edit::value(name.as_str());
+        }
+        ConfigIntent::SetConnectPublish(on) => {
+            let table = table_at(&mut doc, &["connect"])?;
+            table["publish"] = toml_edit::value(*on);
+        }
         // 这些意图不会走到这里.
         ConfigIntent::RefreshApp(_)
         | ConfigIntent::CompleteDlc(_)
@@ -460,7 +627,12 @@ pub fn save_host_change(steam_root: &Path, intent: &ConfigIntent) -> Result<Path
         | ConfigIntent::ExportPackage(_)
         | ConfigIntent::OpenExportFolder(_)
         | ConfigIntent::ImportLua { .. }
-        | ConfigIntent::ImportPackageChunk { .. } => {
+        | ConfigIntent::ImportPackageChunk { .. }
+        | ConfigIntent::ConnectCreate
+        | ConfigIntent::ConnectRefresh
+        | ConfigIntent::ConnectJoin { .. }
+        | ConfigIntent::ConnectLeave
+        | ConfigIntent::ConnectSendChat { .. } => {
             return Err(ConfigError::Invalid("该意图不写 toml".into()))
         }
     }
@@ -789,5 +961,100 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "this is not = = toml\n"
         );
+    }
+
+    #[test]
+    fn connect_constructors_validate_inputs() {
+        assert_eq!(
+            ConfigIntent::set_connect_mode("tcp"),
+            Some(ConfigIntent::SetConnectMode("tcp".into()))
+        );
+        assert_eq!(
+            ConfigIntent::set_connect_mode("tun"),
+            Some(ConfigIntent::SetConnectMode("tun".into()))
+        );
+        assert!(ConfigIntent::set_connect_mode("udp").is_none());
+        assert!(ConfigIntent::set_connect_bind_port(0).is_none());
+        assert!(ConfigIntent::set_connect_bind_port(8888).is_some());
+        assert!(ConfigIntent::set_connect_local_port(0).is_none());
+        assert_eq!(
+            ConfigIntent::set_connect_room_name("  房  "),
+            Some(ConfigIntent::SetConnectRoomName("房".into()))
+        );
+        assert!(ConfigIntent::set_connect_room_name("  ").is_none());
+        assert!(
+            ConfigIntent::set_connect_room_name(&"x".repeat(MAX_CONNECT_ROOM_NAME + 1)).is_none()
+        );
+        assert_eq!(
+            ConfigIntent::connect_join(" 123456789012345678 "),
+            Some(ConfigIntent::ConnectJoin {
+                lobby_id: "123456789012345678".into()
+            })
+        );
+        assert!(ConfigIntent::connect_join("").is_none());
+        assert!(ConfigIntent::connect_join("0").is_none());
+        assert!(ConfigIntent::connect_join("abc").is_none());
+        assert!(ConfigIntent::connect_join("123456789012345678901").is_none());
+        assert_eq!(
+            ConfigIntent::connect_send_chat("  hi  "),
+            Some(ConfigIntent::ConnectSendChat { text: "hi".into() })
+        );
+        assert!(ConfigIntent::connect_send_chat("   ").is_none());
+        assert!(ConfigIntent::connect_send_chat(&"x".repeat(MAX_CONNECT_CHAT_BYTES + 1)).is_none());
+
+        for action in [
+            ConfigIntent::connect_create(),
+            ConfigIntent::connect_refresh(),
+            ConfigIntent::connect_join("123").unwrap(),
+            ConfigIntent::connect_leave(),
+            ConfigIntent::connect_send_chat("hi").unwrap(),
+        ] {
+            assert!(action.is_connect_action());
+            assert!(!action.touches_connect());
+            assert!(action.app_target().is_none());
+            assert!(matches!(
+                action.apply_to(&mut HostConfig::default()),
+                Err(ConfigError::Invalid(_))
+            ));
+        }
+        assert!(ConfigIntent::set_connect_bind_port(9000)
+            .unwrap()
+            .touches_connect());
+        assert!(ConfigIntent::set_tool("connect", true)
+            .unwrap()
+            .touches_connect());
+        assert!(!ConfigIntent::set_tool("catalog_add", true)
+            .unwrap()
+            .touches_connect());
+    }
+
+    #[test]
+    fn connect_settings_round_trip_through_toml() {
+        let root = tempfile::tempdir().unwrap();
+        let state = ConfigState::new();
+        for intent in [
+            ConfigIntent::set_connect_bind_port(9000).unwrap(),
+            ConfigIntent::set_connect_local_port(25566).unwrap(),
+            ConfigIntent::set_connect_room_name("我的房间").unwrap(),
+            ConfigIntent::set_connect_publish(false),
+            ConfigIntent::set_connect_mode("tcp").unwrap(),
+        ] {
+            apply_intent(&state, root.path(), &intent).unwrap();
+        }
+        let text = std::fs::read_to_string(root.path().join(HOST_TOML_NAME)).unwrap();
+        assert!(text.contains("[connect]"), "{text}");
+        assert!(text.contains("bind_port = 9000"), "{text}");
+        assert!(text.contains("local_port = 25566"), "{text}");
+        assert!(text.contains("room_name = \"我的房间\""), "{text}");
+        assert!(text.contains("publish = false"), "{text}");
+        assert!(text.contains("mode = \"tcp\""), "{text}");
+
+        let fresh = ConfigState::new();
+        fresh.load_host_from_steam_root(root.path()).unwrap();
+        let connect = fresh.host().connect;
+        assert_eq!(connect.bind_port, 9000);
+        assert_eq!(connect.local_port, 25566);
+        assert_eq!(connect.room_name, "我的房间");
+        assert!(!connect.publish);
     }
 }
