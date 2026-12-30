@@ -22,8 +22,12 @@ AppPublisher={#APP_PUBLISHER}
 AppPublisherURL={#APP_URL}
 AppSupportURL={#APP_URL}
 DefaultDirName={code:GetSteamDir}
-; 安装位置定死为注册表里的 Steam 根目录, 不让用户改.
-DisableDirPage=yes
+; 显示实际目录, 浏览时不要额外拼接子目录.
+DisableDirPage=no
+AppendDefaultDirName=no
+DirExistsWarning=no
+DisableReadyPage=no
+AlwaysShowDirOnReadyPage=yes
 ; 不沿用旧安装目录: 旧版可能装到了已废弃的 Steam 根, 必须按本次探测结果覆盖.
 UsePreviousAppDir=no
 ; 卸载器收敛进数据目录, 别污染 Steam 根目录.
@@ -39,17 +43,16 @@ SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName={#APP_NAME} {#VERSION}
 UninstallDisplayIcon={app}\stbase.dll
-; 安装器本身不改系统: 只往 Steam 目录写文件, 不需要 admin (Steam 装在
-; Program Files 时由 PrivilegesRequiredOverridesAllowed 提示提权).
+; 权限模式由用户选择. 锁定的文件不能推迟到重启后静默覆盖.
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-Source: "..\target\release\stbase.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
-Source: "..\target\release\dwmapi.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
-Source: "..\target\release\xinput1_4.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
+Source: "..\target\release\stbase.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\dwmapi.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\xinput1_4.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\steam_api64.dll"; DestDir: "{app}\steamtools\connect"; Flags: ignoreversion
 Source: "..\assets\wintun.dll"; DestDir: "{app}\steamtools\connect"; Flags: ignoreversion
 Source: "{#CONNECT_HELPER_SOURCE}"; DestDir: "{app}\steamtools\connect"; DestName: "SteamTools 联机组网.exe"; Flags: ignoreversion
@@ -80,9 +83,9 @@ Type: files; Name: "{app}\xinput1_4.dll.old"
 // 和 W 版快照返回的 WCHAR 缓冲布局对不上, 且 char 数组不能直接转 string.
 var
   SteamFound: string;
-  BestDir: string;
-  BestTime: TFileTime;
-  HasBest: Boolean;
+  MultipleRoots: Boolean;
+  FailedFiles: string;
+  ReviewedDir, ReviewedFiles: string;
 
 const
   SteamPathKey = 'Software\Valve\Steam';
@@ -119,79 +122,40 @@ begin
   Result := (Dir <> '') and DirExists(Dir) and FileExists(AddBackslash(Dir) + 'steam.exe');
 end;
 
-function IsNewerFileTime(const A, B: TFileTime): Boolean;
+function Ui(const Zh, En: string): string;
 begin
-  if A.dwHighDateTime <> B.dwHighDateTime then
-    Result := A.dwHighDateTime > B.dwHighDateTime
-  else
-    Result := A.dwLowDateTime > B.dwLowDateTime;
+  if ActiveLanguage = 'chinesesimplified' then Result := Zh else Result := En;
 end;
 
-function SteamExeTime(const Dir: string; var T: TFileTime): Boolean;
-var
-  FindRec: TFindRec;
-begin
-  Result := False;
-  if FindFirst(AddBackslash(Dir) + 'steam.exe', FindRec) then
-  begin
-    T := FindRec.LastWriteTime;
-    FindClose(FindRec);
-    Result := True;
-  end;
-end;
-
-// 多个候选根并存时取 steam.exe 最新的那个: 重装 Steam 后旧根可能还在.
+// 保留第一个有效候选. 文件修改时间不能证明用户正在使用该目录.
 procedure TryCandidate(const Dir: string);
-var
-  T: TFileTime;
 begin
   if not IsSteamRoot(Dir) then Exit;
-  if not SteamExeTime(Dir, T) then Exit;
-  if (not HasBest) or IsNewerFileTime(T, BestTime) then
-  begin
-    BestDir := Dir;
-    BestTime := T;
-    HasBest := True;
-  end;
+  if SteamFound = '' then SteamFound := Dir
+  else if CompareText(SteamFound, Dir) <> 0 then MultipleRoots := True;
 end;
 
-function GetFileSize(const FileName: String): Int64;
-var
-  FindRec: TFindRec;
-begin
-  Result := -1;
-  if FindFirst(FileName, FindRec) then
-  begin
-    Result := (Int64(FindRec.SizeHigh) shl 32) or FindRec.SizeLow;
-    FindClose(FindRec);
-  end;
-end;
-
-// 从单个根键读 SteamPath / InstallPath.
-function ReadSteamPathFromRoot(RootKey: Integer): string;
+// 同一根键中的两项独立验证, 旧路径不能挡住新路径.
+procedure ReadSteamPathFromRoot(RootKey: Integer);
 var
   Value: string;
 begin
-  Result := '';
   if RegQueryStringValue(RootKey, SteamPathKey, SteamPathValue, Value) then
-    Result := TrimPath(Value);
-  if (Result = '') and RegQueryStringValue(RootKey, SteamPathKey, SteamInstallValue, Value) then
-    Result := TrimPath(Value);
+    TryCandidate(TrimPath(Value));
+  if RegQueryStringValue(RootKey, SteamPathKey, SteamInstallValue, Value) then
+    TryCandidate(TrimPath(Value));
 end;
 
-// 多源探测: HKCU → HKLM(32) → HKLM64 → 常见默认路径 (仅当该处确有 steam.exe).
-// 多个候选并存时取 steam.exe 最新的那个, 避免旧根残留把安装器带偏.
-// 未装 Steam / 注册表残留 / 路径损坏时返回空串, 由 InitializeSetup 明确拒绝.
-function ReadSteamPath(): string;
+procedure ReadSteamPath;
 begin
-  BestDir := '';
-  HasBest := False;
+  SteamFound := '';
+  MultipleRoots := False;
 
-  TryCandidate(ReadSteamPathFromRoot(HKCU));
-  TryCandidate(ReadSteamPathFromRoot(HKLM));
+  ReadSteamPathFromRoot(HKCU);
+  ReadSteamPathFromRoot(HKLM);
   // 64 位系统上部分安装把路径写在非重定向视图.
   if IsWin64 then
-    TryCandidate(ReadSteamPathFromRoot(HKLM64));
+    ReadSteamPathFromRoot(HKLM64);
 
   // 注册表缺失但 Steam 装在常见位置时兜底; 仍要求 steam.exe 存在.
   TryCandidate('C:\Program Files (x86)\Steam');
@@ -204,13 +168,13 @@ begin
   TryCandidate('D:\Steam');
   TryCandidate('E:\Steam');
 
-  Result := BestDir;
 end;
 
-// 只返回已验证的 Steam 根目录; 找不到时给空串, 绝不臆造路径.
+// 未检测到时仅为目录页提供初始盘符. 向导会清空输入框并要求用户选择.
 function GetSteamDir(Param: string): string;
 begin
   Result := SteamFound;
+  if Result = '' then Result := ExpandConstant('{sd}\');
 end;
 
 // 只认 steam.exe 进程: 安装器要换的 DLL 由它加载; 窗口标题不可靠.
@@ -262,59 +226,11 @@ begin
 end;
 
 function InitializeSetup(): Boolean;
-var
-  DiagPath: string;
-  RawHkcu, RawHklm: string;
-  SteamRunning: Boolean;
 begin
-  Result := False;
-
-  // 诊断: 原始注册表值 vs 最终采用路径, 方便用户反馈 "没装 Steam 却怎样" 类问题.
-  RawHkcu := ReadSteamPathFromRoot(HKCU);
-  RawHklm := ReadSteamPathFromRoot(HKLM);
-  SteamFound := ReadSteamPath();
-  SteamRunning := IsSteamRunning();
-  DiagPath := GetTempDir() + 'steamtools-iss-diag.txt';
-  SaveStringToFile(
-    DiagPath,
-    'RawHKCU=[' + RawHkcu + '] RawHKLM=[' + RawHklm +
-    '] SteamFound=[' + SteamFound + '] GetSteamDir=[' + GetSteamDir('') +
-    '] SteamRunning=' + IntToStr(Ord(SteamRunning)),
-    False);
-
-  if SteamFound = '' then
-  begin
-    // 分三种失败形态, 文案直接可操作.
-    if (RawHkcu <> '') or (RawHklm <> '') then
-    begin
-      if not DirExists(RawHkcu) and not DirExists(RawHklm) then
-        MsgBox(
-          '注册表里的 Steam 路径已失效 (可能已卸载):' + #13#10 +
-          '  HKCU: ' + RawHkcu + #13#10 +
-          '  HKLM: ' + RawHklm + #13#10#13#10 +
-          '请重新安装 Steam 后再运行本安装器。',
-          mbError, MB_OK)
-      else
-        MsgBox(
-          '找到疑似 Steam 目录, 但其中没有 steam.exe:' + #13#10 +
-          '  HKCU: ' + RawHkcu + #13#10 +
-          '  HKLM: ' + RawHklm + #13#10#13#10 +
-          '请修复 / 重装 Steam 后再运行本安装器。SteamTools 必须安装到 Steam 根目录。',
-          mbError, MB_OK);
-    end
-    else
-      MsgBox(
-        '未检测到 Steam。' + #13#10#13#10 +
-        'SteamTools 需要安装到 Steam 根目录 (与 steam.exe 同级), ' +
-        '请先安装并至少运行一次 Steam, 再运行本安装器。',
-        mbError, MB_OK);
-    Exit;
-  end;
-
-  // 安装前确认 steam.exe 已退出, 否则 DLL 被锁, 复制会失败.
-  if not ConfirmSteamNotRunning(False) then
-    Exit;
-  Result := True;
+  ReadSteamPath;
+  Result := not (WizardSilent and (MultipleRoots or (SteamFound = '')) and
+    (ExpandConstant('{param:DIR|}') = ''));
+  if not Result then Log('A unique Steam directory is required for silent setup.');
 end;
 
 function InitializeUninstall(): Boolean;
@@ -322,26 +238,89 @@ begin
   Result := ConfirmSteamNotRunning(True);
 end;
 
-// 装完逐个核对 3 个 DLL 是否真的替换成了安装包里的版本; 被占用时明确提示.
-function VerifyBundledFile(const FileName: string): Boolean;
-var
-  Installed, Bundled: string;
-  InstalledSize, BundledSize: Int64;
+procedure AddName(var Names: string; const Name: string);
 begin
-  Installed := ExpandConstant('{app}\') + FileName;
-  ExtractTemporaryFile(FileName);
-  Bundled := ExpandConstant('{tmp}\') + FileName;
-  InstalledSize := GetFileSize(Installed);
-  BundledSize := GetFileSize(Bundled);
-  Result := (InstalledSize >= 0) and (BundledSize >= 0) and (InstalledSize = BundledSize);
-  if not Result then
-    MsgBox(
-      FileName + ' 未能立即替换成功 (可能被占用):' + #13#10 +
-      '  目标: ' + Installed + #13#10 +
-      '  已安装大小: ' + IntToStr(InstalledSize) + #13#10 +
-      '  期望大小: ' + IntToStr(BundledSize) + #13#10#13#10 +
-      '请完全退出 Steam 后重新运行安装器; 若安装器提示重启, 请重启后再启动 Steam。',
-      mbError, MB_OK);
+  if Names <> '' then Names := Names + ', ';
+  Names := Names + Name;
+end;
+
+function ExistingFiles(const Dir: string): string;
+var Base: string;
+begin
+  Base := AddBackslash(Dir);
+  Result := '';
+  if FileExists(Base + 'stbase.dll') then AddName(Result, 'stbase.dll');
+  if FileExists(Base + 'dwmapi.dll') then AddName(Result, 'dwmapi.dll');
+  if FileExists(Base + 'xinput1_4.dll') then AddName(Result, 'xinput1_4.dll');
+end;
+
+procedure InitializeWizard;
+begin
+  if (SteamFound = '') and (ExpandConstant('{param:DIR|}') = '') then
+    WizardForm.DirEdit.Text := '';
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  // 从准备页返回时, Inno 可能复用上次的摘要. 每次显示前都要重新检查.
+  if CurPageID = wpReady then
+  begin
+    ReviewedDir := WizardDirValue;
+    ReviewedFiles := ExistingFiles(ReviewedDir);
+    WizardForm.ReadyMemo.Text := ReviewedDir;
+    if ReviewedFiles <> '' then
+    begin
+      WizardForm.ReadyMemo.Lines.Add(Ui('将替换以下同名文件，可能影响其他工具。', 'Replacing these files may affect other tools.'));
+      WizardForm.ReadyMemo.Lines.Add(ReviewedFiles);
+      WizardForm.NextButton.Caption := Ui('替换并安装', 'Replace files');
+    end;
+  end
+  else if (CurPageID = wpFinished) and (FailedFiles <> '') then
+  begin
+    WizardForm.FinishedHeadingLabel.Caption := Ui('文件校验失败', 'Verification failed');
+    WizardForm.FinishedLabel.Caption := FailedFiles;
+  end;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (CurPageID = wpSelectDir) and not IsSteamRoot(WizardDirValue) then
+  begin
+    SuppressibleMsgBox(Ui('请选择包含 steam.exe 的目录。', 'Select a folder containing steam.exe.'), mbError, MB_OK, IDOK);
+    Result := False;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var Dir, Files: String;
+begin
+  Dir := WizardDirValue;
+  Files := ExistingFiles(Dir);
+  Result := '';
+  if not IsSteamRoot(Dir) then
+    Result := Ui('目录中没有 steam.exe，请重新选择。', 'The selected folder does not contain steam.exe.')
+  else if (not WizardSilent) and ((CompareText(ReviewedDir, Dir) <> 0) or (ReviewedFiles <> Files)) then
+    Result := Ui('目录或文件列表有变化，请返回确认。', 'The destination changed. Go back and review it again.')
+  else if WizardSilent and (Files <> '') and FileExists(AddBackslash(Dir) + 'OpenSteamTool.dll') then
+    Result := Ui('发现其他工具的同名文件风险，请使用交互安装确认。', 'Possible file conflict. Review in interactive setup.')
+  else if IsSteamRunning() then
+    Result := Ui('请从托盘完全退出 Steam 后重试。', 'Exit Steam from the system tray and retry.');
+end;
+
+procedure VerifyBundledFile(const FileName: string);
+var Installed, Bundled: string;
+begin
+  try
+    Installed := AddBackslash(ExpandConstant('{app}')) + FileName;
+    ExtractTemporaryFile(FileName);
+    Bundled := AddBackslash(ExpandConstant('{tmp}')) + FileName;
+    if FileExists(Installed) and (GetSHA256OfFile(Installed) = GetSHA256OfFile(Bundled)) then Exit;
+  except
+    Log('Verification unavailable for ' + FileName);
+  end;
+  AddName(FailedFiles, FileName);
+  Log('Verification failed for ' + FileName);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -352,4 +331,10 @@ begin
     VerifyBundledFile('dwmapi.dll');
     VerifyBundledFile('xinput1_4.dll');
   end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if FailedFiles <> '' then Result := 10;
 end;
