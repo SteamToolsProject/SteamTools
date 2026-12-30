@@ -9,83 +9,20 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use stt_connect::{NodeId, RoomPhase};
+use stt_connect::{NodeId, RoomPhase, VPN_SALT};
 
 use crate::connect::{
-    clear_start_failure, connect_paths, set_start_failure, ConnectChatEntry, ConnectConfig,
-    ConnectLobbyInfo, ConnectMemberInfo, ConnectProbe, ConnectStatus, ConnectTunRoute, ConnectView,
+    connect_paths, refresh_local_view, ConnectConfig, ConnectProbe, ConnectStatus, ConnectView,
 };
 
-const CONNECT_SALT: &[u8] = b"ConnectTool_VPN_Salt_v1";
 const STATE_INTERVAL: Duration = Duration::from_millis(25);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct ProxyRoute {
-    pub ip: String,
-    pub steam_id: u64,
-    pub name: String,
-    pub is_local: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct ProxyMember {
-    pub steam_id: u64,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct ProxyLobby {
-    pub id: u64,
-    pub name: String,
-    pub host_name: String,
-    pub host_id: u64,
-    pub mode: String,
-    pub members: i32,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct ProxyChat {
-    pub sender_id: u64,
-    pub sender_name: String,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct ProxyView {
-    pub active: bool,
-    pub mode: String,
-    pub phase: String,
-    pub steam_id: u64,
-    pub lobby_id: u64,
-    pub is_host: bool,
-    pub host_id: u64,
-    pub listening: bool,
-    pub bind_port: u16,
-    pub local_port: u16,
-    pub local_clients: usize,
-    pub searching: bool,
-    pub lobby_matches: u32,
-    pub tun_ip: String,
-    pub tun_device: String,
-    pub routes: Vec<ProxyRoute>,
-    pub members: Vec<ProxyMember>,
-    pub lobbies: Vec<ProxyLobby>,
-    pub chat: Vec<ProxyChat>,
-    pub invite_lobby: u64,
-    pub error: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ProxyProbe {
     pub steam_running: bool,
@@ -102,13 +39,8 @@ pub(crate) struct ProxyProbe {
 pub(crate) enum HelperCmd {
     Configure {
         id: u64,
-        enabled: bool,
-        mode: String,
-        bind_port: u16,
-        local_port: u16,
-        room_name: String,
-        publish: bool,
-        remote_port: u16,
+        #[serde(flatten)]
+        config: ConnectConfig,
     },
     Start {
         id: u64,
@@ -150,7 +82,7 @@ impl HelperCmd {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum HelperMsg {
     Reply {
@@ -162,155 +94,28 @@ pub(crate) enum HelperMsg {
         probe: Option<ProxyProbe>,
     },
     State {
-        view: ProxyView,
+        view: ConnectView,
     },
 }
 
-fn phase_name(phase: RoomPhase) -> &'static str {
-    match phase {
-        RoomPhase::Idle => "idle",
-        RoomPhase::Reconnecting => "reconnecting",
-        RoomPhase::Creating => "creating",
-        RoomPhase::Joining => "joining",
-        RoomPhase::Joined => "joined",
-        RoomPhase::Leaving => "leaving",
-        RoomPhase::Failed => "failed",
-    }
-}
+pub(crate) mod phase_wire {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use stt_connect::RoomPhase;
 
-fn phase_from_name(name: &str) -> RoomPhase {
-    match name {
-        "reconnecting" => RoomPhase::Reconnecting,
-        "creating" => RoomPhase::Creating,
-        "joining" => RoomPhase::Joining,
-        "joined" => RoomPhase::Joined,
-        "leaving" => RoomPhase::Leaving,
-        "failed" => RoomPhase::Failed,
-        _ => RoomPhase::Idle,
-    }
-}
-
-impl ProxyView {
-    pub(crate) fn from_view(view: &ConnectView) -> Self {
-        Self {
-            active: view.active,
-            mode: view.mode.clone(),
-            phase: phase_name(view.phase).to_owned(),
-            steam_id: view.steam_id,
-            lobby_id: view.lobby_id,
-            is_host: view.is_host,
-            host_id: view.host_id,
-            listening: view.listening,
-            bind_port: view.bind_port,
-            local_port: view.local_port,
-            local_clients: view.local_clients,
-            searching: view.searching,
-            lobby_matches: view.lobby_matches,
-            tun_ip: view.tun_ip.clone(),
-            tun_device: view.tun_device.clone(),
-            routes: view
-                .routes
-                .iter()
-                .map(|route| ProxyRoute {
-                    ip: route.ip.clone(),
-                    steam_id: route.steam_id,
-                    name: route.name.clone(),
-                    is_local: route.is_local,
-                })
-                .collect(),
-            members: view
-                .members
-                .iter()
-                .map(|member| ProxyMember {
-                    steam_id: member.steam_id,
-                    name: member.name.clone(),
-                })
-                .collect(),
-            lobbies: view
-                .lobbies
-                .iter()
-                .map(|lobby| ProxyLobby {
-                    id: lobby.id,
-                    name: lobby.name.clone(),
-                    host_name: lobby.host_name.clone(),
-                    host_id: lobby.host_id,
-                    mode: lobby.mode.clone(),
-                    members: lobby.members,
-                })
-                .collect(),
-            chat: view
-                .chat
-                .iter()
-                .map(|entry| ProxyChat {
-                    sender_id: entry.sender_id,
-                    sender_name: entry.sender_name.clone(),
-                    text: entry.text.clone(),
-                })
-                .collect(),
-            invite_lobby: view.invite_lobby,
-            error: view.error.clone(),
-        }
+    pub fn serialize<S: Serializer>(phase: &RoomPhase, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(phase.as_str())
     }
 
-    pub(crate) fn into_view(self) -> ConnectView {
-        ConnectView {
-            active: self.active,
-            mode: self.mode,
-            phase: phase_from_name(&self.phase),
-            steam_id: self.steam_id,
-            lobby_id: self.lobby_id,
-            is_host: self.is_host,
-            host_id: self.host_id,
-            listening: self.listening,
-            bind_port: self.bind_port,
-            local_port: self.local_port,
-            local_clients: self.local_clients,
-            searching: self.searching,
-            lobby_matches: self.lobby_matches,
-            tun_ip: self.tun_ip,
-            tun_device: self.tun_device,
-            routes: self
-                .routes
-                .into_iter()
-                .map(|route| ConnectTunRoute {
-                    ip: route.ip,
-                    steam_id: route.steam_id,
-                    name: route.name,
-                    is_local: route.is_local,
-                })
-                .collect(),
-            members: self
-                .members
-                .into_iter()
-                .map(|member| ConnectMemberInfo {
-                    steam_id: member.steam_id,
-                    name: member.name,
-                })
-                .collect(),
-            lobbies: self
-                .lobbies
-                .into_iter()
-                .map(|lobby| ConnectLobbyInfo {
-                    id: lobby.id,
-                    name: lobby.name,
-                    host_name: lobby.host_name,
-                    host_id: lobby.host_id,
-                    mode: lobby.mode,
-                    members: lobby.members,
-                })
-                .collect(),
-            chat: self
-                .chat
-                .into_iter()
-                .map(|entry| ConnectChatEntry {
-                    sender_id: entry.sender_id,
-                    sender_name: entry.sender_name,
-                    text: entry.text,
-                })
-                .collect(),
-            invite_lobby: self.invite_lobby,
-            error: self.error,
-        }
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<RoomPhase, D::Error> {
+        Ok(match String::deserialize(de)?.as_str() {
+            "reconnecting" => RoomPhase::Reconnecting,
+            "creating" => RoomPhase::Creating,
+            "joining" => RoomPhase::Joining,
+            "joined" => RoomPhase::Joined,
+            "leaving" => RoomPhase::Leaving,
+            "failed" => RoomPhase::Failed,
+            _ => RoomPhase::Idle,
+        })
     }
 }
 
@@ -334,7 +139,7 @@ impl ProxyProbe {
         let node_id = if len == 32 {
             NodeId::from_bytes(bytes)
         } else {
-            NodeId::generate(self.steam_id, CONNECT_SALT)
+            NodeId::generate(self.steam_id, VPN_SALT)
         };
         ConnectProbe {
             steam_running: self.steam_running,
@@ -394,10 +199,42 @@ struct ProxyState {
     config: Option<ConnectConfig>,
     generation: u64,
     session: Option<Session>,
-    view: ConnectView,
+    view: Arc<ConnectView>,
     active: bool,
     failure: Option<String>,
-    probe: Option<ConnectProbe>,
+}
+
+impl ProxyState {
+    fn is_current(&self, generation: u64) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.generation == generation)
+    }
+
+    fn enabled_config(&self) -> Result<&ConnectConfig, String> {
+        self.config
+            .as_ref()
+            .filter(|config| config.enabled)
+            .ok_or_else(|| "工具未启用".to_owned())
+    }
+
+    fn mark_started(&mut self, steam_id: u64) -> Result<(), String> {
+        let config = self.enabled_config()?;
+        // 首次状态可能紧跟启动回执到达, 不要用空快照覆盖它.
+        if !self.view.active {
+            self.view = Arc::new(ConnectView {
+                active: true,
+                mode: config.mode.clone(),
+                steam_id,
+                bind_port: config.bind_port,
+                local_port: config.local_port,
+                ..ConnectView::default()
+            });
+        }
+        self.active = true;
+        self.failure = None;
+        Ok(())
+    }
 }
 
 static PROXY: OnceLock<Mutex<ProxyState>> = OnceLock::new();
@@ -418,19 +255,22 @@ pub(crate) fn is_configured() -> bool {
     lock_state().helper.is_some()
 }
 
-fn request<F>(state: &mut ProxyState, build: F) -> Result<Receiver<ReplyData>, String>
+struct PendingReply {
+    generation: u64,
+    id: u64,
+    receiver: Receiver<ReplyData>,
+}
+
+fn request<F>(state: &mut ProxyState, build: F) -> Result<PendingReply, String>
 where
     F: FnOnce(u64) -> HelperCmd,
 {
-    if state.session.is_none() {
+    let Some(session) = state.session.as_mut() else {
         let message = state
             .failure
             .clone()
             .unwrap_or_else(|| "联机服务正在启动, 请稍候再试".to_owned());
         return Err(message);
-    }
-    let Some(session) = state.session.as_mut() else {
-        return Err("联机辅助进程未启动".to_owned());
     };
     let id = session.next_id;
     session.next_id += 1;
@@ -441,18 +281,32 @@ where
         session.pending.remove(&id);
         return Err("写入联机辅助进程失败".to_owned());
     }
-    Ok(rx)
+    Ok(PendingReply {
+        generation: session.generation,
+        id,
+        receiver: rx,
+    })
 }
 
-fn expect_reply(rx: Receiver<ReplyData>, timeout: Duration) -> Result<ReplyData, String> {
-    match rx.recv_timeout(timeout) {
+fn expect_reply(rx: PendingReply, timeout: Duration) -> Result<ReplyData, String> {
+    match rx.receiver.recv_timeout(timeout) {
         Ok(reply) if reply.ok => Ok(reply),
         Ok(reply) => Err(if reply.error.is_empty() {
             "联机辅助进程未返回原因".to_owned()
         } else {
             reply.error
         }),
-        Err(RecvTimeoutError::Timeout) => Err("联机辅助进程响应超时".to_owned()),
+        Err(RecvTimeoutError::Timeout) => {
+            // 每个辅助进程都从 1 开始编号, 不能删掉新进程的同号请求.
+            if let Some(session) = lock_state()
+                .session
+                .as_mut()
+                .filter(|session| session.generation == rx.generation)
+            {
+                session.pending.remove(&rx.id);
+            }
+            Err("联机辅助进程响应超时".to_owned())
+        }
         Err(RecvTimeoutError::Disconnected) => Err("联机辅助进程已退出".to_owned()),
     }
 }
@@ -461,22 +315,13 @@ fn abort_session(state: &mut ProxyState) {
     if let Some(mut session) = state.session.take() {
         session.process.kill();
     }
-    state.view = ConnectView::default();
-    state.probe = None;
-}
-
-fn set_proxy_failure(message: Option<String>) {
-    let mut state = lock_state();
-    state.failure = message.clone();
-    match message {
-        Some(message) => set_start_failure(&message),
-        None => clear_start_failure(),
-    }
+    state.active = false;
+    state.view = Arc::default();
 }
 
 /// 清掉启动失败原因, 让界面回到"连接中"状态 (等待 Steam 就绪时用).
 pub(crate) fn clear_failure() {
-    set_proxy_failure(None);
+    lock_state().failure = None;
 }
 
 /// 配置变化同步到子进程 (无子进程时只记住配置, 启动时再发).
@@ -487,7 +332,6 @@ pub(crate) fn configure(config: &ConnectConfig) {
             state.config = Some(config.clone());
             state.failure = None;
         }
-        clear_start_failure();
         shutdown();
         return;
     }
@@ -495,7 +339,6 @@ pub(crate) fn configure(config: &ConnectConfig) {
         let mut state = lock_state();
         state.config = Some(config.clone());
         state.failure = None;
-        clear_start_failure();
         match state.session.as_ref() {
             Some(session) => session.elevated != needs_elevation(config),
             None => return,
@@ -510,13 +353,7 @@ pub(crate) fn configure(config: &ConnectConfig) {
         let mut state = lock_state();
         request(&mut state, |id| HelperCmd::Configure {
             id,
-            enabled: config.enabled,
-            mode: config.mode.clone(),
-            bind_port: config.bind_port,
-            local_port: config.local_port,
-            room_name: config.room_name.clone(),
-            publish: config.publish,
-            remote_port: config.remote_port,
+            config: config.clone(),
         })
         .ok()
     };
@@ -656,7 +493,7 @@ fn spawn_helper(helper: &PathBuf, config: &ConnectConfig) -> Result<Session, Str
         state.generation += 1;
         state.generation
     };
-    let session = Session {
+    let mut session = Session {
         generation,
         process,
         writer,
@@ -668,127 +505,106 @@ fn spawn_helper(helper: &PathBuf, config: &ConnectConfig) -> Result<Session, Str
         .name("connect-helper-out".to_owned())
         .spawn(move || read_helper_output(stream, generation));
     if reader.is_err() {
+        session.process.kill();
         return Err("无法启动联机辅助读取线程".to_owned());
     }
     Ok(session)
 }
 
-pub(crate) fn start(config: &ConnectConfig) -> Result<ConnectProbe, String> {
-    let (helper, reuse) = {
-        let mut state = lock_state();
-        if state.active {
-            return Err("已启动".to_owned());
-        }
-        state.config = Some(config.clone());
-        state.failure = None;
-        state.view = ConnectView::default();
-        let need = needs_elevation(config);
-        let reuse = state
-            .session
-            .as_ref()
-            .is_some_and(|session| session.elevated == need);
-        if !reuse && state.session.is_some() {
-            abort_session(&mut state);
-        }
-        (state.helper.clone(), reuse)
-    };
-    if !reuse {
-        let Some(helper) = helper else {
-            let message = "未配置联机辅助程序".to_owned();
-            set_proxy_failure(Some(message.clone()));
-            return Err(message);
-        };
-        if !helper.is_file() {
-            let message = format!("缺少联机辅助程序 {}", helper.display());
-            set_proxy_failure(Some(message.clone()));
-            return Err(message);
-        }
-        let session = match spawn_helper(&helper, config) {
-            Ok(session) => session,
-            Err(message) => {
-                set_proxy_failure(Some(message.clone()));
-                return Err(message);
+fn prepare_session() -> Result<PendingReply, String> {
+    let mut state = lock_state();
+    if state.active {
+        return Err("已启动".to_owned());
+    }
+    state.failure = None;
+    state.view = Arc::default();
+    loop {
+        // 等待系统授权时用户可能改了端口、模式或关闭工具. 发配置前在同一把锁下复核.
+        let config = match state.enabled_config() {
+            Ok(config) => config.clone(),
+            Err(error) => {
+                abort_session(&mut state);
+                return Err(error);
             }
         };
-        let mut state = lock_state();
-        if !state.config.as_ref().is_some_and(|current| current.enabled) {
-            drop(state);
-            let mut session = session;
+        let need = needs_elevation(&config);
+        if state
+            .session
+            .as_ref()
+            .is_some_and(|session| session.elevated == need)
+        {
+            return start_request(&mut state, |id| HelperCmd::Configure { id, config });
+        }
+        abort_session(&mut state);
+        let helper = state
+            .helper
+            .clone()
+            .ok_or_else(|| "未配置联机辅助程序".to_owned())?;
+        drop(state);
+        if !helper.is_file() {
+            return Err(format!("缺少联机辅助程序 {}", helper.display()));
+        }
+        let mut session = spawn_helper(&helper, &config)?;
+        state = lock_state();
+        if state.session.is_some() || state.active {
             session.process.kill();
-            return Err("工具未启用".to_owned());
+            return Err("已启动".to_owned());
         }
         state.session = Some(session);
     }
+}
 
-    let configure_rx = {
+pub(crate) fn start() -> Result<ConnectProbe, String> {
+    let configure_rx = prepare_session().inspect_err(|err| {
         let mut state = lock_state();
-        let result = request(&mut state, |id| HelperCmd::Configure {
-            id,
-            enabled: config.enabled,
-            mode: config.mode.clone(),
-            bind_port: config.bind_port,
-            local_port: config.local_port,
-            room_name: config.room_name.clone(),
-            publish: config.publish,
-            remote_port: config.remote_port,
-        });
-        match result {
-            Ok(rx) => rx,
-            Err(message) => {
-                abort_session(&mut state);
-                set_proxy_failure(Some(message.clone()));
-                return Err(message);
-            }
+        if !state.active && state.enabled_config().is_ok() {
+            state.failure = Some(err.clone());
         }
-    };
+    })?;
+    let generation = configure_rx.generation;
     if let Err(message) = expect_reply(configure_rx, Duration::from_secs(3)) {
         let mut state = lock_state();
-        abort_session(&mut state);
-        drop(state);
-        set_proxy_failure(Some(message.clone()));
+        if state.generation == generation {
+            abort_session(&mut state);
+            state.failure = Some(message.clone());
+        }
         return Err(message);
     }
 
     let start_rx = {
         let mut state = lock_state();
-        match request(&mut state, |id| HelperCmd::Start { id }) {
-            Ok(rx) => rx,
-            Err(message) => {
-                abort_session(&mut state);
-                set_proxy_failure(Some(message.clone()));
-                return Err(message);
-            }
+        if !state.is_current(generation) {
+            return Err("联机辅助进程已退出".to_owned());
         }
+        state.enabled_config()?;
+        start_request(&mut state, |id| HelperCmd::Start { id })?
     };
-    let reply = match expect_reply(start_rx, Duration::from_secs(20)) {
-        Ok(reply) => reply,
-        Err(message) => {
-            // 保留辅助进程, 下次重试直接复用, 避免重复弹 UAC.
-            set_proxy_failure(Some(message.clone()));
-            return Err(message);
-        }
-    };
-    let Some(probe_wire) = reply.probe else {
-        let message = "联机辅助进程未返回探测信息".to_owned();
-        set_proxy_failure(Some(message.clone()));
-        return Err(message);
-    };
-    let probe = probe_wire.into_probe();
-    {
-        let mut state = lock_state();
-        state.active = true;
-        state.failure = None;
-        state.probe = Some(probe.clone());
-        state.view = ConnectView {
-            active: true,
-            mode: config.mode.clone(),
-            bind_port: config.bind_port,
-            local_port: config.local_port,
-            ..ConnectView::default()
-        };
+    let reply = expect_reply(start_rx, Duration::from_secs(20));
+    let mut state = lock_state();
+    if !state.is_current(generation) {
+        return Err("联机辅助进程已退出".to_owned());
     }
-    clear_start_failure();
+    // 启动失败时保留辅助进程, 等待 Steam 就绪后重试可避免重复弹 UAC.
+    let probe = reply
+        .and_then(|reply| {
+            reply
+                .probe
+                .ok_or_else(|| "联机辅助进程未返回探测信息".to_owned())
+        })
+        .inspect_err(|err| state.failure = Some(err.clone()))?
+        .into_probe();
+    state.mark_started(probe.steam_id)?;
     Ok(probe)
+}
+
+fn start_request(
+    state: &mut ProxyState,
+    build: impl FnOnce(u64) -> HelperCmd,
+) -> Result<PendingReply, String> {
+    request(state, build).inspect_err(|message| {
+        abort_session(state);
+        state.failure = Some(message.clone());
+    })
 }
 
 pub(crate) fn is_ready() -> bool {
@@ -808,8 +624,8 @@ pub(crate) fn status() -> ConnectStatus {
     }
 }
 
-pub(crate) fn view() -> ConnectView {
-    lock_state().view.clone()
+pub(crate) fn view() -> Arc<ConnectView> {
+    Arc::clone(&lock_state().view)
 }
 
 pub(crate) fn steam_id() -> u64 {
@@ -846,72 +662,63 @@ pub(crate) fn lobby_owner() -> u64 {
     }
 }
 
+fn send_command(timeout: Duration, build: impl FnOnce(u64) -> HelperCmd) -> Result<(), String> {
+    // 先释放代理锁, 读取线程才能投递回执.
+    let rx = request(&mut lock_state(), build)?;
+    expect_reply(rx, timeout).map(|_| ())
+}
+
 pub(crate) fn create_lobby() -> Result<(), String> {
-    let rx = {
-        let mut state = lock_state();
-        request(&mut state, |id| HelperCmd::CreateLobby { id })?
-    };
-    expect_reply(rx, Duration::from_secs(5)).map(|_| ())
+    send_command(Duration::from_secs(5), |id| HelperCmd::CreateLobby { id })
 }
 
 pub(crate) fn refresh_lobbies() -> Result<(), String> {
-    let rx = {
-        let mut state = lock_state();
-        request(&mut state, |id| HelperCmd::RefreshLobbies { id })?
-    };
-    expect_reply(rx, Duration::from_secs(3)).map(|_| ())
+    send_command(Duration::from_secs(3), |id| HelperCmd::RefreshLobbies {
+        id,
+    })
 }
 
 pub(crate) fn join_lobby(lobby_id: u64) -> Result<(), String> {
     if lobby_id == 0 {
         return Err("大厅 ID 为空".to_owned());
     }
-    let rx = {
-        let mut state = lock_state();
-        request(&mut state, |id| HelperCmd::JoinLobby { id, lobby_id })?
-    };
-    expect_reply(rx, Duration::from_secs(3)).map(|_| ())
+    send_command(Duration::from_secs(3), |id| HelperCmd::JoinLobby {
+        id,
+        lobby_id,
+    })
 }
 
-pub(crate) fn leave_lobby() {
-    let receiver = {
-        let mut state = lock_state();
-        request(&mut state, |id| HelperCmd::LeaveLobby { id }).ok()
-    };
-    if let Some(rx) = receiver {
-        let _ = rx.recv_timeout(Duration::from_secs(2));
-    }
+pub(crate) fn leave_lobby() -> Result<(), String> {
+    send_command(Duration::from_secs(2), |id| HelperCmd::LeaveLobby { id })
 }
 
 pub(crate) fn send_chat(text: &str) -> Result<(), String> {
-    let rx = {
-        let mut state = lock_state();
-        request(&mut state, |id| HelperCmd::SendChat {
-            id,
-            text: text.to_owned(),
-        })?
-    };
-    expect_reply(rx, Duration::from_secs(3)).map(|_| ())
+    send_command(Duration::from_secs(3), |id| HelperCmd::SendChat {
+        id,
+        text: text.to_owned(),
+    })
 }
 
 pub(crate) fn shutdown() {
-    let receiver = {
+    let (generation, receiver) = {
         let mut state = lock_state();
         state.active = false;
         state.failure = None;
-        clear_start_failure();
-        if state.session.is_none() {
+        let Some(generation) = state.session.as_ref().map(|s| s.generation) else {
             return;
-        }
-        request(&mut state, |id| HelperCmd::Shutdown { id }).ok()
+        };
+        let reply = request(&mut state, |id| HelperCmd::Shutdown { id }).ok();
+        (generation, reply)
     };
     if let Some(rx) = receiver {
-        let _ = rx.recv_timeout(Duration::from_secs(3));
+        let _ = expect_reply(rx, Duration::from_secs(3));
     }
     let session = {
         let mut state = lock_state();
-        state.view = ConnectView::default();
-        state.probe = None;
+        if state.generation != generation {
+            return;
+        }
+        state.view = Arc::default();
         state.session.take()
     };
     if let Some(mut session) = session {
@@ -960,21 +767,16 @@ fn read_helper_output(stream: TcpStream, generation: u64) {
                 }
             }
             HelperMsg::State { view } => {
-                state.view = view.into_view();
+                state.view = Arc::new(view);
             }
         }
     }
     let mut state = lock_state();
-    if state
-        .session
-        .as_ref()
-        .is_some_and(|session| session.generation == generation)
-    {
+    if state.is_current(generation) {
         let was_active = state.active;
         state.session = None;
         state.active = false;
-        state.view = ConnectView::default();
-        state.probe = None;
+        state.view = Arc::default();
         if was_active && state.failure.is_none() {
             state.failure = Some("联机辅助进程已退出".to_owned());
         }
@@ -986,37 +788,20 @@ fn handle_helper_cmd(
     out: &mut dyn Write,
     started: &mut bool,
     exit: &mut bool,
-    last_state: &mut String,
+    last_state: &mut Option<HelperMsg>,
 ) {
     let Ok(command) = serde_json::from_str::<HelperCmd>(line) else {
         return;
     };
     let id = command.id();
     let result: Result<Option<ProxyProbe>, String> = match command {
-        HelperCmd::Configure {
-            enabled,
-            mode,
-            bind_port,
-            local_port,
-            room_name,
-            publish,
-            remote_port,
-            ..
-        } => {
-            crate::connect::configure_connect(ConnectConfig {
-                enabled,
-                mode,
-                bind_port,
-                local_port,
-                room_name,
-                publish,
-                remote_port,
-            });
+        HelperCmd::Configure { config, .. } => {
+            crate::connect::configure_connect(config);
             Ok(None)
         }
         HelperCmd::Start { .. } => crate::connect::connect_start().map(|probe| {
             *started = true;
-            last_state.clear();
+            *last_state = None;
             Some(ProxyProbe::from_probe(&probe))
         }),
         HelperCmd::CreateLobby { .. } => crate::connect::connect_create_lobby().map(|()| None),
@@ -1026,10 +811,7 @@ fn handle_helper_cmd(
         HelperCmd::JoinLobby { lobby_id, .. } => {
             crate::connect::connect_join_lobby(lobby_id).map(|()| None)
         }
-        HelperCmd::LeaveLobby { .. } => {
-            crate::connect::connect_leave_lobby();
-            Ok(None)
-        }
+        HelperCmd::LeaveLobby { .. } => crate::connect::connect_try_leave_lobby().map(|()| None),
         HelperCmd::SendChat { text, .. } => crate::connect::connect_send_chat(&text).map(|()| None),
         HelperCmd::Shutdown { .. } => {
             *exit = true;
@@ -1054,6 +836,26 @@ fn handle_helper_cmd(
         let _ = writeln!(out, "{json}");
         let _ = out.flush();
     }
+}
+
+fn emit_state(
+    writer: &mut dyn Write,
+    last: &mut Option<HelperMsg>,
+    refresh: impl FnOnce(&mut ConnectView) -> bool,
+) -> std::io::Result<()> {
+    if let Some(HelperMsg::State { view }) = last {
+        if !refresh(view) {
+            return Ok(());
+        }
+    } else {
+        let mut view = ConnectView::default();
+        refresh(&mut view);
+        *last = Some(HelperMsg::State { view });
+    }
+    let mut line = serde_json::to_vec(last)?;
+    line.push(b'\n');
+    writer.write_all(&line)?;
+    writer.flush()
 }
 
 type HelperChannel = (Box<dyn BufRead + Send>, Box<dyn Write + Send>);
@@ -1147,12 +949,12 @@ pub fn run_connect_helper() -> i32 {
     }
     let mut started = false;
     let mut exit = false;
-    let mut last_state = String::new();
+    let mut last_state = None;
     let mut last_emit = Instant::now()
         .checked_sub(STATE_INTERVAL)
         .unwrap_or_else(Instant::now);
     while !exit {
-        loop {
+        while !exit {
             match rx.try_recv() {
                 Ok(line) => handle_helper_cmd(
                     &line,
@@ -1175,19 +977,8 @@ pub fn run_connect_helper() -> i32 {
             crate::connect::connect_pump();
             if last_emit.elapsed() >= STATE_INTERVAL {
                 last_emit = Instant::now();
-                let message = HelperMsg::State {
-                    view: ProxyView::from_view(&crate::connect::connect_view()),
-                };
-                if let Ok(json) = serde_json::to_string(&message) {
-                    if json != last_state {
-                        if writeln!(writer, "{json}")
-                            .and_then(|_| writer.flush())
-                            .is_err()
-                        {
-                            break;
-                        }
-                        last_state = json;
-                    }
+                if emit_state(&mut writer, &mut last_state, refresh_local_view).is_err() {
+                    break;
                 }
             }
         }
@@ -1202,6 +993,45 @@ pub fn run_connect_helper() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connect::{ConnectChatEntry, ConnectLobbyInfo, ConnectMemberInfo, ConnectTunRoute};
+
+    #[test]
+    fn startup_uses_latest_config_and_preserves_the_first_pushed_view() {
+        let mut state = ProxyState {
+            config: Some(ConnectConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.config.as_mut().unwrap().bind_port = 9001;
+        state.mark_started(7).unwrap();
+        assert_eq!(state.view.bind_port, 9001);
+        let pushed = Arc::new(ConnectView {
+            active: true,
+            lobby_id: 42,
+            ..Default::default()
+        });
+        state.active = false;
+        state.view = Arc::clone(&pushed);
+        state.mark_started(7).unwrap();
+        assert!(Arc::ptr_eq(&state.view, &pushed));
+    }
+
+    #[test]
+    fn late_start_reply_cannot_reenable_disabled_tool() {
+        let mut state = ProxyState {
+            config: Some(ConnectConfig::default()),
+            ..Default::default()
+        };
+        assert!(state.mark_started(7).is_err());
+        assert!(!state.active && !state.view.active);
+    }
+
+    #[test]
+    fn leave_without_running_helper_reports_failure() {
+        assert!(leave_lobby().is_err());
+    }
 
     #[test]
     fn proxy_view_roundtrips_through_json() {
@@ -1247,9 +1077,44 @@ mod tests {
             invite_lobby: 5,
             error: String::new(),
         };
-        let json = serde_json::to_string(&ProxyView::from_view(&view)).expect("serialize");
-        let wire: ProxyView = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(wire.into_view(), view);
+        let mut out = Vec::new();
+        let mut last = None;
+        emit_state(&mut out, &mut last, |cached| {
+            *cached = view.clone();
+            true
+        })
+        .unwrap();
+        emit_state(&mut out, &mut last, |cached| {
+            assert_eq!(*cached, view);
+            false
+        })
+        .unwrap();
+        assert_eq!(out.iter().filter(|b| **b == b'\n').count(), 1);
+        let wire: HelperMsg = serde_json::from_slice(&out).unwrap();
+        assert_eq!(wire, HelperMsg::State { view });
+        out.clear();
+        emit_state(&mut out, &mut last, |cached| {
+            *cached = ConnectView::default();
+            true
+        })
+        .unwrap();
+        assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn configure_uses_flat_fields_for_existing_helpers() {
+        let cmd = HelperCmd::Configure {
+            id: 1,
+            config: ConnectConfig::default(),
+        };
+        let json = serde_json::to_value(cmd).unwrap();
+        assert_eq!(json["cmd"], "configure");
+        assert_eq!(json["bind_port"], 8888);
+        assert!(json.get("config").is_none());
+        let HelperCmd::Configure { config, .. } = serde_json::from_value(json).unwrap() else {
+            panic!("expected configure");
+        };
+        assert_eq!(config, ConnectConfig::default());
     }
 
     #[test]
@@ -1263,9 +1128,20 @@ mod tests {
             RoomPhase::Leaving,
             RoomPhase::Failed,
         ] {
-            assert_eq!(phase_from_name(phase_name(phase)), phase);
+            let wire = serde_json::to_value(ConnectView {
+                phase,
+                ..ConnectView::default()
+            })
+            .unwrap();
+            assert_eq!(wire["phase"], phase.as_str());
+            assert_eq!(
+                serde_json::from_value::<ConnectView>(wire).unwrap().phase,
+                phase
+            );
         }
-        assert_eq!(phase_from_name("unknown"), RoomPhase::Idle);
+        let legacy: ConnectView = serde_json::from_str(r#"{"phase":"unknown"}"#).unwrap();
+        assert_eq!(legacy.phase, RoomPhase::Idle);
+        assert!(legacy.chat.is_empty());
     }
 
     #[test]

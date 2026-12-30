@@ -46,11 +46,11 @@ pub use connect::{
     connect_helper_configured, connect_is_ready, connect_join_lobby, connect_last_error,
     connect_leave_lobby, connect_lobby_data, connect_lobby_id, connect_lobby_owner,
     connect_member_count, connect_phase, connect_probe_minimal, connect_pump,
-    connect_refresh_lobbies, connect_send_chat, connect_shutdown, connect_start, connect_status,
-    connect_steam_id, connect_view, set_connect_helper_path, set_connect_library_path,
-    set_connect_tun_library_path, ConnectChatEntry, ConnectConfig, ConnectLobbyInfo,
-    ConnectMemberInfo, ConnectProbe, ConnectStatus, ConnectTunRoute, ConnectView,
-    CONNECT_HELPER_FILE_NAME,
+    connect_refresh_lobbies, connect_send_chat, connect_shared_view, connect_shutdown,
+    connect_start, connect_status, connect_steam_id, connect_try_leave_lobby, connect_view,
+    set_connect_helper_path, set_connect_library_path, set_connect_tun_library_path,
+    ConnectChatEntry, ConnectConfig, ConnectLobbyInfo, ConnectMemberInfo, ConnectProbe,
+    ConnectStatus, ConnectTunRoute, ConnectView, CONNECT_HELPER_FILE_NAME,
 };
 pub use connect_proxy::run_connect_helper;
 pub use denuvo::{DenuvoAuthStage, DenuvoAuthState, END_DENUVO_VERIFICATION_HANDSHAKE};

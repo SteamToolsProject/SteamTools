@@ -1,21 +1,25 @@
 //! 联机组网的 Steamworks 适配层 (FFI / unsafe 集中在本模块).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use stt_connect::{
     decode_frame, encode_envelope, u32_to_ipv4, ConnectionId, NodeId, RoomPhase, TunnelAction,
-    TunnelCore, TunnelRole, VpnAction, VpnCore, VpnMessageType, VPN_MTU, VPN_SUBNET_MASK,
+    TunnelCore, TunnelRole, VpnAction, VpnCore, VpnMessageType, VPN_MTU, VPN_SALT, VPN_SUBNET_MASK,
 };
 use stt_platform::{DynamicLibrary, TunDevice, TunError};
 
 use crate::connect_proxy as proxy;
+
+mod requests;
+use requests::{LobbyRequests, PendingCreate, PendingRoom, ReplyKind, TimedCall};
 
 const STEAM_APP_ID: u32 = 480;
 const STEAM_APP_ID_ENV: &str = "SteamAppId";
@@ -68,8 +72,6 @@ const MAX_STREAM_OUT: usize = 512 * 1024;
 const MAX_ACCEPT_PER_PUMP: usize = 16;
 const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const ROOM_CHECK_INTERVAL: Duration = Duration::from_millis(1000);
-const CREATE_WAIT: Duration = Duration::from_secs(30);
-const CREATE_MAX_ATTEMPTS: u8 = 3;
 const NO_CONNECTION: i32 = 3;
 const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
 
@@ -216,14 +218,16 @@ struct GameLobbyJoinRequested {
 }
 
 /// 房间成员.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConnectMemberInfo {
     pub steam_id: u64,
     pub name: String,
 }
 
 /// 大厅列表里的一个房间.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConnectLobbyInfo {
     pub id: u64,
     pub name: String,
@@ -234,7 +238,8 @@ pub struct ConnectLobbyInfo {
 }
 
 /// 房间聊天的一条消息.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConnectChatEntry {
     pub sender_id: u64,
     pub sender_name: String,
@@ -242,7 +247,8 @@ pub struct ConnectChatEntry {
 }
 
 /// TUN 模式的路由项 (展示用).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConnectTunRoute {
     pub ip: String,
     pub steam_id: u64,
@@ -251,10 +257,12 @@ pub struct ConnectTunRoute {
 }
 
 /// 线程安全快照, 供宿主映射到 UI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConnectView {
     pub active: bool,
     pub mode: String,
+    #[serde(with = "proxy::phase_wire")]
     pub phase: RoomPhase,
     pub steam_id: u64,
     pub lobby_id: u64,
@@ -305,7 +313,7 @@ impl Default for ConnectView {
 }
 
 /// 联机工具配置.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectConfig {
     pub enabled: bool,
     pub mode: String,
@@ -500,65 +508,6 @@ struct LocalPipe {
     target: StreamSlot,
 }
 
-// 等待联网和等待 Steam 回调互斥. 有未决调用时绝不重复建房.
-struct PendingCreate {
-    deadline: Instant,
-    next_check: Instant,
-    attempts: u8,
-    call: Option<u64>,
-}
-
-impl PendingCreate {
-    fn new(now: Instant) -> Self {
-        Self {
-            deadline: now + CREATE_WAIT,
-            next_check: now,
-            attempts: 0,
-            call: None,
-        }
-    }
-
-    fn poll(&mut self, now: Instant, online: impl FnOnce() -> bool) -> Result<bool, String> {
-        if self.call.is_some() || now < self.next_check {
-            return Ok(false);
-        }
-        if now >= self.deadline {
-            return Err(self.offline_error());
-        }
-        if !online() {
-            self.next_check = now + Duration::from_millis(500);
-            return Ok(false);
-        }
-        self.attempts += 1;
-        Ok(true)
-    }
-
-    fn retry(&mut self, now: Instant, ok: u8, io_failure: u8, result: i32) -> bool {
-        // 仅明确未连接时重试. 超时或回调读取失败时, 服务器可能已经建房.
-        if ok == 0
-            || io_failure != 0
-            || result != NO_CONNECTION
-            || self.attempts >= CREATE_MAX_ATTEMPTS
-            || now >= self.deadline
-        {
-            return false;
-        }
-        self.call = None;
-        self.next_check =
-            (now + Duration::from_secs(2 * u64::from(self.attempts))).min(self.deadline);
-        true
-    }
-
-    fn offline_error(&self) -> String {
-        let detail = if self.attempts == 0 {
-            "等待联网超时"
-        } else {
-            "result=3"
-        };
-        format!("Steam 未连接到服务器 ({detail}). 请检查 Steam 在线状态和网络后重新建房")
-    }
-}
-
 struct ConnectRuntime {
     api: SteamApi,
     pipe: i32,
@@ -571,19 +520,14 @@ struct ConnectRuntime {
     lobby_id: u64,
     is_host: bool,
     host_steam_id: u64,
-    pending_create: Option<PendingCreate>,
-    pending_join: Option<u64>,
-    pending_lobby_list: Option<u64>,
-    lobby_ids: Vec<u64>,
-    searching: bool,
+    requests: LobbyRequests,
+    lobbies: Vec<ConnectLobbyInfo>,
     last_lobby_matches: u32,
     members: Vec<ConnectMemberInfo>,
     chat: Vec<ConnectChatEntry>,
     invite_lobby: u64,
     last_error: String,
     listener: Option<TcpListener>,
-    listener_error: String,
-    role: Option<TunnelRole>,
     tunnel: TunnelCore,
     local_streams: HashMap<ConnectionId, StreamSlot>,
     target_streams: HashMap<ConnectionId, StreamSlot>,
@@ -1002,7 +946,7 @@ pub fn connect_probe_minimal() -> ConnectProbe {
         networking_messages: messages,
         matchmaking,
         steam_id,
-        node_id: NodeId::generate(steam_id, b"ConnectTool_VPN_Salt_v1"),
+        node_id: NodeId::generate(steam_id, VPN_SALT),
     }
 }
 
@@ -1010,9 +954,6 @@ pub fn connect_probe_minimal() -> ConnectProbe {
 pub fn configure_connect(config: ConnectConfig) {
     if proxy::is_configured() {
         proxy::configure(&config);
-        if let Ok(mut slot) = CONNECT_CONFIG.lock() {
-            *slot = Some(config);
-        }
         return;
     }
     if !config.enabled {
@@ -1034,7 +975,15 @@ pub fn configure_connect(config: ConnectConfig) {
                     rt.stop_vpn();
                 }
             }
+            let rebind = rt.lobby_id != 0
+                && rt.effective_mode == "tcp"
+                && (config.bind_port != rt.config.bind_port
+                    || config.local_port != rt.config.local_port);
             rt.config = config.clone();
+            if rebind {
+                rt.listener = None;
+                rt.start_listener();
+            }
         }
     }
     if let Ok(mut slot) = CONNECT_CONFIG.lock() {
@@ -1102,7 +1051,7 @@ pub fn connect_last_error() -> String {
     CONNECT_RUNTIME
         .lock()
         .ok()
-        .and_then(|r| r.as_ref().map(|rt| rt.effective_error()))
+        .and_then(|r| r.as_ref().map(|rt| rt.last_error.clone()))
         .unwrap_or_default()
 }
 
@@ -1123,6 +1072,9 @@ pub fn connect_start() -> Result<ConnectProbe, String> {
     if CONNECT_ACTIVE.load(Ordering::Acquire) {
         return Err("已启动".into());
     }
+    if proxy::is_configured() {
+        return proxy::start();
+    }
     let config = CONNECT_CONFIG
         .lock()
         .ok()
@@ -1130,18 +1082,6 @@ pub fn connect_start() -> Result<ConnectProbe, String> {
         .ok_or_else(|| "未配置".to_string())?;
     if !config.enabled {
         return Err("工具未启用".into());
-    }
-    if proxy::is_configured() {
-        return match proxy::start(&config) {
-            Ok(probe) => {
-                clear_start_failure();
-                Ok(probe)
-            }
-            Err(err) => {
-                set_start_failure(&err);
-                Err(err)
-            }
-        };
     }
     let api = match SteamApi::load() {
         Ok(api) => api,
@@ -1183,7 +1123,7 @@ pub fn connect_start() -> Result<ConnectProbe, String> {
     // 初始化成功后接口访问器有效.
     let pipe = unsafe { (api.get_hsteam_pipe)() };
     unsafe { (api.manual_dispatch_init)() };
-    let node_id = NodeId::generate(steam_id, b"ConnectTool_VPN_Salt_v1");
+    let node_id = NodeId::generate(steam_id, VPN_SALT);
     let steam_running = unsafe { (api.is_steam_running)() != 0 };
     let effective_mode = config.mode.clone();
     let display = display_name(&persona, steam_id);
@@ -1199,19 +1139,14 @@ pub fn connect_start() -> Result<ConnectProbe, String> {
         lobby_id: 0,
         is_host: false,
         host_steam_id: 0,
-        pending_create: None,
-        pending_join: None,
-        pending_lobby_list: None,
-        lobby_ids: Vec::new(),
-        searching: false,
+        requests: LobbyRequests::default(),
+        lobbies: Vec::new(),
         last_lobby_matches: 0,
         members: Vec::new(),
         chat: Vec::new(),
         invite_lobby: 0,
         last_error: String::new(),
         listener: None,
-        listener_error: String::new(),
-        role: None,
         tunnel: TunnelCore::default(),
         local_streams: HashMap::new(),
         target_streams: HashMap::new(),
@@ -1257,16 +1192,20 @@ pub fn connect_create_lobby() -> Result<(), String> {
     if rt.lobby_id != 0 {
         return Err("已在房间中".into());
     }
-    if rt.pending_create.is_some() || rt.pending_join.is_some() {
+    if rt.requests.room.is_some() {
         return Err("正在创建或加入房间".into());
+    }
+    if rt.config.mode == "tcp" {
+        validate_tcp_ports(&rt.config)?;
     }
     if rt.config.mode == "tun" && !stt_platform::is_elevated() {
         return Err(TunError::NotElevated.to_string());
     }
     rt.last_error.clear();
     // 确认进房后再由 start_vpn 打开网卡, 等待联网期间不创建或反复拆卸设备.
-    rt.pending_create = Some(PendingCreate::new(Instant::now()));
-    rt.pump_create(Instant::now());
+    let now = Instant::now();
+    rt.requests.room = Some(PendingRoom::Create(PendingCreate::new(now)));
+    rt.pump_create(now);
     Ok(())
 }
 
@@ -1285,7 +1224,7 @@ pub fn connect_join_lobby(lobby_id: u64) -> Result<(), String> {
     if rt.lobby_id != 0 {
         return Err("已在房间中".into());
     }
-    if rt.pending_join.is_some() || rt.pending_create.is_some() {
+    if rt.requests.room.is_some() {
         return Err("正在创建或加入房间".into());
     }
     rt.last_error.clear();
@@ -1298,24 +1237,30 @@ pub fn connect_join_lobby(lobby_id: u64) -> Result<(), String> {
         rt.last_error = "JoinLobby 未返回调用句柄".into();
         return Err(rt.last_error.clone());
     }
-    rt.pending_join = Some(call);
+    rt.requests.room = Some(PendingRoom::Join {
+        lobby_id,
+        call: TimedCall::new(call, Instant::now()),
+    });
     rt.phase = RoomPhase::Joining;
     Ok(())
 }
 
-/// 离开当前大厅, 同时拆掉监听与所有转发连接.
+/// 兼容只需尽力退出的调用方. 面板用 connect_try_leave_lobby 确认结果.
 pub fn connect_leave_lobby() {
+    let _ = connect_try_leave_lobby();
+}
+
+/// 离开当前大厅, 同时拆掉监听与所有转发连接.
+pub fn connect_try_leave_lobby() -> Result<(), String> {
     if proxy::is_configured() {
-        proxy::leave_lobby();
-        return;
+        return proxy::leave_lobby();
     }
-    let Ok(mut guard) = CONNECT_RUNTIME.lock() else {
-        return;
-    };
-    let Some(rt) = guard.as_mut() else {
-        return;
-    };
+    let mut guard = CONNECT_RUNTIME
+        .lock()
+        .map_err(|_| "运行时锁失败".to_string())?;
+    let rt = guard.as_mut().ok_or_else(|| "联机服务未启动".to_string())?;
     rt.reset_to_idle();
+    Ok(())
 }
 
 /// 搜索公开房间 (ct_tag=1), 结果在之后的 `connect_pump` 中刷新.
@@ -1327,7 +1272,7 @@ pub fn connect_refresh_lobbies() -> Result<(), String> {
         .lock()
         .map_err(|_| "运行时锁失败".to_string())?;
     let rt = guard.as_mut().ok_or_else(|| "未启动".to_string())?;
-    if rt.pending_lobby_list.is_some() {
+    if rt.requests.search.is_some() {
         return Err("正在搜索".into());
     }
     let (Ok(key), Ok(value)) = (CString::new(LOBBY_KEY_TAG), CString::new(LOBBY_TAG_VALUE)) else {
@@ -1345,8 +1290,7 @@ pub fn connect_refresh_lobbies() -> Result<(), String> {
     if call == 0 {
         return Err("RequestLobbyList 未返回调用句柄".into());
     }
-    rt.pending_lobby_list = Some(call);
-    rt.searching = true;
+    rt.requests.search = Some(TimedCall::new(call, Instant::now()));
     rt.last_error.clear();
     Ok(())
 }
@@ -1389,18 +1333,42 @@ pub fn connect_send_chat(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 当前房间与传输状态快照, 供宿主映射到界面.
-pub fn connect_view() -> ConnectView {
+/// 供宿主轮询. 代理只在辅助进程推送变化时替换快照.
+pub fn connect_shared_view() -> Arc<ConnectView> {
     if proxy::is_configured() {
         return proxy::view();
     }
-    let Ok(guard) = CONNECT_RUNTIME.lock() else {
-        return ConnectView::default();
+    Arc::new(local_view())
+}
+
+/// 当前房间与传输状态的独立副本.
+pub fn connect_view() -> ConnectView {
+    if proxy::is_configured() {
+        return (*proxy::view()).clone();
+    }
+    local_view()
+}
+
+fn local_view() -> ConnectView {
+    let mut view = ConnectView::default();
+    refresh_local_view(&mut view);
+    view
+}
+
+fn refresh_list<T: Clone + PartialEq>(cached: &mut Vec<T>, current: &[T]) -> bool {
+    if cached == current {
+        return false;
+    }
+    current.clone_into(cached);
+    true
+}
+
+pub(crate) fn refresh_local_view(view: &mut ConnectView) -> bool {
+    let guard = CONNECT_RUNTIME.lock().ok();
+    let Some(rt) = guard.as_deref().and_then(Option::as_ref) else {
+        return std::mem::take(view) != ConnectView::default();
     };
-    let Some(rt) = guard.as_ref() else {
-        return ConnectView::default();
-    };
-    let mut view = ConnectView {
+    let mut next = ConnectView {
         active: CONNECT_ACTIVE.load(Ordering::Acquire),
         mode: rt.effective_mode.clone(),
         phase: rt.phase,
@@ -1412,7 +1380,7 @@ pub fn connect_view() -> ConnectView {
         bind_port: rt.config.bind_port,
         local_port: rt.config.local_port,
         local_clients: rt.local_streams.len() + rt.target_streams.len() + rt.pipes.len(),
-        searching: rt.searching,
+        searching: rt.requests.search.is_some(),
         lobby_matches: rt.last_lobby_matches,
         tun_ip: if rt.tun_ip == 0 {
             String::new()
@@ -1442,18 +1410,38 @@ pub fn connect_view() -> ConnectView {
                 is_local: route.is_local,
             })
             .collect(),
-        members: rt.members.clone(),
-        lobbies: rt
-            .lobby_ids
-            .iter()
-            .map(|&lobby| rt.lobby_info(lobby))
-            .collect(),
-        chat: rt.chat.clone(),
+        members: Vec::new(),
+        lobbies: Vec::new(),
+        chat: Vec::new(),
         invite_lobby: rt.invite_lobby,
-        error: rt.effective_error(),
+        error: rt.last_error.clone(),
     };
-    view.active = view.active && CONNECT_ACTIVE.load(Ordering::Acquire);
-    view
+    next.active &= CONNECT_ACTIVE.load(Ordering::Acquire);
+    update_view(view, next, &rt.members, &rt.lobbies, &rt.chat)
+}
+
+fn update_view(
+    view: &mut ConnectView,
+    next: ConnectView,
+    current_members: &[ConnectMemberInfo],
+    current_lobbies: &[ConnectLobbyInfo],
+    current_chat: &[ConnectChatEntry],
+) -> bool {
+    // 先比较不含列表的部分. 列表逐项独立更新, 聊天变化不需要复制全部房间.
+    let members = std::mem::take(&mut view.members);
+    let lobbies = std::mem::take(&mut view.lobbies);
+    let chat = std::mem::take(&mut view.chat);
+    let mut changed = *view != next;
+    *view = ConnectView {
+        members,
+        lobbies,
+        chat,
+        ..next
+    };
+    changed |= refresh_list(&mut view.members, current_members);
+    changed |= refresh_list(&mut view.lobbies, current_lobbies);
+    changed |= refresh_list(&mut view.chat, current_chat);
+    changed
 }
 
 /// 当前房间成员数; 不在房间返回 0.
@@ -1531,6 +1519,12 @@ pub fn connect_pump() {
     };
     let now = Instant::now();
     let now_ms = unix_ms();
+    if let Some(reason) = rt.requests.room_timeout(now) {
+        rt.reset_room_failed(&reason);
+    }
+    if rt.requests.expire_search(now) && rt.can_report_search_error() {
+        rt.last_error = "搜索房间超时, 请刷新重试".into();
+    }
     // # Safety
     // 运行时持有已初始化的 Steam API; 所有回调参数由 SDK 提供.
     unsafe {
@@ -1553,12 +1547,16 @@ pub fn connect_pump() {
                     if !msg.param.is_null() && size >= LOBBY_DATA_UPDATE_SIZE =>
                 {
                     let update = &*(msg.param as *const LobbyDataUpdate);
-                    if update.lobby_id != 0
-                        && update.lobby_id == rt.lobby_id
-                        && update.member_id == 0
-                        && update.success != 0
-                    {
-                        rt.refresh_members();
+                    if update.lobby_id != 0 && update.success != 0 {
+                        if update.member_id == 0 || update.member_id == update.lobby_id {
+                            if let Some(i) = rt.lobbies.iter().position(|l| l.id == update.lobby_id)
+                            {
+                                rt.lobbies[i] = rt.lobby_info(update.lobby_id);
+                            }
+                        }
+                        if update.lobby_id == rt.lobby_id {
+                            rt.refresh_members();
+                        }
                     }
                 }
                 CALLBACK_LOBBY_CHAT_UPDATE
@@ -1585,7 +1583,10 @@ pub fn connect_pump() {
                     if !msg.param.is_null() && size >= IDENTITY_SIZE && rt.lobby_id != 0 =>
                 {
                     let identity = &*(msg.param as *const NetIdentity);
-                    (rt.api.accept_session)(rt.messages_ptr(), identity);
+                    let peer = (rt.api.identity_get_steam_id)(identity);
+                    if room_peer(&rt.members, rt.steam_id, peer).is_some() {
+                        (rt.api.accept_session)(rt.messages_ptr(), identity);
+                    }
                 }
                 _ => {}
             }
@@ -1607,7 +1608,7 @@ pub fn connect_pump() {
 
 impl ConnectRuntime {
     fn pump_create(&mut self, now: Instant) {
-        let Some(request) = self.pending_create.as_mut() else {
+        let Some(PendingRoom::Create(request)) = self.requests.room.as_mut() else {
             return;
         };
         let ready = request.poll(now, || {
@@ -1619,10 +1620,9 @@ impl ConnectRuntime {
             }
         });
         match ready {
-            Err(reason) => self.reset_room_failed(&reason),
-            Ok(false) if request.call.is_none() => self.phase = RoomPhase::Reconnecting,
-            Ok(false) => {}
-            Ok(true) => {
+            false if request.call.is_none() => self.phase = RoomPhase::Reconnecting,
+            false => {}
+            true => {
                 // # Safety
                 // matchmaking 接口在运行时生命周期内有效.
                 let call = unsafe {
@@ -1639,16 +1639,6 @@ impl ConnectRuntime {
                     self.phase = RoomPhase::Creating;
                 }
             }
-        }
-    }
-
-    fn effective_error(&self) -> String {
-        if self.listener_error.is_empty() {
-            self.last_error.clone()
-        } else if self.last_error.is_empty() {
-            self.listener_error.clone()
-        } else {
-            format!("{}; {}", self.last_error, self.listener_error)
         }
     }
 
@@ -1730,7 +1720,6 @@ impl ConnectRuntime {
 
     fn clear_tunnel(&mut self) {
         self.listener = None;
-        self.listener_error.clear();
         self.local_streams.clear();
         self.target_streams.clear();
         self.pipes.clear();
@@ -1785,17 +1774,12 @@ impl ConnectRuntime {
     }
 
     fn pump_tun(&mut self, now_ms: u64) {
-        if self.tun.is_none() {
+        let Some(device) = self.tun.as_mut() else {
             return;
-        }
-        let mut packets: Vec<Vec<u8>> = Vec::new();
-        let read = match self.tun.as_mut() {
-            Some(device) => device.read_packets(&mut packets, TUN_READ_BUDGET),
-            None => Ok(()),
         };
-        if let Err(err) = read {
-            let message = format!("TUN 读取失败: {err}");
-            self.fail_tun(&message);
+        let mut packets = Vec::new();
+        if let Err(err) = device.read_packets(&mut packets, TUN_READ_BUDGET) {
+            self.reset_room_failed(&format!("TUN 读取失败: {err}"));
             return;
         }
         for packet in packets {
@@ -1807,11 +1791,6 @@ impl ConnectRuntime {
         }
         let actions = self.vpn.tick(now_ms);
         self.apply_vpn_actions(actions);
-    }
-
-    fn fail_tun(&mut self, reason: &str) {
-        let message = reason.to_owned();
-        self.reset_room_failed(&message);
     }
 
     fn apply_vpn_actions(&mut self, actions: Vec<VpnAction>) {
@@ -1835,14 +1814,8 @@ impl ConnectRuntime {
                     } else {
                         SEND_UNRELIABLE_FLAGS
                     };
-                    let peers: Vec<u64> = self
-                        .members
-                        .iter()
-                        .map(|member| member.steam_id)
-                        .filter(|id| *id != self.steam_id)
-                        .collect();
-                    for peer in peers {
-                        self.send_p2p_flags(peer, &data, flags);
+                    for member in &self.members {
+                        self.send_p2p_flags(member.steam_id, &data, flags);
                     }
                 }
                 VpnAction::WriteTun(packet) => {
@@ -1851,8 +1824,7 @@ impl ConnectRuntime {
                         None => Ok(()),
                     };
                     if let Err(err) = result {
-                        let message = format!("TUN 写入失败: {err}");
-                        self.fail_tun(&message);
+                        self.reset_room_failed(&format!("TUN 写入失败: {err}"));
                         return;
                     }
                 }
@@ -1865,8 +1837,7 @@ impl ConnectRuntime {
                     match result {
                         Some(Ok(())) => self.tun_ip = ip,
                         Some(Err(err)) => {
-                            let message = format!("TUN 配置失败: {err}");
-                            self.fail_tun(&message);
+                            self.reset_room_failed(&format!("TUN 配置失败: {err}"));
                             return;
                         }
                         None => {}
@@ -1877,11 +1848,14 @@ impl ConnectRuntime {
     }
 
     fn reset_to_idle(&mut self) {
-        if self.lobby_id != 0 {
-            let lobby = self.lobby_id;
+        let lobby = self.requests.cancel_room().unwrap_or(self.lobby_id);
+        if lobby != 0 {
             // # Safety
             // matchmaking 指针有效.
             unsafe { (self.api.leave_lobby)(self.matchmaking_ptr(), lobby) };
+        }
+        for member in &self.members {
+            self.close_peer(member.steam_id);
         }
         self.clear_tunnel();
         self.stop_vpn();
@@ -1889,11 +1863,6 @@ impl ConnectRuntime {
         self.lobby_id = 0;
         self.is_host = false;
         self.host_steam_id = 0;
-        self.role = None;
-        self.pending_create = None;
-        self.pending_join = None;
-        self.pending_lobby_list = None;
-        self.searching = false;
         self.members.clear();
         self.chat.clear();
         self.phase = RoomPhase::Idle;
@@ -1903,44 +1872,18 @@ impl ConnectRuntime {
     }
 
     fn reset_room_failed(&mut self, reason: &str) {
-        if self.lobby_id != 0 {
-            let lobby = self.lobby_id;
-            // # Safety
-            // matchmaking 指针有效.
-            unsafe { (self.api.leave_lobby)(self.matchmaking_ptr(), lobby) };
-        }
-        self.clear_tunnel();
-        self.stop_vpn();
-        self.lobby_id = 0;
-        self.is_host = false;
-        self.host_steam_id = 0;
-        self.role = None;
-        self.pending_create = None;
-        self.pending_join = None;
-        self.members.clear();
+        self.reset_to_idle();
         self.phase = RoomPhase::Failed;
         self.last_error = reason.to_owned();
-        CONNECT_LOBBY_ID.store(0, Ordering::Release);
     }
 
     fn start_listener(&mut self) {
-        if self.listener.is_some() || self.config.mode != "tcp" {
+        if self.listener.is_some() {
             return;
         }
-        let addr = SocketAddr::from((LOOPBACK, self.config.bind_port));
-        match TcpListener::bind(addr) {
-            Ok(listener) => match listener.set_nonblocking(true) {
-                Ok(()) => {
-                    self.listener = Some(listener);
-                    self.listener_error.clear();
-                }
-                Err(err) => {
-                    self.listener_error = format!("监听 {addr} 失败: {err}");
-                }
-            },
-            Err(err) => {
-                self.listener_error = format!("监听 {addr} 失败: {err}");
-            }
+        match room_listener(&self.effective_mode, &self.config) {
+            Ok(listener) => self.listener = listener,
+            Err(reason) => self.reset_room_failed(&reason),
         }
     }
 
@@ -1957,7 +1900,11 @@ impl ConnectRuntime {
         // # Safety
         // matchmaking 接口有效.
         let owner = unsafe { (self.api.get_lobby_owner)(self.matchmaking_ptr(), lobby_id) };
-        let as_host = requested_host || owner == 0 || owner == self.steam_id;
+        if !requested_host && owner == 0 {
+            self.reset_room_failed("无法确认房主, 请刷新列表后重新加入");
+            return;
+        }
+        let as_host = requested_host || owner == self.steam_id;
         self.is_host = as_host;
         self.host_steam_id = if as_host { self.steam_id } else { owner };
         let lobby_mode = self.lobby_data_string(lobby_id, LOBBY_KEY_MODE);
@@ -1975,8 +1922,11 @@ impl ConnectRuntime {
             } else {
                 TunnelRole::Client
             };
-            self.role = Some(role);
             self.tunnel = TunnelCore::new(role);
+            self.start_listener();
+            if self.lobby_id == 0 {
+                return;
+            }
         }
         if as_host {
             self.apply_lobby_metadata();
@@ -1994,9 +1944,6 @@ impl ConnectRuntime {
         if !as_host {
             let host = self.host_steam_id;
             self.accept_peer(host);
-        }
-        if self.effective_mode == "tcp" {
-            self.start_listener();
         }
     }
 
@@ -2048,13 +1995,18 @@ impl ConnectRuntime {
         // # Safety
         // matchmaking 接口有效.
         let count = unsafe { (self.api.get_num_lobby_members)(mm, lobby) }.clamp(0, MAX_MEMBERS);
+        if let Some(entry) = self.lobbies.iter_mut().find(|entry| entry.id == lobby) {
+            entry.members = count;
+        }
         let mut members: Vec<ConnectMemberInfo> = Vec::with_capacity(count as usize);
+        let mut seen = HashSet::with_capacity(count as usize);
+        let previous: HashSet<_> = self.members.iter().map(|m| m.steam_id).collect();
         let mut added = Vec::new();
         for index in 0..count {
             // # Safety
             // matchmaking 接口有效; index 在人数范围内.
             let steam_id = unsafe { (self.api.get_lobby_member_by_index)(mm, lobby, index) };
-            if steam_id == 0 || members.iter().any(|m| m.steam_id == steam_id) {
+            if steam_id == 0 || !seen.insert(steam_id) {
                 continue;
             }
             let name = if steam_id == self.steam_id {
@@ -2062,19 +2014,13 @@ impl ConnectRuntime {
             } else {
                 display_name(&self.api.persona_for(steam_id), steam_id)
             };
-            if self.members.iter().all(|m| m.steam_id != steam_id) {
+            if !previous.contains(&steam_id) {
                 added.push(steam_id);
             }
             members.push(ConnectMemberInfo { steam_id, name });
         }
         let host = self.host_steam_id;
         members.sort_by_key(|m| (m.steam_id != host, m.steam_id));
-        let removed: Vec<u64> = self
-            .members
-            .iter()
-            .filter(|old| members.iter().all(|m| m.steam_id != old.steam_id))
-            .map(|old| old.steam_id)
-            .collect();
         self.members = members;
         for steam_id in added {
             if steam_id == self.steam_id {
@@ -2093,13 +2039,22 @@ impl ConnectRuntime {
                 self.accept_peer(steam_id);
             }
         }
-        for steam_id in removed {
+        for &steam_id in previous.difference(&seen) {
             if steam_id == self.steam_id {
                 continue;
             }
             self.close_peer(steam_id);
             if self.effective_mode == "tun" {
                 self.vpn.remove_peer(steam_id);
+            } else {
+                self.peer_of.retain(|id, peer| {
+                    if *peer != steam_id {
+                        return true;
+                    }
+                    self.target_streams.remove(id);
+                    self.tunnel.on_remote_disconnect(*id);
+                    false
+                });
             }
         }
     }
@@ -2110,7 +2065,6 @@ impl ConnectRuntime {
         self.clear_tunnel();
         self.last_error.clear();
         if self.effective_mode != "tun" {
-            self.role = Some(TunnelRole::Host);
             self.tunnel = TunnelCore::new(TunnelRole::Host);
         }
         self.apply_lobby_metadata();
@@ -2143,17 +2097,16 @@ impl ConnectRuntime {
             }
             let previous = self.host_steam_id;
             self.host_steam_id = owner;
+            self.is_host = false;
             if self.effective_mode != "tun" {
-                if self.role == Some(TunnelRole::Client) {
-                    self.clear_tunnel();
-                    self.role = Some(TunnelRole::Client);
-                    self.tunnel = TunnelCore::new(TunnelRole::Client);
-                    self.accept_peer(owner);
-                    self.start_listener();
+                self.clear_tunnel();
+                self.tunnel = TunnelCore::new(TunnelRole::Client);
+                self.start_listener();
+                if self.lobby_id == 0 {
+                    return;
                 }
-            } else {
-                self.accept_peer(owner);
             }
+            self.accept_peer(owner);
             if previous != 0 {
                 self.close_peer(previous);
             }
@@ -2162,127 +2115,149 @@ impl ConnectRuntime {
     }
 
     fn handle_api_call_completed(&mut self, async_call: u64) {
-        if let Some(request) = self
-            .pending_create
-            .as_mut()
-            .filter(|req| req.call == Some(async_call))
-        {
-            let mut result = LobbyCreated::default();
-            let mut io_failure: u8 = 0;
-            // # Safety
-            // async_call 是自己发起的 CreateLobby 句柄; 结果结构按 SDK 布局写入.
-            let ok = unsafe {
-                (self.api.manual_dispatch_get_result)(
-                    self.pipe,
-                    async_call,
-                    (&mut result as *mut LobbyCreated).cast(),
-                    LOBBY_CREATED_SIZE as i32,
-                    CALLBACK_LOBBY_CREATED,
-                    &mut io_failure,
-                )
-            };
-            if request.retry(Instant::now(), ok, io_failure, result.result) {
-                self.phase = RoomPhase::Reconnecting;
-                return;
+        match self.requests.take_room(async_call) {
+            Some((PendingRoom::Create(request), kind)) => {
+                self.finish_create(async_call, request, kind)
             }
-            if ok != 0 && io_failure == 0 && result.result == 1 && result.lobby_id != 0 {
-                self.pending_create = None;
-                self.enter_room(result.lobby_id, true);
-            } else {
-                let reason = if ok != 0 && io_failure == 0 && result.result == NO_CONNECTION {
-                    request.offline_error()
-                } else {
-                    format!(
-                        "Steam 建房失败 (result={} io_failure={io_failure})",
-                        result.result
-                    )
-                };
-                self.reset_room_failed(&reason);
+            Some((PendingRoom::Join { lobby_id, .. }, kind)) => {
+                self.finish_join(async_call, lobby_id, kind)
             }
-            return;
-        }
-        if self.pending_join == Some(async_call) {
-            let mut enter = LobbyEnter::default();
-            let mut io_failure: u8 = 0;
-            // # Safety
-            // async_call 是自己发起的 JoinLobby 句柄; 结果结构按 SDK 布局写入.
-            let ok = unsafe {
-                (self.api.manual_dispatch_get_result)(
-                    self.pipe,
-                    async_call,
-                    (&mut enter as *mut LobbyEnter).cast(),
-                    LOBBY_ENTER_SIZE as i32,
-                    CALLBACK_LOBBY_ENTER,
-                    &mut io_failure,
-                )
-            };
-            self.pending_join = None;
-            if ok != 0 && io_failure == 0 && enter.chat_room_enter_response == 1 {
-                self.on_lobby_enter_callback(enter.lobby_id, enter.chat_room_enter_response);
-            } else {
-                self.stop_vpn();
-                self.phase = RoomPhase::Failed;
-                self.last_error = format!(
-                    "加入大厅失败: response={} io_failure={}",
-                    enter.chat_room_enter_response, io_failure
-                );
-            }
-            return;
-        }
-        if self.pending_lobby_list == Some(async_call) {
-            let mut result = LobbyMatchList::default();
-            let mut io_failure: u8 = 0;
-            // # Safety
-            // async_call 是自己发起的 RequestLobbyList 句柄; 结果结构按 SDK 布局写入.
-            let ok = unsafe {
-                (self.api.manual_dispatch_get_result)(
-                    self.pipe,
-                    async_call,
-                    (&mut result as *mut LobbyMatchList).cast(),
-                    LOBBY_MATCH_LIST_SIZE as i32,
-                    CALLBACK_LOBBY_MATCH_LIST,
-                    &mut io_failure,
-                )
-            };
-            self.pending_lobby_list = None;
-            self.searching = false;
-            if ok == 0 || io_failure != 0 {
-                self.last_error = format!("搜索房间失败: ok={ok} io_failure={io_failure}");
-                return;
-            }
-            let count = result.lobbies_matching.min(200);
-            self.last_lobby_matches = result.lobbies_matching;
-            let mut ids = Vec::with_capacity(count as usize);
-            for index in 0..count as i32 {
-                // # Safety
-                // matchmaking 接口有效; index 在结果数量范围内.
-                let lobby = unsafe { (self.api.get_lobby_by_index)(self.matchmaking_ptr(), index) };
-                if lobby != 0 {
-                    // # Safety
-                    // matchmaking 接口有效.
-                    unsafe { (self.api.request_lobby_data)(self.matchmaking_ptr(), lobby) };
-                    ids.push(lobby);
+            None => {
+                if self
+                    .requests
+                    .search
+                    .as_ref()
+                    .is_some_and(|s| s.id == async_call)
+                {
+                    self.requests.search = None;
+                    self.finish_search(async_call);
                 }
             }
-            self.lobby_ids = ids;
         }
     }
 
-    fn on_lobby_enter_callback(&mut self, lobby_id: u64, response: u32) {
-        if lobby_id == 0 || response != 1 {
-            self.stop_vpn();
-            self.phase = RoomPhase::Failed;
-            self.last_error = format!("进入大厅失败: response={response}");
-            return;
-        }
-        if self.lobby_id == lobby_id && self.phase == RoomPhase::Joined {
-            return;
-        }
+    fn finish_create(&mut self, async_call: u64, mut request: PendingCreate, kind: ReplyKind) {
+        let mut result = LobbyCreated::default();
+        let mut io_failure: u8 = 0;
         // # Safety
-        // matchmaking 接口有效.
-        let owner = unsafe { (self.api.get_lobby_owner)(self.matchmaking_ptr(), lobby_id) };
-        let as_host = owner == 0 || owner == self.steam_id;
-        self.enter_room(lobby_id, as_host);
+        // async_call 是自己发起的 CreateLobby 句柄; 结果结构按 SDK 布局写入.
+        let ok = unsafe {
+            (self.api.manual_dispatch_get_result)(
+                self.pipe,
+                async_call,
+                (&mut result as *mut LobbyCreated).cast(),
+                LOBBY_CREATED_SIZE as i32,
+                CALLBACK_LOBBY_CREATED,
+                &mut io_failure,
+            )
+        };
+        let success = ok != 0 && io_failure == 0 && result.result == 1 && result.lobby_id != 0;
+        if kind == ReplyKind::Retired {
+            if success {
+                self.leave_late_lobby(result.lobby_id);
+            }
+        } else if success {
+            self.enter_room(result.lobby_id, true);
+        } else if request.retry(Instant::now(), ok, io_failure, result.result) {
+            self.requests.room = Some(PendingRoom::Create(request));
+            self.phase = RoomPhase::Reconnecting;
+        } else {
+            let reason = if ok != 0 && io_failure == 0 && result.result == NO_CONNECTION {
+                request.offline_error()
+            } else {
+                format!(
+                    "Steam 建房失败 (result={} io_failure={io_failure})",
+                    result.result
+                )
+            };
+            self.reset_room_failed(&reason);
+        }
+    }
+
+    fn finish_join(&mut self, async_call: u64, lobby_id: u64, kind: ReplyKind) {
+        let mut enter = LobbyEnter::default();
+        let mut io_failure: u8 = 0;
+        // # Safety
+        // async_call 是自己发起的 JoinLobby 句柄; 结果结构按 SDK 布局写入.
+        let ok = unsafe {
+            (self.api.manual_dispatch_get_result)(
+                self.pipe,
+                async_call,
+                (&mut enter as *mut LobbyEnter).cast(),
+                LOBBY_ENTER_SIZE as i32,
+                CALLBACK_LOBBY_ENTER,
+                &mut io_failure,
+            )
+        };
+        let success = ok != 0 && io_failure == 0 && enter.chat_room_enter_response == 1;
+        if success && (kind == ReplyKind::Retired || enter.lobby_id != lobby_id) {
+            self.leave_late_lobby(enter.lobby_id);
+        }
+        if kind == ReplyKind::Retired {
+            return;
+        }
+        if !success {
+            self.reset_room_failed(&format!(
+                "加入大厅失败: response={} io_failure={io_failure}",
+                enter.chat_room_enter_response
+            ));
+        } else if enter.lobby_id != lobby_id {
+            self.reset_room_failed("加入大厅失败, 返回的房间号与请求不符");
+        } else {
+            self.requests.confirm_join();
+            self.enter_room(lobby_id, false);
+        }
+    }
+
+    fn leave_late_lobby(&mut self, lobby_id: u64) {
+        if self.requests.should_leave_late(lobby_id, self.lobby_id) {
+            // # Safety
+            // 仅退出本运行时已取消且回调确认成功的大厅.
+            unsafe { (self.api.leave_lobby)(self.matchmaking_ptr(), lobby_id) };
+        }
+    }
+
+    fn can_report_search_error(&self) -> bool {
+        self.lobby_id == 0 && self.requests.room.is_none() && self.last_error.is_empty()
+    }
+
+    fn finish_search(&mut self, async_call: u64) {
+        let mut result = LobbyMatchList::default();
+        let mut io_failure: u8 = 0;
+        // # Safety
+        // async_call 是自己发起的 RequestLobbyList 句柄; 结果结构按 SDK 布局写入.
+        let ok = unsafe {
+            (self.api.manual_dispatch_get_result)(
+                self.pipe,
+                async_call,
+                (&mut result as *mut LobbyMatchList).cast(),
+                LOBBY_MATCH_LIST_SIZE as i32,
+                CALLBACK_LOBBY_MATCH_LIST,
+                &mut io_failure,
+            )
+        };
+        if ok == 0 || io_failure != 0 {
+            if self.can_report_search_error() {
+                self.last_error = format!("搜索房间失败: ok={ok} io_failure={io_failure}");
+            }
+            return;
+        }
+        let count = result.lobbies_matching.min(LOBBY_LIST_MAX as u32);
+        self.last_lobby_matches = result.lobbies_matching;
+        // 搜索和资料更新回调负责刷新缓存, 快照轮询不再逐条查询 Steam.
+        let mut lobbies = Vec::with_capacity(count as usize);
+        for index in 0..count as i32 {
+            // # Safety
+            // matchmaking 接口有效; index 在结果数量范围内.
+            let lobby = unsafe { (self.api.get_lobby_by_index)(self.matchmaking_ptr(), index) };
+            if lobby != 0 {
+                // # Safety
+                // matchmaking 接口有效.
+                unsafe { (self.api.request_lobby_data)(self.matchmaking_ptr(), lobby) };
+                lobbies.push(self.lobby_info(lobby));
+            }
+        }
+        self.lobbies = lobbies;
     }
 
     fn on_chat_msg(&mut self, lobby_id: u64, chat_id: u32) {
@@ -2361,7 +2336,7 @@ impl ConnectRuntime {
     }
 
     fn on_local_accepted(&mut self, stream: TcpStream) {
-        match self.role {
+        match self.tunnel.role() {
             Some(TunnelRole::Host) => {
                 let addr = SocketAddr::from((LOOPBACK, self.config.local_port));
                 if let Ok(target) = TcpStream::connect_timeout(&addr, TARGET_CONNECT_TIMEOUT) {
@@ -2460,22 +2435,24 @@ impl ConnectRuntime {
     }
 
     fn handle_p2p_message(&mut self, sender: u64, data: &[u8], now_ms: u64) {
-        if data.is_empty() || sender == 0 || sender == self.steam_id {
+        if data.is_empty() || self.lobby_id == 0 {
             return;
         }
+        let Some(member) = room_peer(&self.members, self.steam_id, sender) else {
+            return;
+        };
         if self.effective_mode == "tun" {
-            if self.lobby_id == 0 || !self.vpn.is_started() {
+            if !self.vpn.is_started() {
                 return;
             }
-            let name = display_name(&self.api.persona_for(sender), sender);
-            let actions = self.vpn.on_message(sender, &name, data, now_ms);
+            let actions = self.vpn.on_message(sender, &member.name, data, now_ms);
             self.apply_vpn_actions(actions);
             return;
         }
         let Ok(frame) = decode_frame(data) else {
             return;
         };
-        match self.role {
+        match self.tunnel.role() {
             Some(TunnelRole::Host) => match self.peer_of.get(&frame.id) {
                 Some(peer) if *peer != sender => return,
                 Some(_) => {}
@@ -2490,16 +2467,21 @@ impl ConnectRuntime {
             }
             None => return,
         }
-        let actions = self.tunnel.on_remote_bytes(data, now_ms);
+        let id = frame.id;
+        let actions = self.tunnel.on_remote_frame(frame, now_ms);
         self.apply_tunnel_actions(actions, now_ms);
+        // 目标连接同步建立. 失败或关闭后, 先把断开帧发给原成员再释放归属.
+        if self.is_host && !self.tunnel.is_target(&id) {
+            self.peer_of.remove(&id);
+        }
     }
 
     fn apply_tunnel_actions(&mut self, initial: Vec<TunnelAction>, now_ms: u64) {
-        let mut queue: VecDeque<TunnelAction> = initial.into_iter().collect();
+        let mut queue = VecDeque::from(initial);
         while let Some(action) = queue.pop_front() {
             match action {
                 TunnelAction::SendFrame(frame) => {
-                    let dest = match self.role {
+                    let dest = match self.tunnel.role() {
                         Some(TunnelRole::Client) => self.host_steam_id,
                         Some(TunnelRole::Host) => decode_frame(&frame)
                             .ok()
@@ -2516,20 +2498,16 @@ impl ConnectRuntime {
                     match TcpStream::connect_timeout(&addr, TARGET_CONNECT_TIMEOUT) {
                         Ok(stream) => {
                             self.target_streams.insert(id, StreamSlot::new(stream));
-                            for next in self.tunnel.on_target_connected(id) {
-                                queue.push_back(next);
-                            }
+                            queue.extend(self.tunnel.on_target_connected(id));
                         }
                         Err(_) => {
-                            for next in self.tunnel.on_target_connect_failed(id, now_ms) {
-                                queue.push_back(next);
-                            }
+                            queue.extend(self.tunnel.on_target_connect_failed(id, now_ms));
                         }
                     }
                 }
                 TunnelAction::DeliverLocal { id, data } => {
                     let failed = {
-                        let map = if self.role == Some(TunnelRole::Host) {
+                        let map = if self.tunnel.role() == Some(TunnelRole::Host) {
                             &mut self.target_streams
                         } else {
                             &mut self.local_streams
@@ -2540,16 +2518,12 @@ impl ConnectRuntime {
                         }
                     };
                     if failed {
-                        if self.role == Some(TunnelRole::Host) {
+                        if self.tunnel.role() == Some(TunnelRole::Host) {
                             self.target_streams.remove(&id);
-                            for next in self.tunnel.on_target_closed(id) {
-                                queue.push_back(next);
-                            }
+                            queue.extend(self.tunnel.on_target_closed(id));
                         } else {
                             self.local_streams.remove(&id);
-                            for next in self.tunnel.on_local_closed(id) {
-                                queue.push_back(next);
-                            }
+                            queue.extend(self.tunnel.on_local_closed(id));
                         }
                     }
                 }
@@ -2567,7 +2541,7 @@ impl ConnectRuntime {
     fn pump_streams(&mut self, now_ms: u64) {
         let mut buf = [0u8; LOCAL_READ_BYTES];
 
-        if self.role == Some(TunnelRole::Client) {
+        if self.tunnel.role() == Some(TunnelRole::Client) {
             let ids: Vec<ConnectionId> = self.local_streams.keys().copied().collect();
             for id in ids {
                 let mut actions = Vec::new();
@@ -2598,7 +2572,7 @@ impl ConnectRuntime {
             }
         }
 
-        if self.role == Some(TunnelRole::Host) {
+        if self.tunnel.role() == Some(TunnelRole::Host) {
             let ids: Vec<ConnectionId> = self.target_streams.keys().copied().collect();
             for id in ids {
                 let mut actions = Vec::new();
@@ -2633,19 +2607,38 @@ impl ConnectRuntime {
             }
         }
 
-        if !self.pipes.is_empty() {
-            let ids: Vec<u64> = self.pipes.keys().copied().collect();
-            for id in ids {
-                let mut broken = false;
-                if let Some(pipe) = self.pipes.get_mut(&id) {
-                    broken = !pump_pipe(pipe, &mut buf);
-                }
-                if broken {
-                    self.pipes.remove(&id);
-                }
-            }
-        }
+        self.pipes.retain(|_, pipe| pump_pipe(pipe, &mut buf));
     }
+}
+
+fn room_peer(members: &[ConnectMemberInfo], local: u64, sender: u64) -> Option<&ConnectMemberInfo> {
+    if sender == 0 || sender == local {
+        return None;
+    }
+    members.iter().find(|member| member.steam_id == sender)
+}
+
+fn validate_tcp_ports(config: &ConnectConfig) -> Result<(), String> {
+    if config.bind_port == 0 || config.local_port == 0 {
+        return Err("TCP 端口必须在 1 到 65535 之间".into());
+    }
+    if config.bind_port == config.local_port {
+        return Err("房间端口和房主游戏端口不能相同".into());
+    }
+    Ok(())
+}
+
+fn room_listener(mode: &str, config: &ConnectConfig) -> Result<Option<TcpListener>, String> {
+    if mode != "tcp" {
+        return Ok(None);
+    }
+    validate_tcp_ports(config)?;
+    let addr = SocketAddr::from((LOOPBACK, config.bind_port));
+    let listener = TcpListener::bind(addr).map_err(|err| format!("监听 {addr} 失败: {err}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| format!("设置非阻塞监听失败: {err}"))?;
+    Ok(Some(listener))
 }
 
 fn pump_pipe(pipe: &mut LocalPipe, buf: &mut [u8]) -> bool {
@@ -2715,26 +2708,10 @@ fn stop_connect() {
     }
     if let Ok(mut guard) = CONNECT_RUNTIME.lock() {
         if let Some(mut rt) = guard.take() {
-            if rt.lobby_id != 0 {
-                // # Safety
-                // matchmaking 指针在运行时生命周期内有效.
-                unsafe { (rt.api.leave_lobby)(rt.matchmaking_ptr(), rt.lobby_id) };
-            }
-            let peers: Vec<u64> = rt
-                .members
-                .iter()
-                .map(|m| m.steam_id)
-                .filter(|id| *id != rt.steam_id)
-                .collect();
-            for peer in peers {
-                rt.close_peer(peer);
-            }
-            rt.clear_tunnel();
-            rt.stop_vpn();
+            rt.reset_to_idle();
             // # Safety
             // 与 init 配对的关闭调用.
             unsafe { (rt.api.shutdown)() };
-            rt.lobby_id = 0;
         }
     }
     CONNECT_LOBBY_ID.store(0, Ordering::Release);
@@ -2746,46 +2723,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn create_waits_for_steam_then_retries_disconnected_result_only() {
-        let now = Instant::now();
-        let mut req = PendingCreate::new(now);
-        assert_eq!(req.poll(now, || false), Ok(false));
-        assert_eq!(req.attempts, 0);
-        assert_eq!(req.poll(now, || panic!("too early")), Ok(false));
-        let online = now + Duration::from_secs(1);
-        assert_eq!(req.poll(online, || true), Ok(true));
-        req.call = Some(42);
-        assert_eq!(
-            req.poll(online + CREATE_WAIT, || panic!("in flight")),
-            Ok(false)
-        );
-        for (ok, io, result) in [(1, 0, 1), (0, 0, 3), (1, 1, 3), (1, 0, 16), (1, 0, 25)] {
-            assert!(!req.retry(online, ok, io, result));
-            assert_eq!(req.call, Some(42));
-        }
-        assert!(req.retry(online, 1, 0, 3));
-        assert_eq!(req.poll(online, || true), Ok(false));
-        assert_eq!(req.poll(online + Duration::from_secs(2), || true), Ok(true));
-        assert_eq!(req.attempts, 2);
+    fn polling_reuses_unchanged_lists_even_when_other_fields_change() {
+        let mut view = ConnectView::default();
+        let members = [ConnectMemberInfo {
+            steam_id: 7,
+            name: "甲".into(),
+        }];
+        let lobbies = [ConnectLobbyInfo {
+            id: 42,
+            name: "测试房".into(),
+            ..Default::default()
+        }];
+        let mut chat = [ConnectChatEntry {
+            text: "早上好".into(),
+            ..Default::default()
+        }];
+        let poll = |view: &mut ConnectView, searching, chat: &[ConnectChatEntry]| {
+            let next = ConnectView {
+                searching,
+                ..Default::default()
+            };
+            update_view(view, next, &members, &lobbies, chat)
+        };
+        assert!(poll(&mut view, false, &chat));
+        let name = view.lobbies[0].name.as_ptr();
+        assert!(!poll(&mut view, false, &chat));
+        assert!(poll(&mut view, true, &chat));
+        chat[0].text = "晚安".into();
+        assert!(poll(&mut view, true, &chat));
+        assert_eq!(view.chat, chat);
+        assert_eq!(view.members, members);
+        assert_eq!(view.lobbies[0].name.as_ptr(), name);
+        assert!(!poll(&mut view, true, &chat));
+        assert!(poll(&mut view, true, &[]));
+        assert!(view.chat.is_empty());
     }
 
     #[test]
-    fn create_stops_after_budget_or_attempt_limit() {
-        let now = Instant::now();
-        let mut req = PendingCreate::new(now);
-        assert!(req
-            .poll(now + CREATE_WAIT, || true)
+    fn only_current_remote_members_are_room_peers() {
+        let mut members = vec![
+            ConnectMemberInfo {
+                steam_id: 1,
+                name: "local".into(),
+            },
+            ConnectMemberInfo {
+                steam_id: 2,
+                name: "guest".into(),
+            },
+        ];
+        assert_eq!(room_peer(&members, 1, 2).unwrap().name, "guest");
+        assert!(room_peer(&members, 1, 1).is_none());
+        members.pop();
+        assert!(room_peer(&members, 1, 2).is_none());
+    }
+
+    #[test]
+    fn listener_follows_room_mode_even_if_preference_is_tun() {
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let config = ConnectConfig {
+            mode: "tun".into(),
+            bind_port: addr.port(),
+            local_port: 1,
+            ..Default::default()
+        };
+        assert!(room_listener("tun", &config).unwrap().is_none());
+        assert!(room_listener("tcp", &config).is_err());
+        drop(socket);
+        let listener = room_listener("tcp", &config).unwrap().unwrap();
+        assert_eq!(listener.local_addr().unwrap(), addr);
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn tcp_refuses_to_forward_to_its_own_listener() {
+        let config = ConnectConfig {
+            local_port: 8888,
+            ..Default::default()
+        };
+        assert!(room_listener("tcp", &config)
             .unwrap_err()
-            .contains("超时"));
-        let mut at = now;
-        let mut req = PendingCreate::new(now);
-        for attempt in 1..=CREATE_MAX_ATTEMPTS {
-            assert_eq!(req.poll(at, || true), Ok(true));
-            req.call = Some(u64::from(attempt));
-            assert_eq!(req.retry(at, 1, 0, 3), attempt < CREATE_MAX_ATTEMPTS);
-            at = req.next_check;
-        }
-        assert!(req.offline_error().contains("result=3"));
+            .contains("不能相同"));
+        assert!(room_listener("tun", &config).unwrap().is_none());
     }
 
     #[test]
