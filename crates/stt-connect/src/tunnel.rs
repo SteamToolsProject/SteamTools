@@ -151,15 +151,13 @@ impl TunnelCore {
         payload: &[u8],
         now_ms: u64,
     ) -> Vec<TunnelAction> {
-        let data = payload.to_vec();
         match self.role {
             Some(TunnelRole::Host) => {
-                if self.local.contains(&id) {
-                    // 房主自己的本地客户端用同一 id 回环.
-                    return vec![TunnelAction::DeliverLocal { id, data }];
-                }
-                if self.targets.contains(&id) {
-                    return vec![TunnelAction::DeliverLocal { id, data }];
+                if self.local.contains(&id) || self.targets.contains(&id) {
+                    return vec![TunnelAction::DeliverLocal {
+                        id,
+                        data: payload.to_vec(),
+                    }];
                 }
                 if let Some(t) = self.recent_fail.get(&id) {
                     if now_ms.saturating_sub(*t) < RECENT_FAIL_COOLDOWN_MS {
@@ -173,14 +171,17 @@ impl TunnelCore {
                 }
                 let queue = self.pending.entry(id).or_default();
                 if queue.len() < MAX_PENDING_FRAMES {
-                    queue.push_back(data);
+                    queue.push_back(payload.to_vec());
                 }
                 out
             }
             Some(TunnelRole::Client) => {
                 if self.local.contains(&id) {
                     self.missing.remove(&id);
-                    vec![TunnelAction::DeliverLocal { id, data }]
+                    vec![TunnelAction::DeliverLocal {
+                        id,
+                        data: payload.to_vec(),
+                    }]
                 } else if self.missing.insert(id) {
                     vec![TunnelAction::SendFrame(encode_disconnect(&id))]
                 } else {
@@ -191,15 +192,16 @@ impl TunnelCore {
         }
     }
 
-    fn on_remote_disconnect(&mut self, id: ConnectionId) -> Vec<TunnelAction> {
+    /// 收到断开帧或成员离房时, 同步清理该连接的所有状态.
+    pub fn on_remote_disconnect(&mut self, id: ConnectionId) -> Vec<TunnelAction> {
         let mut out = Vec::new();
         if self.local.remove(&id) {
             out.push(TunnelAction::CloseLocal { id });
         }
         if self.targets.remove(&id) {
-            self.pending.remove(&id);
             out.push(TunnelAction::CloseTarget { id });
         }
+        self.missing.remove(&id);
         self.pending.remove(&id);
         self.recent_fail.remove(&id);
         out

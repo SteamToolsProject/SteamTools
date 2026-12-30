@@ -2,8 +2,9 @@
 
 use crate::node_id::NodeId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RoomPhase {
+    #[default]
     Idle,
     Reconnecting,
     Creating,
@@ -11,6 +12,21 @@ pub enum RoomPhase {
     Joined,
     Leaving,
     Failed,
+}
+
+impl RoomPhase {
+    /// 辅助进程与面板共用同一组状态名.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Reconnecting => "reconnecting",
+            Self::Creating => "creating",
+            Self::Joining => "joining",
+            Self::Joined => "joined",
+            Self::Leaving => "leaving",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +43,7 @@ pub enum RoomEvent {
 
 #[derive(Debug, Default)]
 pub struct RoomState {
-    phase: Option<RoomPhase>,
+    phase: RoomPhase,
     lobby_id: u64,
     lobby_name: String,
     mode: String,
@@ -44,7 +60,7 @@ impl RoomState {
     }
 
     pub fn phase(&self) -> RoomPhase {
-        self.phase.unwrap_or(RoomPhase::Idle)
+        self.phase
     }
 
     pub fn lobby_id(&self) -> u64 {
@@ -76,7 +92,7 @@ impl RoomState {
     }
 
     pub fn set_phase(&mut self, phase: RoomPhase) {
-        self.phase = Some(phase);
+        self.phase = phase;
     }
 
     pub fn set_lobby(&mut self, lobby_id: u64, name: String, mode: String, host_id: u64) {
@@ -84,24 +100,34 @@ impl RoomState {
         self.lobby_name = name;
         self.mode = mode;
         self.host_id = host_id;
-        self.phase = Some(RoomPhase::Joined);
+        self.phase = RoomPhase::Joined;
         self.failure.clear();
         self.events.push(RoomEvent::LobbyJoined { lobby_id });
     }
 
-    pub fn leave(&mut self) {
-        let lobby = self.lobby_id;
-        self.phase = Some(RoomPhase::Leaving);
+    fn clear_lobby(&mut self) {
         self.members.clear();
         self.lobby_id = 0;
+        self.lobby_name.clear();
+        self.host_id = 0;
+        self.mode.clear();
         self.pinned.clear();
-        self.events.push(RoomEvent::LobbyLeft { lobby_id: lobby });
-        self.phase = Some(RoomPhase::Idle);
+    }
+
+    pub fn leave(&mut self) {
+        let lobby_id = self.lobby_id;
+        self.clear_lobby();
+        self.failure.clear();
+        self.phase = RoomPhase::Idle;
+        if lobby_id != 0 {
+            self.events.push(RoomEvent::LobbyLeft { lobby_id });
+        }
     }
 
     pub fn fail(&mut self, reason: impl Into<String>) {
+        self.clear_lobby();
         self.failure = reason.into();
-        self.phase = Some(RoomPhase::Failed);
+        self.phase = RoomPhase::Failed;
         self.events.push(RoomEvent::Failed {
             reason: self.failure.clone(),
         });
@@ -159,6 +185,26 @@ mod tests {
         room.leave();
         assert_eq!(room.phase(), RoomPhase::Idle);
         assert!(room.members().is_empty());
+    }
+
+    #[test]
+    fn failed_room_drops_members_and_leaving_clears_the_error() {
+        let mut room = RoomState::new();
+        room.set_lobby(42, "room".into(), "tun".into(), 7);
+        room.set_pinned("note");
+        room.upsert_member(7, "host".into());
+        room.fail("offline");
+        assert_eq!(room.phase(), RoomPhase::Failed);
+        assert_eq!(room.failure(), "offline");
+        assert_eq!((room.lobby_id(), room.host_id()), (0, 0));
+        assert!(room.lobby_name().is_empty() && room.mode().is_empty());
+        assert!(room.pinned().is_empty() && room.members().is_empty());
+        room.leave();
+        assert!(room.failure().is_empty());
+        assert!(matches!(
+            room.take_events().last(),
+            Some(RoomEvent::Failed { .. })
+        ));
     }
 
     #[test]
