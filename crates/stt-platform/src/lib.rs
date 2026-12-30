@@ -5,11 +5,13 @@
 mod child_pipe;
 mod credential_store;
 mod dynamic_library;
+mod elevate;
 mod file_ops;
 mod hash;
 mod http;
 mod module;
 mod process;
+mod tun;
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -31,6 +33,7 @@ pub use credential_store::{
     CredentialError, CredentialStatus,
 };
 pub use dynamic_library::{DynamicLibrary, DynamicLibraryError};
+pub use elevate::{is_elevated, spawn_elevated, ElevateError, ElevatedProcess};
 pub use file_ops::replace_file_atomic;
 pub use hash::{sha256_bytes, sha256_file};
 pub use http::{
@@ -44,6 +47,9 @@ pub use module::{
 pub use process::{
     inject_library, process_arch, process_creation_time, process_env_var, process_image_path,
     process_modules, InjectError, ProcessArch, ProcessModuleInfo,
+};
+pub use tun::{
+    set_wintun_library_path, TunDevice, TunError, DEFAULT_ADAPTER_NAME, WINTUN_FILE_NAME,
 };
 
 pub const DATA_DIR_NAME: &str = "steamtools";
