@@ -64,6 +64,40 @@
 - 可选用户本机 Clash loopback 回退（本地候选失败最多回退一次）；`http_connect` 保留为自有中继可选出口
 - PAC 保存与回滚；**不装根证书、不 HTTPS MITM、不写 Hosts、不加载 WinDivert**；`egress = "disabled"` 时完全不动系统代理
 
+### 联机组网 `connect`（默认关）
+
+纯 Rust 实现的 Steam 网络联机组网（参考 connecttool-qt），公开大厅（AppID 480）建房 / 搜索 / 加入、成员列表、房间聊天、好友邀请回调。
+
+**两种模式**
+
+| 模式 | 原理 | 适用 | 状态 |
+| --- | --- | --- | --- |
+| TCP 转发 | 端口映射：本机监听 `127.0.0.1:bind_port`（默认 8888），经 Steam P2P 转到房主本机 `127.0.0.1:local_port`（默认 25565） | 能手动填「IP:端口」直连的 TCP 游戏/服务，如 Minecraft Java 版 | 可用 |
+| TUN 组网 | 每个成员通过 Wintun 虚拟网卡获得一个虚拟 IP（`10.x.x.x`），游戏里直接连虚拟 IP，支持 TCP/UDP 与局域网广播 | 需要虚拟局域网、依赖 UDP 或局域网搜索的游戏 | 已实现，联机助手按需申请管理员权限。两机实网待验证 |
+
+**TUN 组网怎么用**
+
+1. 双方正常启动 Steam，选择「TUN 组网」并开启联机工具。
+2. 「SteamTools 联机组网」会申请管理员权限来配置虚拟网卡、路由和防火墙规则。未签名版的 Windows 授权框可能显示 `SteamTools 联机组网.exe` 和「未知发布者」。请核对程序位于 Steam 安装目录的 `steamtools/connect/` 下。取消后可切换到 TCP 转发。
+3. 房主：点「创建房间」，把房间号发给朋友；朋友输入房间号加入，或「刷新列表」加入。
+4. 等几秒，两边面板上各自出现虚拟 IP（`10.x.x.x`）与对方的路由。
+5. 进入游戏，联机地址直接填对方的虚拟 IP（支持 TCP 和 UDP，以及局域网广播发现）。
+
+**TCP 转发怎么用**
+
+1. 两端都运行 Steam 与 SteamTools，并开启「联机」开关（`[tools.enabled] connect = true`）。
+2. 房主：先在游戏里开好本地房间/服务端，确认它监听的端口（例如 Minecraft 服务端默认 25565）；不是 25565 就在面板把「转发端口」改成实际端口。
+3. 房主点击「创建房间」，把房间号发给朋友。如果开启了「显示在公开列表」，朋友也可以点击「刷新列表」找到房间。
+4. 朋友：进入游戏，服务器地址填 `127.0.0.1:8888`（面板上的「房间端口」），流量经 Steam 转发到房主的 `127.0.0.1:25565`。
+5. 房主：自己也进同一个游戏，服务器地址同样填 `127.0.0.1:8888`（本机直连目标服务，不经 Steam）。
+
+- 入口：配置面板「工具」页开关、侧栏「联机」页（内含模式说明与步骤）、Steam 顶部导航「SteamTools」旁的「联机」入口
+- TCP 模式只转发 TCP，不支持 UDP 与局域网广播自动发现；这类游戏请用 TUN 组网
+- TUN 模式依赖随包分发的 `steamtools/connect/wintun.dll`（Wintun 0.14.1）与 `steamtools/connect/steam_api64.dll`；联机运行时由 `steamtools/connect/SteamTools 联机组网.exe` 在独立子进程里调用 Steamworks API（Steam 客户端进程内无法创建 IPC pipe）
+- TUN 模式会创建名为 `SteamVPN` 的虚拟网卡并配置 `10.0.0.0/8` 网段地址/路由；退出房间或关闭工具时自动清理
+- 关闭「显示在公开列表」只会从 SteamTools 的搜索结果中隐藏房间。知道房间号的人仍可申请加入，工具不会检查好友关系。
+- 公开大厅使用测试 AppID 480，存在账号风控/封禁风险，请只用小号研究
+
 ### 在线修复 `-onlinefix`
 
 - 游戏启动参数带 `-onlinefix` 时，将其按 480 启动以匹配 P2P 证书，并把 CGameID / 游戏名称 / 所有权票请求映射回真实 AppID
@@ -151,7 +185,7 @@
 
 ## 配置（可选）
 
-`steamtools.toml` 放在 Steam 根目录（与 `steam.exe` 同级）。不创建则使用内置默认（`catalog_add` / `library_ux` / `config_ui` / `download_kit` / `lua_drop` 默认开，`store_accel`、`inject`、`family_share` 默认关；`cloud` 默认开，`mode = "steam760"`）。文件被监视，改动热生效：
+`steamtools.toml` 放在 Steam 根目录（与 `steam.exe` 同级）。不创建则使用内置默认（`catalog_add` / `library_ux` / `config_ui` / `download_kit` / `lua_drop` 默认开，`store_accel`、`inject`、`family_share`、`connect` 默认关；`cloud` 默认开，`mode = "steam760"`）。文件被监视，改动热生效：
 
 ```toml
 [tools.enabled]
@@ -161,6 +195,7 @@ config_ui = true          # 配置页
 download_kit = true       # 下载清单（默认开）
 store_accel = false       # 商店加速（默认关）
 lua_drop = true           # 拖放导入（默认开）
+connect = false           # 联机组网（默认关）
 
 [catalog]
 mode = "community"        # 默认: community; disabled / custom_http / lua / community / mock
@@ -205,6 +240,13 @@ enabled = false           # 对已识别的游戏进程注入 DLL (每进程一�
 library_x64 = ""          # 绝对路径或相对 Steam 根目录
 library_x86 = ""
 
+[connect]
+mode = "tcp"              # tcp 或 tun (TUN 模式由联机助手申请管理员权限)
+bind_port = 8888          # 房间端口: 游戏里连 127.0.0.1:这个 (仅 127.0.0.1; 仅 TCP 模式)
+local_port = 25565        # 转发端口: 房主电脑上的游戏/服务端口 (127.0.0.1; 仅 TCP 模式)
+room_name = "ConnectTool 房间"
+publish = true            # 是否显示在 SteamTools 的公开列表中, 不控制加入权限
+
 [update]
 enabled = true            # 启动时自动检查更新（默认开）
 channel = "stable"        # 目前只有 stable
@@ -232,6 +274,11 @@ Lua 常用指令：
 | `stbase.dll` | `target\release\stbase.dll`（`stt-host` cdylib 输出名） |
 | `dwmapi.dll` | `target\release\dwmapi.dll`（`stt-loader-dwmapi`） |
 | `xinput1_4.dll` | `target\release\xinput1_4.dll`（`stt-loader-xinput`） |
+| `SteamTools 联机组网.exe` | `target\release\stt-connect-helper.exe` 经打包脚本生成 |
+
+**联机助手的可选代码签名**
+
+部署和打包脚本在复制联机助手时调用 `tools/prepare-connect-helper.ps1`。如需签名，将环境变量 `STT_CONNECT_SIGN_THUMBPRINT` 设为当前用户「个人」证书库中受信任代码签名证书的 40 位指纹。脚本使用 Windows SDK SignTool 把「SteamTools 联机组网」写入 Authenticode 程序名称，签名或验证失败会停止打包。未配置时沿用未签名构建，实际弹窗由 Windows 决定。GitHub 托管构建机默认没有该证书。
 
 配置面板 bundle 单独构建（已提交产物，普通 `cargo build` 不调用 Node）：
 
@@ -284,6 +331,7 @@ dwmapi.dll / xinput1_4.dll        # 纯 Rust 加载器 → LoadLibrary(stbase.dl
 - [OpenSteamTool](https://github.com/OpenSteam001/OpenSteamTool) 与 [huanyuejue/OpenSteamTool](https://github.com/huanyuejue/OpenSteamTool)（GPL-3.0）— 能力划分与 Lua 配置生态参考，元数据、Cloud 重定向、注入、ticket、成就统计、好友播报 / 家庭共享、Legacy CD Key 等模块的协议与行为对照；本项目同采用 GPL-3.0-or-later，与上游许可证兼容，相关实现以 Rust 重写
 - [Steamcommunity 302](https://www.dogfight360.com/blog/18682/) — 商店及社区解锁思路
 - [CloudRedirect](https://github.com/huanyuejue/CloudRedirect)（MIT）— Steam 760 云存档改写的协议行为对照（760 命名空间、请求与响应改写），以 Rust 重写
+- [connecttool-qt](https://github.com/moeleak/connecttool-qt)（MIT）— 联机组网的协议与行为参考，以 Rust 重写；发行包附带 Valve Steamworks SDK redistributable 的 `steam_api64.dll`（仅用于公开测试 AppID 480 初始化）与 WireGuard 官方预编译的 `wintun.dll` 0.14.1（SHA-256 `E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE`，未修改，按其 prebuilt binaries 许可随软件分发）
 - [Feather Icons](https://feathericons.com/)（MIT）— logo 入库图标基础
 - 社区清单数据源（ManifestAutoUpdate、ManifestHub 等）— 仅作为公开数据源 URL 使用，未复制其代码
 - OpenList（AGPL-3.0）— 云存档同步仅参考其公开驱动流程，未复制其源码
