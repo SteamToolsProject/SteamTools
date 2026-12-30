@@ -195,12 +195,20 @@ const PROBE_JS: &str = r#"(function(){var h=String(location.href||"");var p=Stri
 
 /// 一次轮询: 找商店页并取回 pending.
 pub fn poll_store_pipe(session: &mut CdpPipeSession, inject_js: &str) -> StoreCdpPoll {
+    poll_store_with_targets(session, inject_js).0
+}
+
+// 同一轮里商店和面板共用页面列表. 右键弹出的新菜单仍然单独刷新.
+fn poll_store_with_targets(
+    session: &mut CdpPipeSession,
+    inject_js: &str,
+) -> (StoreCdpPoll, Vec<PipeTarget>) {
     let mut out = StoreCdpPoll::default();
     let targets = match session.targets() {
         Ok(t) => t,
         Err(e) => {
             out.notes.push(format!("cdp_list_err={e}"));
-            return out;
+            return (out, Vec::new());
         }
     };
     // 能应答 Target.getTargets 就说明通道是活的.
@@ -264,7 +272,7 @@ pub fn poll_store_pipe(session: &mut CdpPipeSession, inject_js: &str) -> StoreCd
             samples.join(" | ")
         ));
     }
-    out
+    (out, targets)
 }
 
 /// 区分不是 app 页和出错, 前者是常态.
@@ -364,19 +372,17 @@ impl EvalTarget for PipeEval<'_> {
 }
 
 /// 配置页一轮 (管道通道).
-pub(crate) fn poll_panel_pipe(
+fn poll_panel_pipe(
     session: &mut CdpPipeSession,
+    targets: &mut [PipeTarget],
     bridge: &mut dyn PanelBridge,
     state: &mut PanelState,
     enabled: bool,
     on_log: &mut dyn FnMut(String),
 ) {
-    // 列不出来说明这轮通道不通; 商店那条路已经在报了.
-    let Ok(targets) = session.targets() else {
-        return;
-    };
     state.begin_round();
-    for t in &targets {
+    state.owner_last(targets, |t| &t.target_id);
+    for t in targets.iter() {
         if t.kind != "page" && t.kind != "iframe" {
             continue;
         }
@@ -412,7 +418,7 @@ pub(crate) fn poll_panel_pipe(
     } else {
         None
     };
-    let menu_targets = refreshed.as_deref().unwrap_or(&targets);
+    let menu_targets = refreshed.as_deref().unwrap_or(targets);
     poll_library_menu_pipe(session, menu_targets, bridge, state, on_log);
 }
 
@@ -624,7 +630,7 @@ pub fn run_store_pipe_loop(
     let mut zero_logged = false;
     loop {
         let js = make_js();
-        let r = poll_store_pipe(&mut session, &js);
+        let (r, mut targets) = poll_store_with_targets(&mut session, &js);
         if r.cdp_up {
             dead_rounds = 0;
             if !announced || r.store_pages != last_pages || r.injected > 0 {
@@ -658,7 +664,14 @@ pub fn run_store_pipe_loop(
                 let on = p.enabled();
                 if panel_state.should_run(on) {
                     let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        poll_panel_pipe(&mut session, &mut **p, &mut panel_state, on, on_log);
+                        poll_panel_pipe(
+                            &mut session,
+                            &mut targets,
+                            &mut **p,
+                            &mut panel_state,
+                            on,
+                            on_log,
+                        );
                     }));
                     if ok.is_err() {
                         on_log("config_ui=poll_panic (bridge kept alive)".into());

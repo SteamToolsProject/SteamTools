@@ -1008,10 +1008,11 @@ pub(crate) fn poll_panel_cdp(
     on_log: &mut dyn FnMut(String),
 ) {
     // 列不出来说明通道这轮不通; 商店那条路已经在报了, 这里不重复刷.
-    let Ok(targets) = list_page_targets(host_port) else {
+    let Ok(mut targets) = list_page_targets(host_port) else {
         return;
     };
     state.begin_round();
+    state.owner_last(&mut targets, |t| &t.key);
     let mut opened = false;
     let mut asked = false;
     for t in &targets {

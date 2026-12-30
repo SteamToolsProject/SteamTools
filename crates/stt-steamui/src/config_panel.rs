@@ -18,161 +18,7 @@ fn surface_side(v: &Value, key: &str) -> f64 {
 }
 
 /// 每轮短脚本: 补挂入口, 取意图, 报状态.
-pub const NAV_TICK_JS: &str = r##"
-(function(){
-  var d=document,b=d.body;
-  var out={s:"empty",want:false,has:false,q:[],menu_app:0};
-  // 状态先报完再谈别的: 空文档也要报出尺寸与可见性, 否则宿主挑不出该画在哪个视图.
-  var q=window.__SteamToolsIntents||[];
-  window.__SteamToolsIntents=[];
-  out.q=q;
-  out.has=!!d.getElementById("stt-panel");
-  // want / closed 都是一次性事件, 读完就清 —— 面板开在哪个文档由宿主决定,
-  // 这个文档只负责报告"用户点了入口"和"用户关了面板".
-  out.want=!!window.__SteamToolsWant;
-  window.__SteamToolsWant=false;
-  out.want_page=window.__SteamToolsWantPage||"";
-  window.__SteamToolsWantPage="";
-  out.why=window.__SteamToolsWantWhy||"";
-  window.__SteamToolsWantWhy="";
-  out.closed=!!window.__SteamToolsClosed;
-  window.__SteamToolsClosed=false;
-  // 这个视图此刻是不是真的摆在用户面前 —— 宿主据此挑面板画在哪一个.
-  // 实测: 主窗口 visible 1137x740, 商店视图 visible 1136x598,
-  // 其余菜单/隐藏视图一律 hidden, SharedJSContext 虽然 visible 但只有 1x1.
-  out.vis=(d.visibilityState!=="hidden");
-  out.w=window.innerWidth; out.h=window.innerHeight;
-  out.menu=!!window.__SteamToolsMenuHandler;
-  var mc=window.__SteamToolsMenuContext;
-  if(mc&&mc.seq!==window.__SteamToolsMenuReported){
-    out.menu_app=Number(mc.app_id)||0;
-    out.menu_x=Number(mc.x);
-    out.menu_y=Number(mc.y);
-    window.__SteamToolsMenuReported=mc.seq;
-  }
-  if(!b||!b.children.length) return out;
-
-  function openFor(e,page){
-    try{e.preventDefault();e.stopPropagation();}catch(x){}
-    // 记下这一下是谁点的: 真实点击 isTrusted 为真, 脚本合成的为假.
-    try{
-      window.__SteamToolsWantWhy=(e&&e.type?e.type:"?")
-        +(e&&e.isTrusted?":user":":synthetic");
-    }catch(x2){}
-    window.__SteamToolsWantPage=page||"";
-    window.__SteamToolsWant=true;
-  }
-  function open(e){ openFor(e,""); }
-  // 顶部一行等高、文字都很短的兄弟节点 = 导航 tab 行.
-  // 不认类名也不认文案 (要考虑多语言); 允许夹着没文字的图标 (前进/后退箭头).
-  //
-  // 菜单栏 (Steam/查看/好友/游戏/帮助) 与标签行 (商店/库/社区/用户名) 长得一样,
-  // 光取文档顺序第一个会挂进菜单栏. 标签行的字明显更大、位置更靠下, 按这个打分.
-  // 设置弹窗里也有横排的短标签 (自动/小/中/大), 它们离顶边远, 只认贴顶那一行.
-  function findTabs(){
-    var els=d.querySelectorAll("div,nav,ul"),lim=Math.min(els.length,4000);
-    var best=null,bestScore=-1;
-    for(var i=0;i<lim;i++){
-      var e=els[i],r=e.getBoundingClientRect();
-      if(r.top>180||r.height<16||r.height>72||r.width<160) continue;
-      if(r.top>110) continue;
-      var kids=e.children;
-      if(kids.length<3||kids.length>10) continue;
-      var top=null,ok=true,n=0,h=0;
-      for(var j=0;j<kids.length;j++){
-        var kr=kids[j].getBoundingClientRect(),t=(kids[j].textContent||"").trim();
-        if(kr.width<1||kr.height<1) continue;
-        if(t.length>28){ok=false;break;}
-        if(kr.height<12){ok=false;break;}
-        if(top===null)top=kr.top; else if(Math.abs(kr.top-top)>8){ok=false;break;}
-        if(t){ n++; if(kr.height>h) h=kr.height; }
-      }
-      if(!ok||n<3) continue;
-      var score=h*4+r.top;
-      if(score>bestScore){ bestScore=score; best=e; }
-    }
-    return best;
-  }
-  // 克隆最后一个有文字的 tab (用户名), 紧挨着它排 —— 不要 margin-left:auto,
-  // 那会把入口顶到行尾, 离用户名老远.
-  function mountTab(tabs){
-    var src=null;
-    for(var i=tabs.children.length-1;i>=0;i--){
-      if((tabs.children[i].textContent||"").trim()){ src=tabs.children[i]; break; }
-    }
-    if(!src) return false;
-    var mine=src.cloneNode(false);
-    mine.className=String(src.className||"").split(/\s+/).filter(function(c){
-      return c && !/active|select|current|highlight/i.test(c);
-    }).join(" ");
-    if(mine.removeAttribute) mine.removeAttribute("id");
-    mine.textContent="SteamTools";
-    mine.setAttribute("data-stt-nav","1");
-    mine.style.cursor="pointer";
-    mine.addEventListener("click",open,true);
-    tabs.appendChild(mine);
-    var link=mine.cloneNode(false);
-    link.textContent="联机";
-    link.setAttribute("data-stt-nav","connect");
-    link.addEventListener("click",function(e){ openFor(e,"connect"); },true);
-    tabs.appendChild(link);
-    window.__SteamToolsNavRow=tabs;
-    return true;
-  }
-  function recon(){
-    var els=d.querySelectorAll("div,nav,ul"),a=[];
-    for(var i=0;i<els.length&&a.length<24;i++){
-      var e=els[i],r=e.getBoundingClientRect();
-      if(r.top>180||r.height<12||r.width<60) continue;
-      var kt=[];
-      for(var j=0;j<e.children.length&&j<6;j++){
-        var kr=e.children[j].getBoundingClientRect();
-        kt.push(((e.children[j].textContent||"").trim().slice(0,12)||"-")
-          +"@"+Math.round(kr.top)+"h"+Math.round(kr.height));
-      }
-      a.push(e.tagName+"."+String(e.className||"").slice(0,44)
-        +" kids="+e.children.length
-        +" box="+Math.round(r.left)+","+Math.round(r.top)+","+Math.round(r.width)+"x"+Math.round(r.height)
-        +" ["+kt.join(",")+"]");
-    }
-    return a.join(" | ");
-  }
-
-  // 入口只认用户名旁那两个真 tab: 同一文档多重复制时每类只留第一个.
-  // 导航行认不出来宁可没有入口, 不再挂右下角悬浮按钮 (多个窗口各挂一个就是无处不在的来源).
-  var mines=d.querySelectorAll("[data-stt-nav]");
-  var mine=null,link=null;
-  for(var k=0;k<mines.length;k++){
-    var kind=mines[k].getAttribute("data-stt-nav");
-    if(kind==="connect"){ if(link){ if(mines[k].remove) mines[k].remove(); } else link=mines[k]; }
-    else { if(mine){ if(mines[k].remove) mines[k].remove(); } else mine=mines[k]; }
-  }
-  if(!window.__SteamToolsMountEntry){
-    if(mine && mine.remove) mine.remove();
-    if(link && link.remove) link.remove();
-    out.s="guest";
-    return out;
-  }
-  if(mine && link){ out.s="already"; return out; }
-  if(mine && mine.remove) mine.remove();
-  if(link && link.remove) link.remove();
-  // 界面还没渲染完先等着, 别在空文档上找导航行.
-  if(d.getElementsByTagName("*").length<30){ out.s="sparse"; return out; }
-  var tabs=findTabs();
-  if(tabs && mountTab(tabs)){
-    out.s="nav";
-    return out;
-  }
-  // 找不到就只回报勘察样本, 不显示兜底入口; 界面稳定后再给一次样本供排查.
-  if(window.__SteamToolsRescan===undefined) window.__SteamToolsRescan=0;
-  window.__SteamToolsRescan++;
-  if(window.__SteamToolsRescan>=24 && window.__SteamToolsRecon!==2){
-    window.__SteamToolsRecon=2; out.recon=recon();
-  }
-  out.s="norow";
-  return out;
-})()
-"##;
+pub const NAV_TICK_JS: &str = include_str!("../ui/src/navigation.js");
 
 /// 记录库内任意 app 右键, 放行原菜单. 认 app 靠胶囊图 URL.
 pub const LIBRARY_MENU_JS: &str = r##"
@@ -407,8 +253,13 @@ pub const NAV_TEARDOWN_JS: &str = r##"
   var d=document,n=0,i;
   var e=d.querySelectorAll("[data-stt-nav]");
   for(i=0;i<e.length;i++){ if(e[i].remove){ e[i].remove(); n++; } }
+  if(typeof window.__SteamToolsClose==="function")window.__SteamToolsClose();
   var p=d.getElementById("stt-panel");
   if(p&&p.remove){ p.remove(); n++; }
+  window.__SteamToolsNavNodes=window.__SteamToolsNavRow=null;
+  window.__SteamToolsOpenLocal=window.__SteamToolsPanel=null;
+  window.__SteamToolsReadNav=null;
+  window.__SteamToolsLocalAllowed=window.__SteamToolsLocalOpen=false;
   window.__SteamToolsWant=false;
   window.__SteamToolsClosed=false;
   window.__SteamToolsClose=null;
@@ -474,14 +325,14 @@ pub struct PanelState {
     armed: bool,
     /// 面板是否显示, 全会话一份.
     open: bool,
-    /// 下一次创建面板时要落到的初始页.
-    start_page: String,
+    /// 由实际显示面板的视图消费, 点击入口的视图可能只负责导航.
+    pending_page: Option<&'static str>,
     /// 上一轮视图, 用来挑面板位置.
     views: Vec<ViewInfo>,
     /// 本轮正在收的, 一轮结束顶替 views.
     pending: Vec<ViewInfo>,
     /// 上次推的受管列表, 没变不重推.
-    last_managed: std::collections::HashMap<String, String>,
+    last_managed: std::collections::HashMap<String, Vec<u32>>,
     /// 最近一次受管 App 右键. 只在少数轮次内匹配新出现的菜单 target.
     pending_menu: Option<PendingLibraryMenu>,
     /// 已追加过操作的菜单 target, 继续从里面取回兜底动作.
@@ -521,6 +372,10 @@ impl PanelState {
     pub fn begin_round(&mut self) {
         if !self.pending.is_empty() {
             self.views = std::mem::take(&mut self.pending);
+            self.last_json
+                .retain(|id, _| self.views.iter().any(|v| &v.key == id));
+            self.last_managed
+                .retain(|id, _| self.views.iter().any(|v| &v.key == id));
         }
         self.pending.clear();
         if let Some(menu) = self.pending_menu.as_mut() {
@@ -551,6 +406,15 @@ impl PanelState {
             .find(|v| !v.shell && v.showing)
             .or_else(|| seen.iter().find(|v| v.shell && v.showing))
             .map(|v| v.key.as_str())
+    }
+
+    /// 先收其他视图里的请求, 再交给面板. 不依赖窗口枚举顺序.
+    pub(crate) fn owner_last<T>(&self, views: &mut [T], key: impl Fn(&T) -> &str) {
+        if let Some(owner) = self.owner() {
+            if let Some(i) = views.iter().position(|view| key(view) == owner) {
+                views[i..].rotate_left(1);
+            }
+        }
     }
 
     fn note_menu_context(&mut self, key: &str, app_id: u32, point: Option<(i32, i32)>) {
@@ -605,6 +469,8 @@ impl PanelState {
         if !enabled {
             self.pending_menu = None;
             self.active_menu = None;
+            self.pending_page = None;
+            self.open = false;
         }
         run
     }
@@ -649,6 +515,26 @@ fn panel_page_js(page: &str) -> String {
     )
 }
 
+// 同一文档复用导航逻辑. 刷新后原函数会消失, 当轮立即恢复.
+fn read_panel_tick(
+    target: &mut dyn EvalTarget,
+    known: bool,
+    mount: bool,
+    local: bool,
+) -> Result<PanelTick, String> {
+    let mut script =
+        format!("window.__SteamToolsLocalAllowed={local};window.__SteamToolsMountEntry={mount};");
+    if known {
+        let poll = format!("{script}typeof window.__SteamToolsReadNav==='function'?window.__SteamToolsReadNav():null");
+        let value = target.eval("nav_poll", &poll)?;
+        if value.is_object() {
+            return Ok(parse_panel_tick(&value));
+        }
+    }
+    script.push_str(NAV_TICK_JS);
+    Ok(parse_panel_tick(&target.eval("nav_tick", &script)?))
+}
+
 /// 一页一轮: 挂入口, 收意图, 开关面板, 推快照.
 pub(crate) fn panel_step(
     key: &str,
@@ -673,7 +559,12 @@ pub(crate) fn panel_step(
             asked_why: String::new(),
         });
     }
-    let tick = parse_panel_tick(&target.eval("nav_tick", &nav_tick_js(role.hosts_entry))?);
+    let local = role.hosts_entry && state.owner() == Some(key);
+    let known = state.views.iter().any(|v| v.key == key);
+    let tick = read_panel_tick(target, known, role.hosts_entry, local)?;
+    if tick.fresh {
+        state.forget(key);
+    }
     if let Some(app_id) = tick.menu_app_id {
         state.note_menu_context(key, app_id, tick.menu_point);
     }
@@ -701,32 +592,37 @@ pub(crate) fn panel_step(
     }
     // 右键菜单只装外壳, 受管列表没变不重推.
     if role.hosts_entry && tick.mounted() {
+        if tick.just_mounted() {
+            // 只预备渲染函数, 不提前读配置或创建隐藏面板. 失败仍按普通流程打开.
+            let prepare = format!(
+                "window.__SteamToolsOpenLocal??=function(page){{window.__SteamToolsStartPage=page;\n{}\n}};true",
+                panel_create_js("")
+            );
+            let _ = target.eval("panel_prepare", &prepare);
+        }
         if !tick.menu_armed {
             target.eval("library_menu_install", LIBRARY_MENU_JS)?;
         }
         {
-            let js = managed_apps_js(&bridge.managed_apps());
-            if state.last_managed.get(key) != Some(&js) {
-                target.eval("managed_apps_update", &js)?;
-                state.last_managed.insert(key.to_owned(), js);
+            let ids = bridge.managed_apps();
+            if !tick.menu_armed || state.last_managed.get(key) != Some(&ids) {
+                target.eval("managed_apps_update", &managed_apps_js(&ids))?;
+                state.last_managed.insert(key.to_owned(), ids);
             }
         }
     }
     let mut just_asked = false;
     if tick.want {
         just_asked = !state.open;
-        if state.open {
-            if let Some(page) = safe_panel_page(&tick.want_page) {
-                let _ = target.eval("panel_page", &panel_page_js(page));
-            }
-        } else {
-            state.start_page = safe_panel_page(&tick.want_page).unwrap_or("").to_owned();
+        state.pending_page = safe_panel_page(&tick.want_page);
+        if tick.fresh && tick.has && state.owner() == Some(key) {
+            state.pending_page = None;
         }
         state.open = true;
     }
     if tick.closed {
         state.open = false;
-        state.start_page.clear();
+        state.pending_page = None;
     }
     if tick.state == "empty" {
         // 文档还是空壳 (Steam 先建窗口再渲染), 下轮再来.
@@ -756,7 +652,7 @@ pub(crate) fn panel_step(
     }
 
     let owner = state.owner();
-    if owner.is_none() {
+    if owner.is_none() || (owner == Some(key) && !tick.showing) {
         // 全 hidden 多半是失焦, 别当成关闭.
         return Ok(PanelStepOutcome {
             asked_why: tick.why.clone(),
@@ -781,14 +677,30 @@ pub(crate) fn panel_step(
 
     let opened = !tick.has;
     if opened {
-        let start_page = std::mem::take(&mut state.start_page);
-        target.eval("panel_create", &panel_create_js(&start_page))?;
+        target.eval(
+            "panel_create",
+            &panel_create_js(state.pending_page.unwrap_or("")),
+        )?;
+        state.pending_page = None;
+    } else if let Some(page) = state.pending_page {
+        let result = target.eval("panel_page", &panel_page_js(page))?;
+        if result.as_str() != Some("ok") {
+            return Ok(PanelStepOutcome {
+                asked_why: tick.why.clone(),
+                tick,
+                opened: false,
+                asked: just_asked,
+            });
+        }
+        state.pending_page = None;
     }
     if let Some(json) = bridge.snapshot().as_ref().and_then(snapshot_json) {
         // 面板刚开或者内容真的变了才推, 否则 600ms 一轮白跑.
         if opened || state.last_json.get(key) != Some(&json) {
-            target.eval("panel_snapshot_update", &panel_update_js(&json))?;
-            state.last_json.insert(key.to_owned(), json);
+            let result = target.eval("panel_snapshot_update", &panel_update_js(&json))?;
+            if result.as_str() == Some("ok") {
+                state.last_json.insert(key.to_owned(), json);
+            }
         }
     }
     Ok(PanelStepOutcome {
@@ -822,6 +734,8 @@ pub struct PanelTick {
     pub menu_point: Option<(i32, i32)>,
     /// 面板已经在页面上.
     pub has: bool,
+    /// 入口刚在本地创建了空面板, 需要重新推送快照.
+    pub fresh: bool,
     pub intents: Vec<ConfigIntent>,
     /// 认不出来被丢掉的条数.
     pub dropped: usize,
@@ -879,6 +793,7 @@ pub fn parse_panel_tick(v: &Value) -> PanelTick {
             && surface_side(v, "w") >= MIN_SURFACE
             && surface_side(v, "h") >= MIN_SURFACE,
         has: v.get("has").and_then(Value::as_bool).unwrap_or(false),
+        fresh: v.get("fresh").and_then(Value::as_bool).unwrap_or(false),
         intents,
         dropped,
         recon: v
@@ -1169,6 +1084,85 @@ mod tests {
             FakePage::new(json!({"s":"already","want":true,"want_page":"connect","has":true}));
         panel_step("t1", &mut page, &mut host, &mut state, role(true, true)).unwrap();
         assert!(panel_acts(&page).contains(&"go"));
+    }
+
+    #[test]
+    fn connect_request_reaches_the_visible_panel_in_the_same_round() {
+        for mut keys in [["shell", "store"], ["store", "shell"]] {
+            let mut host = FakeHost::default();
+            let mut state = PanelState::default();
+            state.request_open();
+            state.note_view("shell", true, true);
+            state.note_view("store", false, true);
+            state.begin_round();
+            state.owner_last(&mut keys, |key| key);
+            for key in keys {
+                let shell = key == "shell";
+                let mut page = FakePage::new(json!({
+                    "s": if shell { "already" } else { "guest" },
+                    "has": !shell, "want": shell, "want_page": "connect"
+                }));
+                panel_step(key, &mut page, &mut host, &mut state, role(true, shell)).unwrap();
+                assert_eq!(page.seen.contains(&"go"), !shell);
+            }
+            assert_eq!(state.pending_page, None);
+        }
+    }
+
+    #[test]
+    fn local_open_does_not_recreate_the_panel_and_resends_an_unchanged_snapshot() {
+        let mut host = FakeHost::default();
+        let mut state = PanelState::default();
+        let mut entry = FakePage::new(json!({"s":"nav"}));
+        panel_step("t", &mut entry, &mut host, &mut state, role(true, true)).unwrap();
+        assert!(entry.seen.contains(&"prepare"));
+        assert_eq!(host.snapshots, 0);
+        for _ in 0..2 {
+            state.begin_round();
+            let mut page = FakePage::new(json!({
+                "s":"already", "want":true, "want_page":"connect", "has":true, "fresh":true
+            }));
+            panel_step("t", &mut page, &mut host, &mut state, role(true, true)).unwrap();
+            assert_eq!(panel_acts(&page), ["tick", "update"]);
+        }
+    }
+
+    #[test]
+    fn a_reloaded_view_recovers_its_navigation_in_one_round() {
+        struct Reloaded(Vec<usize>);
+        impl EvalTarget for Reloaded {
+            fn eval(&mut self, phase: &str, js: &str) -> Result<Value, String> {
+                self.0.push(js.len());
+                match phase {
+                    "nav_poll" => Ok(Value::Null),
+                    "nav_tick" => Ok(json!({"s":"nav"})),
+                    _ => panic!("unexpected {phase}"),
+                }
+            }
+        }
+        let mut view = Reloaded(vec![]);
+        let tick = read_panel_tick(&mut view, true, true, true).unwrap();
+        assert!(tick.just_mounted());
+        assert_eq!(view.0.len(), 2);
+        assert!(view.0[0] < 256 && view.0[1] >= NAV_TICK_JS.len());
+    }
+
+    #[test]
+    fn a_hidden_panel_defers_navigation_until_visible() {
+        let mut host = FakeHost::default();
+        let mut state = PanelState::default();
+        state.request_open();
+        state.pending_page = Some("connect");
+        state.note_view("t", true, true);
+        state.begin_round();
+        let mut page = FakePage::new(json!({"s":"already","has":true,"vis":false}));
+        panel_step("t", &mut page, &mut host, &mut state, role(true, true)).unwrap();
+        assert_eq!(host.snapshots, 0);
+        assert_eq!(state.pending_page, Some("connect"));
+        page.tick["vis"] = json!(true);
+        panel_step("t", &mut page, &mut host, &mut state, role(true, true)).unwrap();
+        assert!(page.seen.contains(&"go"));
+        assert_eq!(state.pending_page, None);
     }
 
     #[test]
@@ -1487,11 +1481,15 @@ mod tests {
     }
 
     impl EvalTarget for FakePage {
-        fn eval(&mut self, _phase: &str, js: &str) -> Result<Value, String> {
+        fn eval(&mut self, phase: &str, js: &str) -> Result<Value, String> {
             // tick 脚本带一段前缀 (挂不挂入口的开关), 所以按包含判断.
-            if js.ends_with(NAV_TICK_JS) {
+            if js.ends_with(NAV_TICK_JS) || phase == "nav_poll" {
                 self.seen.push("tick");
                 return Ok(self.tick.clone());
+            }
+            if phase == "panel_prepare" {
+                self.seen.push("prepare");
+                return Ok(json!(true));
             }
             if js == PANEL_JS || js.ends_with(PANEL_JS) {
                 self.seen
