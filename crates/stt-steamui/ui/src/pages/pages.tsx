@@ -23,6 +23,7 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
   download_kit: "补齐清单、密钥与令牌; 库内可下载, 本身不加速也不代下载",
   store_accel: "优化商店页面访问",
   lua_drop: "在脚本目录页拖入 .lua 导入",
+  connect: "Steam 联机组网 (TCP 端口转发 / TUN 虚拟网卡)",
 };
 
 function appNameFromSteamDom(appId: number): string {
@@ -62,6 +63,7 @@ const TOOL_ICONS: Record<string, string> = {
   download_kit: "M12 4v11M8 11l4 4 4-4M5 20h14",
   store_accel: "M13 2L3 14h9l-1 8 10-12h-9l1-8z",
   lua_drop: "M12 16V5M8 9l4-4 4 4M5 19h14",
+  connect: "M12 3a9 9 0 100 18 9 9 0 000-18zM3 12h18M12 3c2.8 3.6 2.8 14.4 0 18M12 3c-2.8 3.6-2.8 14.4 0 18",
 };
 
 type FeatureSwitch = { id: string; name: string; detail: string; icon: string; value: (snapshot: ConfigSnapshot) => boolean; intent: (on: boolean) => ConfigIntent };
@@ -74,13 +76,17 @@ const FEATURE_SWITCHES: FeatureSwitch[] = [
   { id: "game_inject", name: "游戏进程注入", detail: "仅对识别的游戏进程按架构注入一次; 先到配置页填库路径", icon: "M9 3v5m6-5v5M7 8h10v4a5 5 0 01-10 0V8zM12 17v4", value: (s) => s.inject_enabled, intent: (on) => ({ kind: "set_inject_enabled", on }) },
 ];
 
+const TUN_PERMISSION = "「SteamTools 联机组网」需要管理员权限来配置 TUN 虚拟网卡.";
+
 export function ToolsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   const [pending, setPending] = useState<Record<string, boolean>>({});
   const rows = [
     ...snapshot.tools.map((tool) => ({
       id: tool.id,
       name: tool.name,
-      detail: TOOL_DESCRIPTIONS[tool.id] || "内置工具",
+      detail: tool.id === "connect" && snapshot.connect.mode === "tun"
+        ? TUN_PERMISSION
+        : TOOL_DESCRIPTIONS[tool.id] || "内置工具",
       icon: TOOL_ICONS[tool.id] || "M12 8v8M8 12h8",
       on: tool.enabled,
       placeholder: tool.placeholder,
@@ -771,10 +777,350 @@ export function StatusPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   );
 }
 
+const CONNECT_PHASE_LABELS: Record<string, string> = { idle: "空闲", creating: "创建中", joining: "加入中", joined: "已进入", leaving: "离开中", failed: "失败" };
+
+const CONNECT_MODE_LABELS: Record<string, string> = { tcp: "TCP 转发", tun: "TUN 组网" };
+
+const initialOf = (name: string) => (name.trim().slice(0, 1) || "?").toUpperCase();
+
+const connectModeSummary = (mode: string, bind: number, local: number) => mode === "tun"
+  ? TUN_PERMISSION
+  : `游戏里连 127.0.0.1:${bind}, 转发到房主电脑的 ${local} 端口; 只支持 TCP, 不用装虚拟网卡.`;
+
+export function ConnectPage({ snapshot }: { snapshot: ConfigSnapshot }) {
+  const c = snapshot.connect;
+  const [roomDraft, setRoomDraft] = useState(c.room_name);
+  const [bindDraft, setBindDraft] = useState(String(c.bind_port));
+  const [localDraft, setLocalDraft] = useState(String(c.local_port));
+  const [chatDraft, setChatDraft] = useState("");
+  const [joinDraft, setJoinDraft] = useState("");
+  const [tipsOpen, setTipsOpen] = useState(false);
+  const chatListRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => { setRoomDraft(c.room_name); }, [c.room_name]);
+  useEffect(() => { setBindDraft(String(c.bind_port)); }, [c.bind_port]);
+  useEffect(() => { setLocalDraft(String(c.local_port)); }, [c.local_port]);
+  useEffect(() => {
+    const list = chatListRef.current;
+    if (list) list.scrollTop = list.scrollHeight;
+  }, [c.chat.length]);
+  useEffect(() => {
+    if (!tipsOpen) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setTipsOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tipsOpen]);
+  const saveRoom = () => {
+    const value = roomDraft.trim();
+    if (value && value !== c.room_name) emitIntent({ kind: "set_connect_room_name", value });
+  };
+  const savePorts = () => {
+    const bind = Number(bindDraft);
+    const local = Number(localDraft);
+    if (![bind, local].every((port) => Number.isInteger(port) && port > 0 && port < 65536)) {
+      window.__STTUI?.infobar({ id: "stt-connect-port", tone: "warning", title: "端口无效", message: "请输入 1 到 65535 之间的整数." });
+      return false;
+    }
+    if (bind !== c.bind_port) emitIntent({ kind: "set_connect_bind_port", port: bind });
+    if (local !== c.local_port) emitIntent({ kind: "set_connect_local_port", port: local });
+    return true;
+  };
+  const createRoom = () => {
+    if (busy || (!tunMode && !savePorts())) return;
+    saveRoom();
+    emitIntent({ kind: "connect_create" });
+  };
+  const sendChat = () => {
+    const value = chatDraft.trim();
+    if (!value) return;
+    emitIntent({ kind: "connect_send_chat", value });
+    setChatDraft("");
+  };
+  const join = (id: string) => {
+    const value = id.trim();
+    if (busy) return;
+    if (!/^\d+$/.test(value) || !Number(value)) {
+      window.__STTUI?.infobar({ id: "stt-connect-join", tone: "warning", title: "请输入有效的房间号" });
+      return;
+    }
+    emitIntent({ kind: "connect_join", value });
+    setJoinDraft("");
+  };
+  const copyAddress = async (address: string) => {
+    const id = "stt-connect-copy";
+    try {
+      await navigator.clipboard.writeText(address);
+      window.__STTUI?.infobar({ id, tone: "success", title: "已复制联机地址", duration: 2000 });
+    } catch {
+      window.__STTUI?.infobar({ id, tone: "warning", title: "无法写入剪贴板", message: `请手动复制 ${address}` });
+    }
+  };
+  const inRoom = Boolean(c.lobby_id);
+  const activeMode = inRoom && c.effective_mode ? c.effective_mode : c.mode;
+  const tunMode = activeMode === "tun";
+  const modeName = CONNECT_MODE_LABELS[activeMode] ?? activeMode;
+  const tunPeers = c.routes.filter((route) => !route.is_local).length;
+  const modes = c.modes.length ? c.modes : ["tcp", "tun"];
+  const routeBySteam = new Map(c.routes.map((route) => [route.steam_id, route]));
+  const memberIds = new Set(c.members.map((member) => member.steam_id));
+  const extraRoutes = tunMode ? c.routes.filter((route) => !route.is_local && !memberIds.has(route.steam_id)) : [];
+  const hostMember = c.members.find((member) => member.steam_id === c.host_id);
+  const hostName = hostMember?.name || c.host_id || "未知";
+  const guideSteps = tunMode
+    ? [
+        "双方正常启动 Steam, 选择 TUN 组网并启用联机. Windows 可能会请求授权.",
+        "房主创建房间, 朋友输入房间号加入, 等面板分配虚拟 IP.",
+        "进游戏后直接连对方的虚拟 IP, 支持 TCP / UDP 和局域网广播.",
+      ]
+    : [
+        `房主先开好游戏服务端 (默认端口 ${c.local_port}).`,
+        "房主点「创建房间」, 朋友输入房间号或从公开列表加入.",
+        `双方游戏里连 127.0.0.1:${c.bind_port} (房主也连这个地址).`,
+      ];
+  const steps = (
+    <ol className="stt-ct-steps">
+      {guideSteps.map((step, index) => (
+        <li key={index}><span className="stt-ct-step-no">{index + 1}</span><span>{step}</span></li>
+      ))}
+    </ol>
+  );
+  const waiting = c.phase === "reconnecting";
+  const stateText = !c.enabled ? "未启用" : waiting ? "等待联网" : c.error ? "联机异常" : c.active ? "已就绪" : "连接中";
+  const stateClass = !c.enabled ? "" : c.error ? " stt-ct-dot-bad" : c.active && !waiting ? " stt-ct-dot-live" : " stt-ct-dot-warn";
+  const connectAddress = tunMode ? (c.tun_ip || "协商中...") : `127.0.0.1:${c.bind_port}`;
+  const busy = !c.active || waiting || c.phase === "creating" || c.phase === "joining";
+
+  return (
+    <div className="stt-connect">
+      {tipsOpen ? <button type="button" className="stt-ct-tips-mask" tabIndex={-1} aria-label="关闭说明" onClick={() => setTipsOpen(false)} /> : null}
+      <section className="stt-config-section stt-ct-section">
+        <div className="stt-config-heading stt-ct-heading">
+          <span className="stt-ct-heading-left">
+            <span>联机组网</span>
+            <span className="stt-ct-tips">
+              <button type="button" className={`stt-ct-info-btn${tipsOpen ? " stt-ct-info-on" : ""}`} aria-label="用法与模式说明" aria-expanded={tipsOpen} onClick={() => setTipsOpen(!tipsOpen)}>
+                <Icon path="M12 3a9 9 0 100 18 9 9 0 000-18zM12 11v5m0-8v.01" />
+              </button>
+              {tipsOpen ? (
+                <div className="stt-ct-tips-pop" role="dialog" aria-label="模式说明与用法">
+                  <div className="stt-ct-tips-head">
+                    <span>怎么用 {modeName}</span>
+                    <button type="button" className="stt-ct-tips-close" aria-label="关闭说明" onClick={() => setTipsOpen(false)}><Icon path="M6 6l12 12M18 6L6 18" /></button>
+                  </div>
+                  {steps}
+                  <p className="stt-ct-tips-note">{connectModeSummary(activeMode, c.bind_port, c.local_port)}</p>
+                  <p className="stt-ct-tips-warn">公开房间使用 Steam 测试 AppID 480, 有封号风险, 建议用小号.</p>
+                </div>
+              ) : null}
+            </span>
+          </span>
+          <span className="stt-ct-heading-right">
+            <span className="stt-ct-state"><i className={`stt-ct-dot${stateClass}`} />{stateText}{!inRoom && c.enabled && c.active ? ` · ${modeName}` : ""}</span>
+            {c.enabled ? <Toggle checked={c.enabled} label="关闭联机工具" onChange={() => emitIntent({ kind: "set_tool", id: "connect", on: false })} /> : null}
+          </span>
+        </div>
+        <FormRow
+          title="组网方式"
+          detail={connectModeSummary(activeMode, c.bind_port, c.local_port)}
+          control={inRoom ? <span className="stt-ct-mode-lock">{modeName}</span> : <Segmented values={modes} current={c.mode} labels={CONNECT_MODE_LABELS} label="组网方式" onChange={(value) => emitIntent({ kind: "set_connect_mode", value })} />}
+        />
+      </section>
+
+      {!c.enabled ? (
+        <section className="stt-config-section stt-ct-section stt-ct-off-card">
+          <h3 className="stt-config-heading">怎么联机 <span className="stt-ct-heading-meta">流量走 Steam 点对点通道, 不需要公网 IP</span></h3>
+          <div className="stt-ct-guide">
+            <ol className="stt-ct-steps stt-ct-guide-steps">
+              {(tunMode
+                ? [
+                    "双方正常启动 Steam 并启用联机. 若 Windows 请求授权, 请核对程序名称和路径.",
+                    "房主创建房间后把房间号发给朋友, 也可以在公开列表中显示房间.",
+                    "朋友进房后, 双方游戏里直接填对方右侧的虚拟 IP, 支持 UDP 和局域网搜索.",
+                  ]
+                : [
+                    "房主先把游戏服务端开起来 (默认游戏端口 25565).",
+                    "房主开启联机工具并点「创建房间」, 把房间号发给朋友.",
+                    `朋友输入房间号加入, 双方在游戏里都连 127.0.0.1:${c.bind_port} (房主也连这个地址).`,
+                  ]).map((step, index) => (
+                <li key={index}><span className="stt-ct-step-no">{index + 1}</span><span>{step}</span></li>
+              ))}
+            </ol>
+            <div className="stt-ct-route-diagram" aria-label="连接路径">
+              {tunMode ? (
+                <>
+                  <div className="stt-ct-route-node"><span>你的游戏</span><b>10.x.x.x</b></div>
+                  <div className="stt-ct-route-link">Steam P2P</div>
+                  <div className="stt-ct-route-node"><span>朋友的游戏</span><b>10.x.x.x</b></div>
+                </>
+              ) : (
+                <>
+                  <div className="stt-ct-route-node"><span>游戏里连</span><b>127.0.0.1:{c.bind_port}</b></div>
+                  <div className="stt-ct-route-link">Steam P2P 转发</div>
+                  <div className="stt-ct-route-node"><span>房主电脑端口</span><b>{c.local_port}</b></div>
+                </>
+              )}
+            </div>
+          </div>
+          <div className="stt-ct-col-foot stt-ct-off-foot">
+            <span>公开房间使用测试 AppID 480, 有封号风险, 建议用小号.{tunMode ? " 仅联机助手申请管理员权限." : " TUN 组网支持 UDP, 需授权配置虚拟网卡."}</span>
+            <Button primary onClick={() => emitIntent({ kind: "set_tool", id: "connect", on: true })}>启用联机工具</Button>
+          </div>
+        </section>
+      ) : inRoom ? (
+        <>
+          <section className="stt-config-section stt-ct-section stt-ct-address-sec">
+            <div className="stt-ct-address-row">
+              <div className="stt-ct-address-main">
+                <div className="stt-row-title">{tunMode ? "本机虚拟 IP (朋友连这个地址)" : "游戏里连这个地址"}</div>
+                <div className="stt-ct-address-value">{connectAddress}</div>
+                <div className="stt-row-detail">
+                  {tunMode
+                    ? `${c.tun_device ? `网卡 ${c.tun_device}` : "等待虚拟网卡"} · 已互通 ${tunPeers} 人`
+                    : `转发到房主电脑的 ${c.local_port} 端口 · ${c.listening ? "房间端口已开启" : "等待房间端口开启"}`}
+                  {` · 房间 ${c.lobby_id}`}
+                </div>
+              </div>
+              <div className="stt-ct-address-actions">
+                <Button disabled={!c.tun_ip && tunMode} onClick={() => copyAddress(connectAddress)}>复制地址</Button>
+                <Button danger onClick={() => emitIntent({ kind: "connect_leave" })}>离开房间</Button>
+              </div>
+            </div>
+          </section>
+          <div className="stt-ct-room-body">
+            <section className="stt-config-section stt-ct-section stt-ct-col">
+              <h3 className="stt-config-heading">房间成员 <span className="stt-ct-heading-meta">{c.members.length} 人 · {c.is_host ? "我是房主" : `房主 ${hostName}`}</span></h3>
+              <div className="stt-ct-member-list">
+                {c.members.map((member) => {
+                  const route = routeBySteam.get(member.steam_id);
+                  const ip = tunMode ? (member.steam_id === c.steam_id ? c.tun_ip || route?.ip || "" : route?.ip || "") : "";
+                  return (
+                    <div key={member.steam_id} className="stt-ct-member">
+                      <span className={`stt-ct-avatar${member.steam_id === c.host_id ? " stt-ct-avatar-host" : ""}`}>{initialOf(member.name)}</span>
+                      <div className="stt-ct-member-main">
+                        <div className="stt-ct-member-name">
+                          {member.name}
+                          {member.steam_id === c.steam_id ? <span className="stt-ct-me">我</span> : null}
+                        </div>
+                        <div className="stt-ct-member-sub">{member.steam_id === c.host_id ? "房主" : "成员"}</div>
+                      </div>
+                      {tunMode ? <span className={`stt-ct-ip${ip ? "" : " stt-ct-ip-pending"}`}>{ip || "协商中"}</span> : null}
+                    </div>
+                  );
+                })}
+                {extraRoutes.map((route) => (
+                  <div key={route.ip} className="stt-ct-member">
+                    <span className="stt-ct-avatar">{initialOf(route.name)}</span>
+                    <div className="stt-ct-member-main">
+                      <div className="stt-ct-member-name">{route.name || "好友"}</div>
+                      <div className="stt-ct-member-sub">已连通</div>
+                    </div>
+                    <span className="stt-ct-ip">{route.ip}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="stt-ct-col-foot">
+                {tunMode
+                  ? "朋友进房后等他的虚拟 IP 出现, 游戏里直接填对方的 IP."
+                  : `双方在游戏里都连 127.0.0.1:${c.bind_port} (当前活动连接 ${c.local_clients}).`}
+              </div>
+            </section>
+            <section className="stt-config-section stt-ct-section stt-ct-col">
+              <h3 className="stt-config-heading">房间聊天 <span className="stt-ct-heading-meta">{c.chat.length ? `${c.chat.length} 条` : CONNECT_PHASE_LABELS[c.phase] || c.phase}</span></h3>
+              <div className="stt-ct-chat-list" ref={chatListRef}>
+                {c.chat.length ? c.chat.map((entry, index) => (
+                  <div key={`${index}-${entry.sender_id}`} className={`stt-ct-msg${entry.sender_id === c.steam_id ? " stt-ct-msg-self" : ""}`}>
+                    {entry.sender_id === c.steam_id ? null : <span className="stt-ct-msg-who">{entry.sender_name}</span>}
+                    <span className="stt-ct-msg-text">{entry.text}</span>
+                  </div>
+                )) : <div className="stt-ct-chat-empty">还没有消息, 打个招呼吧</div>}
+              </div>
+              <div className="stt-ct-chat-form">
+                <input className="stt-input" placeholder="输入消息, 回车发送" value={chatDraft} onInput={(event) => setChatDraft((event.currentTarget as HTMLInputElement).value)} onKeyDown={(event) => { if (event.key === "Enter") sendChat(); }} />
+                <Button primary onClick={sendChat}>发送</Button>
+              </div>
+            </section>
+          </div>
+        </>
+      ) : (
+        <div className="stt-ct-split">
+          <section className="stt-config-section stt-ct-section stt-ct-col">
+            <h3 className="stt-config-heading">创建房间</h3>
+            <div className="stt-field">
+              <div className="stt-row-title">房间名</div>
+              <div className="stt-field-line">
+                <input className="stt-input" placeholder="我的联机房间" value={roomDraft} onInput={(event) => setRoomDraft((event.currentTarget as HTMLInputElement).value)} onBlur={saveRoom} onKeyDown={(event) => { if (event.key === "Enter") (event.currentTarget as HTMLInputElement).blur(); }} />
+              </div>
+            </div>
+            {tunMode ? (
+              <div className="stt-row">
+                <div className="stt-row-main">
+                  <div className="stt-row-title">端口分配</div>
+                  <div className="stt-row-detail">进房后自动分配虚拟 IP, 无需手动填端口</div>
+                </div>
+              </div>
+            ) : (
+              <div className="stt-field">
+                <div className="stt-row-title">端口映射</div>
+                <div className="stt-row-detail">房间端口 → 房主游戏端口 (朋友和你游戏里连房间端口)</div>
+                <div className="stt-field-line stt-ct-port-line">
+                  <input className="stt-input" aria-label="房间端口" placeholder="8888" value={bindDraft} onInput={(event) => setBindDraft((event.currentTarget as HTMLInputElement).value)} onBlur={savePorts} onKeyDown={(event) => { if (event.key === "Enter") (event.currentTarget as HTMLInputElement).blur(); }} />
+                  <span className="stt-ct-arrow" aria-hidden="true">→</span>
+                  <input className="stt-input" aria-label="转发端口" placeholder="25565" value={localDraft} onInput={(event) => setLocalDraft((event.currentTarget as HTMLInputElement).value)} onBlur={savePorts} onKeyDown={(event) => { if (event.key === "Enter") (event.currentTarget as HTMLInputElement).blur(); }} />
+                </div>
+              </div>
+            )}
+            <div className="stt-row stt-ct-publish-row">
+              <div className="stt-row-main">
+                <div className="stt-row-title">显示在公开列表</div>
+                <div className="stt-row-detail">{c.publish ? "其他人可搜索到房间, 测试 AppID 480 有封号风险" : "仅从工具列表隐藏, 非好友仍可用房间号加入"}</div>
+              </div>
+              <div className="stt-row-control"><Toggle checked={c.publish} label="显示在公开列表" onChange={() => emitIntent({ kind: "set_connect_publish", on: !c.publish })} /></div>
+            </div>
+            <div className="stt-ct-col-foot stt-ct-create-foot">
+              <span className="stt-ct-foot-hint">{c.active ? (tunMode ? "创建后把房间号发给朋友, 进房自动分配虚拟 IP" : `创建后把房间号发给朋友, 游戏里连 127.0.0.1:${c.bind_port}`) : "正在等待 Steam 网络就绪..."}</span>
+              {waiting
+                ? <Button onClick={() => emitIntent({ kind: "connect_leave" })}>取消建房</Button>
+                : <Button primary disabled={busy} onClick={createRoom}>{c.phase === "creating" ? "创建中..." : "创建房间"}</Button>}
+            </div>
+          </section>
+
+          <section className="stt-config-section stt-ct-section stt-ct-col">
+            <h3 className="stt-config-heading">加入房间</h3>
+            <div className="stt-ct-join-row">
+              <input className="stt-input" placeholder="输入好友发来的房间号" value={joinDraft} onInput={(event) => setJoinDraft((event.currentTarget as HTMLInputElement).value)} onKeyDown={(event) => { if (event.key === "Enter") join(joinDraft); }} />
+              <Button primary disabled={busy || !/^\d+$/.test(joinDraft.trim())} onClick={() => join(joinDraft)}>{c.phase === "joining" ? "加入中..." : "加入"}</Button>
+            </div>
+            <div className="stt-ct-listhead">
+              <span>公开房间{c.lobbies.length ? <span className="stt-ct-heading-meta"> ({c.lobbies.length})</span> : null}</span>
+              <Button className="stt-ct-refresh" onClick={() => emitIntent({ kind: "connect_refresh" })} disabled={!c.active || c.searching}>{c.searching ? "搜索中..." : "刷新列表"}</Button>
+            </div>
+            <div className="stt-ct-lobby-list">
+              {c.lobbies.length ? c.lobbies.map((lobby) => (
+                <div key={lobby.id} className="stt-ct-lobby">
+                  <div className="stt-ct-lobby-main">
+                    <div className="stt-ct-lobby-name">{lobby.name || `房间 ${lobby.id}`}</div>
+                    <div className="stt-ct-lobby-sub">房主 {lobby.host_name || lobby.host_id} · {CONNECT_MODE_LABELS[lobby.mode] || lobby.mode} · {lobby.members} 人</div>
+                  </div>
+                  <Button disabled={busy} onClick={() => join(lobby.id)}>加入</Button>
+                </div>
+              )) : (
+                <div className="stt-ct-lobby-empty">
+                  <div className="stt-ct-lobby-empty-title">{c.searching ? "正在搜索公开房间..." : "还没有公开房间"}</div>
+                  <div className="stt-ct-lobby-empty-sub">{c.searching ? "请稍等" : "可以让房主开启「显示在公开列表」, 或直接输入房间号加入"}</div>
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function PageBody({ page, snapshot }: { page: string; snapshot: ConfigSnapshot }) {
   if (page === "source") return <ConfigPage snapshot={snapshot} />;
   if (page === "apps") return <AppsPage snapshot={snapshot} />;
   if (page === "lua") return <LuaPage snapshot={snapshot} />;
+  if (page === "connect") return <ConnectPage snapshot={snapshot} />;
   if (page === "status") return <StatusPage snapshot={snapshot} />;
   return <ToolsPage snapshot={snapshot} />;
 }

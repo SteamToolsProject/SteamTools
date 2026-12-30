@@ -31,6 +31,8 @@ pub const NAV_TICK_JS: &str = r##"
   // 这个文档只负责报告"用户点了入口"和"用户关了面板".
   out.want=!!window.__SteamToolsWant;
   window.__SteamToolsWant=false;
+  out.want_page=window.__SteamToolsWantPage||"";
+  window.__SteamToolsWantPage="";
   out.why=window.__SteamToolsWantWhy||"";
   window.__SteamToolsWantWhy="";
   out.closed=!!window.__SteamToolsClosed;
@@ -50,15 +52,17 @@ pub const NAV_TICK_JS: &str = r##"
   }
   if(!b||!b.children.length) return out;
 
-  function open(e){
+  function openFor(e,page){
     try{e.preventDefault();e.stopPropagation();}catch(x){}
     // 记下这一下是谁点的: 真实点击 isTrusted 为真, 脚本合成的为假.
     try{
       window.__SteamToolsWantWhy=(e&&e.type?e.type:"?")
         +(e&&e.isTrusted?":user":":synthetic");
     }catch(x2){}
+    window.__SteamToolsWantPage=page||"";
     window.__SteamToolsWant=true;
   }
+  function open(e){ openFor(e,""); }
   // 顶部一行等高、文字都很短的兄弟节点 = 导航 tab 行.
   // 不认类名也不认文案 (要考虑多语言); 允许夹着没文字的图标 (前进/后退箭头).
   //
@@ -107,6 +111,11 @@ pub const NAV_TICK_JS: &str = r##"
     mine.style.cursor="pointer";
     mine.addEventListener("click",open,true);
     tabs.appendChild(mine);
+    var link=mine.cloneNode(false);
+    link.textContent="联机";
+    link.setAttribute("data-stt-nav","connect");
+    link.addEventListener("click",function(e){ openFor(e,"connect"); },true);
+    tabs.appendChild(link);
     window.__SteamToolsNavRow=tabs;
     return true;
   }
@@ -129,17 +138,24 @@ pub const NAV_TICK_JS: &str = r##"
     return a.join(" | ");
   }
 
-  // 入口只认用户名旁那一个真 tab: 同一文档多重复制时只留第一个, 多余的删掉.
+  // 入口只认用户名旁那两个真 tab: 同一文档多重复制时每类只留第一个.
   // 导航行认不出来宁可没有入口, 不再挂右下角悬浮按钮 (多个窗口各挂一个就是无处不在的来源).
   var mines=d.querySelectorAll("[data-stt-nav]");
-  var mine=mines.length?mines[0]:null;
-  for(var k=1;k<mines.length;k++){ if(mines[k].remove) mines[k].remove(); }
+  var mine=null,link=null;
+  for(var k=0;k<mines.length;k++){
+    var kind=mines[k].getAttribute("data-stt-nav");
+    if(kind==="connect"){ if(link){ if(mines[k].remove) mines[k].remove(); } else link=mines[k]; }
+    else { if(mine){ if(mines[k].remove) mines[k].remove(); } else mine=mines[k]; }
+  }
   if(!window.__SteamToolsMountEntry){
     if(mine && mine.remove) mine.remove();
+    if(link && link.remove) link.remove();
     out.s="guest";
     return out;
   }
-  if(mine){ out.s="already"; return out; }
+  if(mine && link){ out.s="already"; return out; }
+  if(mine && mine.remove) mine.remove();
+  if(link && link.remove) link.remove();
   // 界面还没渲染完先等着, 别在空文档上找导航行.
   if(d.getElementsByTagName("*").length<30){ out.s="sparse"; return out; }
   var tabs=findTabs();
@@ -458,6 +474,8 @@ pub struct PanelState {
     armed: bool,
     /// 面板是否显示, 全会话一份.
     open: bool,
+    /// 下一次创建面板时要落到的初始页.
+    start_page: String,
     /// 上一轮视图, 用来挑面板位置.
     views: Vec<ViewInfo>,
     /// 本轮正在收的, 一轮结束顶替 views.
@@ -603,6 +621,34 @@ pub(crate) struct PanelStepOutcome {
     pub asked_why: String,
 }
 
+/// 页面名白名单, 拼进 JS 前必须过这里.
+fn safe_panel_page(page: &str) -> Option<&'static str> {
+    match page {
+        "tools" => Some("tools"),
+        "source" => Some("source"),
+        "apps" => Some("apps"),
+        "lua" => Some("lua"),
+        "status" => Some("status"),
+        "connect" => Some("connect"),
+        _ => None,
+    }
+}
+
+fn panel_create_js(start_page: &str) -> String {
+    // 独立打开联机页时也要有信息条, 不依赖商店工具是否开启.
+    let start = safe_panel_page(start_page)
+        .map(|page| format!("window.__SteamToolsStartPage=\"{page}\";"))
+        .unwrap_or_default();
+    format!("{start}{};\n{PANEL_JS}", crate::ui_kit::ui_kit_js())
+}
+
+fn panel_page_js(page: &str) -> String {
+    format!(
+        "(function(){{var p=window.__SteamToolsPanel;if(!p||typeof p.go!==\"function\")return \"no-panel\";\
+         p.go(\"{page}\");return \"ok\";}})()"
+    )
+}
+
 /// 一页一轮: 挂入口, 收意图, 开关面板, 推快照.
 pub(crate) fn panel_step(
     key: &str,
@@ -669,10 +715,18 @@ pub(crate) fn panel_step(
     let mut just_asked = false;
     if tick.want {
         just_asked = !state.open;
+        if state.open {
+            if let Some(page) = safe_panel_page(&tick.want_page) {
+                let _ = target.eval("panel_page", &panel_page_js(page));
+            }
+        } else {
+            state.start_page = safe_panel_page(&tick.want_page).unwrap_or("").to_owned();
+        }
         state.open = true;
     }
     if tick.closed {
         state.open = false;
+        state.start_page.clear();
     }
     if tick.state == "empty" {
         // 文档还是空壳 (Steam 先建窗口再渲染), 下轮再来.
@@ -727,7 +781,8 @@ pub(crate) fn panel_step(
 
     let opened = !tick.has;
     if opened {
-        target.eval("panel_create", PANEL_JS)?;
+        let start_page = std::mem::take(&mut state.start_page);
+        target.eval("panel_create", &panel_create_js(&start_page))?;
     }
     if let Some(json) = bridge.snapshot().as_ref().and_then(snapshot_json) {
         // 面板刚开或者内容真的变了才推, 否则 600ms 一轮白跑.
@@ -751,6 +806,8 @@ pub struct PanelTick {
     pub state: String,
     /// 用户点了入口, 想看面板.
     pub want: bool,
+    /// 入口指定的初始页, 空串按默认.
+    pub want_page: String,
     /// 用户在这个视图里关掉了面板.
     pub closed: bool,
     /// 来源 click:user 或 click:synthetic.
@@ -793,6 +850,11 @@ pub fn parse_panel_tick(v: &Value) -> PanelTick {
             .unwrap_or("none")
             .to_owned(),
         want: v.get("want").and_then(Value::as_bool).unwrap_or(false),
+        want_page: v
+            .get("want_page")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
         closed: v.get("closed").and_then(Value::as_bool).unwrap_or(false),
         why: v
             .get("why")
@@ -850,6 +912,11 @@ fn app_id(item: &Value) -> Option<u32> {
     u32::try_from(id).ok().filter(|&id| id > 0)
 }
 
+fn port_value(item: &Value) -> Option<u16> {
+    let port = item.get("port")?.as_u64()?;
+    u16::try_from(port).ok().filter(|&port| port != 0)
+}
+
 fn parse_one(item: &Value) -> Option<ConfigIntent> {
     let kind = item.get("kind")?.as_str()?;
     let value = item.get("value").and_then(Value::as_str).unwrap_or("");
@@ -888,6 +955,19 @@ fn parse_one(item: &Value) -> Option<ConfigIntent> {
         }
         "set_inject_library_x64" => ConfigIntent::set_inject_library_x64(value),
         "set_inject_library_x86" => ConfigIntent::set_inject_library_x86(value),
+        "set_connect_mode" => ConfigIntent::set_connect_mode(value),
+        "set_connect_bind_port" => ConfigIntent::set_connect_bind_port(port_value(item)?),
+        "set_connect_local_port" => ConfigIntent::set_connect_local_port(port_value(item)?),
+        "set_connect_room_name" => ConfigIntent::set_connect_room_name(value),
+        "set_connect_publish" => {
+            let on = item.get("on")?.as_bool()?;
+            Some(ConfigIntent::set_connect_publish(on))
+        }
+        "connect_create" => Some(ConfigIntent::connect_create()),
+        "connect_refresh" => Some(ConfigIntent::connect_refresh()),
+        "connect_join" => ConfigIntent::connect_join(value),
+        "connect_leave" => Some(ConfigIntent::connect_leave()),
+        "connect_send_chat" => ConfigIntent::connect_send_chat(value),
         "refresh_app" => ConfigIntent::refresh_app(app_id(item)?),
         "complete_dlc" => ConfigIntent::complete_dlc(app_id(item)?),
         "remove_app" => ConfigIntent::remove_app(app_id(item)?),
@@ -1018,6 +1098,92 @@ mod tests {
         assert!(!tick.has);
         assert!(tick.just_mounted());
         assert!(tick.mounted());
+    }
+
+    #[test]
+    fn connect_intents_are_parsed() {
+        let tick = parse_panel_tick(&json!({"q":[
+            {"kind":"set_tool","id":"connect","on":true},
+            {"kind":"set_connect_mode","value":"tcp"},
+            {"kind":"set_connect_bind_port","port":8888},
+            {"kind":"set_connect_local_port","port":25565},
+            {"kind":"set_connect_room_name","value":"联机房"},
+            {"kind":"set_connect_publish","on":false},
+            {"kind":"connect_create"},
+            {"kind":"connect_refresh"},
+            {"kind":"connect_join","value":"123456789012345678"},
+            {"kind":"connect_leave"},
+            {"kind":"connect_send_chat","value":"hi"}
+        ]}));
+        assert_eq!(
+            tick.intents,
+            vec![
+                ConfigIntent::SetTool {
+                    id: ToolId::Connect,
+                    on: true
+                },
+                ConfigIntent::SetConnectMode("tcp".into()),
+                ConfigIntent::SetConnectBindPort(8888),
+                ConfigIntent::SetConnectLocalPort(25565),
+                ConfigIntent::SetConnectRoomName("联机房".into()),
+                ConfigIntent::SetConnectPublish(false),
+                ConfigIntent::connect_create(),
+                ConfigIntent::connect_refresh(),
+                ConfigIntent::connect_join("123456789012345678").unwrap(),
+                ConfigIntent::connect_leave(),
+                ConfigIntent::connect_send_chat("hi").unwrap(),
+            ]
+        );
+        assert_eq!(tick.dropped, 0);
+        let bad = parse_panel_tick(&json!({"q":[
+            {"kind":"set_connect_mode","value":"udp"},
+            {"kind":"set_connect_bind_port","port":0},
+            {"kind":"set_connect_bind_port","port":70000},
+            {"kind":"connect_join","value":"abc"},
+            {"kind":"connect_send_chat","value":"  "}
+        ]}));
+        assert!(bad.intents.is_empty());
+        assert_eq!(bad.dropped, 5);
+    }
+
+    #[test]
+    fn clicking_the_connect_entry_opens_the_panel_on_connect_page() {
+        let mut page =
+            FakePage::new(json!({"s":"already","want":true,"want_page":"connect","has":false}));
+        let mut host = FakeHost::default();
+        let mut state = PanelState::default();
+        let out = panel_step("t1", &mut page, &mut host, &mut state, role(true, true)).unwrap();
+        assert!(out.opened);
+        assert!(panel_acts(&page).contains(&"open_page"));
+        assert!(!panel_acts(&page).contains(&"open"));
+    }
+
+    #[test]
+    fn clicking_the_connect_entry_while_open_switches_page() {
+        let mut page = FakePage::new(json!({"s":"already","want":true,"has":false}));
+        let mut host = FakeHost::default();
+        let mut state = PanelState::default();
+        panel_step("t1", &mut page, &mut host, &mut state, role(true, true)).unwrap();
+
+        let mut page =
+            FakePage::new(json!({"s":"already","want":true,"want_page":"connect","has":true}));
+        panel_step("t1", &mut page, &mut host, &mut state, role(true, true)).unwrap();
+        assert!(panel_acts(&page).contains(&"go"));
+    }
+
+    #[test]
+    fn panel_page_is_allowlisted_before_being_embedded() {
+        assert!(panel_create_js("connect").starts_with("window.__SteamToolsStartPage=\"connect\";"));
+        let default = panel_create_js("");
+        assert_eq!(panel_create_js("bogus"), default);
+        assert!(default.starts_with(crate::ui_kit::ui_kit_js()));
+        assert!(default.ends_with(PANEL_JS));
+        assert!(PANEL_JS.contains("stt-connect-feedback"));
+        assert!(PANEL_JS.contains("stt-connect-invite"));
+        assert!(!PANEL_JS.contains("stt-ct-alert"));
+        assert!(!PANEL_JS.contains("stt-ct-invite"));
+        assert!(safe_panel_page("connect").is_some());
+        assert!(safe_panel_page("bogus").is_none());
     }
 
     #[test]
@@ -1267,7 +1433,7 @@ mod tests {
     fn the_dialog_is_shaped_like_steam_settings() {
         assert!(PANEL_JS.contains("SteamTools"));
         assert!(PANEL_JS.contains("stt-brand"));
-        for page in ["tools", "source", "apps", "lua", "status"] {
+        for page in ["tools", "source", "apps", "lua", "status", "connect"] {
             assert!(PANEL_JS.contains(page), "缺分区 {page}");
         }
         assert!(PANEL_JS.contains("stt-nav-active"));
@@ -1327,9 +1493,18 @@ mod tests {
                 self.seen.push("tick");
                 return Ok(self.tick.clone());
             }
-            if js == PANEL_JS {
-                self.seen.push("open");
+            if js == PANEL_JS || js.ends_with(PANEL_JS) {
+                self.seen
+                    .push(if js.starts_with("window.__SteamToolsStartPage=") {
+                        "open_page"
+                    } else {
+                        "open"
+                    });
                 return Ok(json!("popup"));
+            }
+            if js.contains("p.go(") {
+                self.seen.push("go");
+                return Ok(json!("ok"));
             }
             if js == NAV_TEARDOWN_JS {
                 self.seen.push("teardown");

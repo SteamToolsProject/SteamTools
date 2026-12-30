@@ -1,13 +1,14 @@
 import { render } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import css from "./panel.css";
-import { ConfigSnapshot, EMPTY_SNAPSHOT } from "./bridge";
-import { SideNav, Page, pageTitle } from "./components/nav";
+import { ConfigSnapshot, EMPTY_SNAPSHOT, emitIntent } from "./bridge";
+import { SideNav, Page, PAGES, isPage, pageTitle } from "./components/nav";
 import { PageBody } from "./pages/pages";
 import { LoadingState } from "./components/ui";
 
 type PanelPos = { x: number; y: number };
 const POS_KEY = "stt-panel-pos";
+let gotoPage: ((page: string) => void) | undefined;
 
 function readPanelPos(): PanelPos {
   try {
@@ -52,8 +53,47 @@ function clampPanelPos(el: HTMLElement | null, current: PanelPos, next: PanelPos
   return { x, y };
 }
 
+// 同一条快照错误只提示一次, 切页和轮询不重新弹出已经关闭的信息条.
+function useConnectFeedback({ connect: c }: ConfigSnapshot) {
+  const waiting = c.phase === "reconnecting";
+  const error = c.enabled ? c.error : "";
+  useEffect(() => {
+    const ui = window.__STTUI;
+    if (!ui || !c.enabled) return;
+    const id = "stt-connect-feedback";
+    if (error) {
+      const bar = ui.infobar({ id, tone: "danger", title: "联机组网", message: error, duration: 0 });
+      return () => bar.close();
+    }
+    if (waiting) {
+      const bar = ui.infobar({
+        id, tone: "progress", title: "正在等待 Steam 联网", duration: 0,
+        message: "连接恢复后会自动继续建房.",
+        actions: [{ label: "取消建房", kind: "secondary", onClick: () => emitIntent({ kind: "connect_leave" }) }],
+      });
+      return () => bar.close();
+    }
+  }, [c.enabled, error, waiting]);
+
+  const invite = c.enabled && c.active && !c.lobby_id && !waiting && c.phase !== "creating" && c.phase !== "joining" ? c.invite_lobby : "";
+  useEffect(() => {
+    if (!invite) return;
+    const bar = window.__STTUI?.infobar({
+      id: "stt-connect-invite", tone: "info", title: "收到好友的房间邀请",
+      message: `房间号 ${invite}`, duration: 0,
+      actions: [{ label: "加入", kind: "primary", onClick: () => emitIntent({ kind: "connect_join", value: invite }) }],
+    });
+    return () => bar?.close();
+  }, [invite]);
+}
+
 function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: () => void }) {
-  const [page, setPage] = useState<Page>("tools");
+  useConnectFeedback(snapshot);
+  const [page, setPage] = useState<Page>(() => {
+    const want = window.__SteamToolsStartPage || "";
+    window.__SteamToolsStartPage = "";
+    return isPage(want) ? want : "tools";
+  });
   const [dir, setDir] = useState(0);
   const closeRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -62,9 +102,12 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
   const drag = useRef<{ id: number; startX: number; startY: number; baseX: number; baseY: number } | null>(null);
   const selectPage = (next: Page) => {
     if (next === page) return;
-    const order: Page[] = ["tools", "source", "apps", "lua", "status"];
+    const order = PAGES.map((item) => item.id);
     setDir(order.indexOf(next) > order.indexOf(page) ? 1 : -1);
     setPage(next);
+  };
+  gotoPage = (next: string) => {
+    if (isPage(next)) selectPage(next);
   };
   useLayoutEffect(() => {
     bodyRef.current?.scrollTo(0, 0);
@@ -148,7 +191,7 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
               <button ref={closeRef} type="button" className="stt-close" aria-label="关闭设置" onClick={onClose}><span aria-hidden="true">×</span></button>
             </div>
           </header>
-          <main className={`stt-body${page === "source" ? " stt-body-config" : ""}`} ref={bodyRef}>
+          <main className={`stt-body${page === "source" ? " stt-body-config" : page === "connect" ? " stt-body-connect" : ""}`} ref={bodyRef}>
             {snapshot.tools.length ? (
               <div key={page} className={`stt-page${dir ? ` stt-page-${dir > 0 ? "next" : "prev"}` : ""}`}>
                 <PageBody page={page} snapshot={snapshot} />
@@ -231,7 +274,7 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
   if (navRow) navRow.addEventListener("click", onNavClick, true);
   window.__SteamToolsClose = close;
   window.__SteamToolsIntents = window.__SteamToolsIntents ?? [];
-  window.__SteamToolsPanel = { update(snapshot) { setSnapshot?.(snapshot); } };
+  window.__SteamToolsPanel = { update(snapshot) { setSnapshot?.(snapshot); }, go(page) { gotoPage?.(page); } };
 
   function App() {
     const [snapshot, update] = useState<ConfigSnapshot>(EMPTY_SNAPSHOT);

@@ -9,14 +9,15 @@ export function Icon({ path }: { path: string }) {
   );
 }
 
-export function Button({ children, danger = false, primary = false, onClick, disabled = false }: {
+export function Button({ children, danger = false, primary = false, onClick, disabled = false, className = "" }: {
   children: ComponentChildren;
   danger?: boolean;
   primary?: boolean;
   onClick?: JSX.MouseEventHandler<HTMLButtonElement>;
   disabled?: boolean;
+  className?: string;
 }) {
-  return <button type="button" className={`stt-button${primary ? " stt-button-primary" : ""}${danger ? " stt-button-danger" : ""}`} onClick={onClick} disabled={disabled}>{children}</button>;
+  return <button type="button" className={`stt-button${primary ? " stt-button-primary" : ""}${danger ? " stt-button-danger" : ""}${className ? ` ${className}` : ""}`} onClick={onClick} disabled={disabled}>{children}</button>;
 }
 
 export function Toggle({ checked, onChange, label, disabled = false }: { checked: boolean; onChange: () => void; label: string; disabled?: boolean }) {

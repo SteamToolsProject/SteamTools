@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const root = dirname(fileURLToPath(import.meta.url));
 const output = resolve(root, "embed/panel.iife.js");
-const maxBytes = 64 * 1024;
+const maxBytes = 96 * 1024;
 const verify = process.argv.includes("--verify");
 let previous = null;
 try {
