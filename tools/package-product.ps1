@@ -18,9 +18,30 @@ try {
         $hash = (Get-FileHash -LiteralPath "dist/$_" -Algorithm SHA256).Hash
         "{0}  {1}" -f $hash.ToLowerInvariant(), $_
     } | Set-Content -LiteralPath dist/checksums.sha256 -Encoding ascii
-    $files = ($dlls + @('checksums.sha256', 'LICENSE', 'README.md')) | ForEach-Object { "dist/$_" }
-    $zip = "dist/SteamTools-$Tag-win64.zip"
-    Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
+    $files = $dlls + @('checksums.sha256', 'LICENSE', 'README.md')
+    $dist = (Resolve-Path -LiteralPath dist).Path
+    $zip = Join-Path $dist "SteamTools-$Tag-win64.zip"
+    $temp = "$zip.$([guid]::NewGuid().ToString('N')).tmp"
+    # 旧版 PowerShell 7 自带的 .NET 没有 SmallestSize.
+    $level = if ([Enum]::IsDefined([IO.Compression.CompressionLevel], 'SmallestSize')) {
+        [IO.Compression.CompressionLevel]::SmallestSize
+    } else {
+        [IO.Compression.CompressionLevel]::Optimal
+    }
+    try {
+        $archive = [IO.Compression.ZipFile]::Open($temp, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($name in $files) {
+                $source = Join-Path $dist $name
+                [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $source, $name, $level)
+            }
+        } finally {
+            $archive.Dispose()
+        }
+        [IO.File]::Move($temp, $zip, $true)
+    } finally {
+        [IO.File]::Delete($temp)
+    }
     Write-Host "[package] $zip"
 } finally {
     Pop-Location
