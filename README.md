@@ -93,7 +93,8 @@
 
 - 入口：配置面板「工具」页开关、侧栏「联机」页（内含模式说明与步骤）、Steam 顶部导航「SteamTools」旁的「联机」入口
 - TCP 模式只转发 TCP，不支持 UDP 与局域网广播自动发现；这类游戏请用 TUN 组网
-- TUN 模式依赖随包分发的 `steamtools/connect/wintun.dll`（Wintun 0.14.1）与 `steamtools/connect/steam_api64.dll`；联机运行时由 `steamtools/connect/SteamTools 联机组网.exe` 在独立子进程里调用 Steamworks API（Steam 客户端进程内无法创建 IPC pipe）
+- 联机助手 `SteamTools 联机组网.exe`、`steam_api64.dll` 与 `wintun.dll`（Wintun 0.14.1）压缩在 `stbase.dll` 中。首次启用联机时自动写入 `steamtools/connect/`，无需单独下载或手动运行。关闭联机时不会解压。
+- TCP 和 TUN 都由独立助手调用 Steamworks API。每次启动助手前逐个核对文件大小和 SHA-256，只替换缺失、损坏或版本不同的文件。请确保当前用户可写入该目录，校验失败时联机会停止启动并显示原因。
 - TUN 模式会创建名为 `SteamVPN` 的虚拟网卡并配置 `10.0.0.0/8` 网段地址/路由；退出房间或关闭工具时自动清理
 - 关闭「显示在公开列表」只会从 SteamTools 的搜索结果中隐藏房间。知道房间号的人仍可申请加入，工具不会检查好友关系。
 - 公开大厅使用测试 AppID 480，存在账号风控/封禁风险，请只用小号研究
@@ -146,11 +147,11 @@
 
 ### 源码构建（手动）
 
-1. 构建（前置：Windows 10+、Rust stable MSVC 工具链）：
+1. 构建（前置：Windows 10+、Rust stable MSVC 工具链、PowerShell 7）：
 
    ```powershell
    cargo test --workspace --all-features --no-fail-fast -- --test-threads=1
-   cargo build -p stt-host -p stt-store-accel -p stt-loader-dwmapi -p stt-loader-xinput --release
+   pwsh tools/build-product.ps1 -Verify
    ```
 
 2. 把 3 个产物复制到 **Steam 根目录**（如 `C:\Program Files (x86)\Steam\`）：
@@ -172,6 +173,7 @@
 
 - 在 `steamtools.toml` 里写 `[update] enabled = false` 可关闭（默认开）
 - 自动更新只更新 Steam 根目录里**已存在**的 loader，不会主动创建；同版本也会按 hash 修复 loader 漂移；开发构建（宿主 hash 与官方 release 不同）不会被覆盖
+- 联机组件跟随 `stbase.dll` 更新。重启后，下次启动联机助手时自动同步对应版本。
 - 下载后会预检 PE 架构与 loader 导出（拒绝 forwarder 导出），替换失败自动回滚；更新状态记录在 `steamtools/update/state.txt`
 - 更新中断可自愈：旧文件保留为 `*.old`，下次启动自动恢复/清理；loader 加载宿主失败时会尝试 `.old` 回滚并重试；所有错误都不阻塞 Steam，并记录到 `steamtools/loader.log` / `host.log`
 - 首次安装或 loader 已损坏导致 Steam 无法启动时，仍由安装器负责修复
@@ -274,11 +276,12 @@ Lua 常用指令：
 | `stbase.dll` | `target\release\stbase.dll`（`stt-host` cdylib 输出名） |
 | `dwmapi.dll` | `target\release\dwmapi.dll`（`stt-loader-dwmapi`） |
 | `xinput1_4.dll` | `target\release\xinput1_4.dll`（`stt-loader-xinput`） |
-| `SteamTools 联机组网.exe` | `target\release\stt-connect-helper.exe` 经打包脚本生成 |
+
+`tools/build-product.ps1` 先按独立的 `connect` 配置编译助手，再将准备好的助手路径传给宿主构建脚本。请用此入口构建发布版，直接构建 release 宿主缺少 `STT_CONNECT_HELPER` 时会中止。普通 debug 构建仍可使用外置助手。`-Verify` 会离线检查内嵌内容、解压结果和助手启动。运行 `pwsh tools/package-product.ps1` 可生成 `dist/SteamTools-local-win64.zip`。
 
 **联机助手的可选代码签名**
 
-部署和打包脚本在复制联机助手时调用 `tools/prepare-connect-helper.ps1`。如需签名，将环境变量 `STT_CONNECT_SIGN_THUMBPRINT` 设为当前用户「个人」证书库中受信任代码签名证书的 40 位指纹。脚本使用 Windows SDK SignTool 把「SteamTools 联机组网」写入 Authenticode 程序名称，签名或验证失败会停止打包。未配置时沿用未签名构建，实际弹窗由 Windows 决定。GitHub 托管构建机默认没有该证书。
+构建脚本在压缩前调用 `tools/prepare-connect-helper.ps1`。如需签名，将环境变量 `STT_CONNECT_SIGN_THUMBPRINT` 设为当前用户「个人」证书库中受信任代码签名证书的 40 位指纹。脚本使用 Windows SDK SignTool 把「SteamTools 联机组网」写入 Authenticode 程序名称，签名或验证失败会停止打包。未配置时沿用未签名构建，实际弹窗由 Windows 决定。GitHub 托管构建机默认没有该证书。
 
 配置面板 bundle 单独构建（已提交产物，普通 `cargo build` 不调用 Node）：
 
