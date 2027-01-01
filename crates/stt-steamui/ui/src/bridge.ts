@@ -2,7 +2,6 @@ export interface ToolView {
   id: string;
   name: string;
   enabled: boolean;
-  placeholder: boolean;
   detail: string;
 }
 
@@ -166,10 +165,14 @@ declare global {
   }
 }
 
-export function emitIntent(intent: ConfigIntent): void {
+export function emitIntent<T extends ConfigIntent>(intent: T): T {
   const queue = window.__SteamToolsIntents ?? (window.__SteamToolsIntents = []);
   queue.push(intent);
+  return intent;
 }
+
+// 宿主先取走队列, 处理完再推快照. 新入队的操作不属于该次回执.
+export const queued = (intent: ConfigIntent) => window.__SteamToolsIntents?.includes(intent);
 
 const roomFields = ["set_connect_room_name", "set_connect_bind_port", "set_connect_local_port"] as const;
 export type RoomSetting = Extract<ConfigIntent, { kind: typeof roomFields[number] }>;

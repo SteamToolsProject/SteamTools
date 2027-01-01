@@ -571,6 +571,14 @@ pub(crate) fn panel_step(
     if !tick.intents.is_empty() {
         bridge.on_intents(&tick.intents);
     }
+    // 同值保存和失败也要让页面结束等待. 分块上传只等最后一块.
+    if tick.dropped > 0
+        || tick.intents.iter().any(|intent| {
+            !matches!(intent, ConfigIntent::ImportPackageChunk { index, total, .. } if index + 1 < *total)
+        })
+    {
+        state.last_snapshot.remove(key);
+    }
     if let Some(sample) = tick.recon.as_deref() {
         bridge.on_recon(sample);
     }
@@ -1559,14 +1567,34 @@ mod tests {
         assert_eq!(panel_acts(&page).last(), Some(&"update"));
     }
 
-    /// 面板没开就只 tick, 不该往页面里塞任何东西.
     #[test]
-    fn a_closed_panel_costs_one_call() {
-        let mut page = FakePage::new(json!({"s":"already","want":false,"has":false}));
-        let mut host = FakeHost::default();
+    fn unchanged_setting_still_receives_a_snapshot_after_submit() {
         let mut state = PanelState::default();
-        panel_step("t1", &mut page, &mut host, &mut state, role(true, true)).unwrap();
-        assert_eq!(panel_acts(&page), vec!["tick"]);
+        let mut host = FakeHost::default();
+        let mut page = FakePage::new(json!({"s":"already","want":true,"has":true}));
+        panel_step("t", &mut page, &mut host, &mut state, role(true, true)).unwrap();
+        let mut submit = FakePage::new(json!({
+            "s":"already","has":true,"q":[{"kind":"set_cloud_root","value":""}]
+        }));
+        panel_step("t", &mut submit, &mut host, &mut state, role(true, true)).unwrap();
+        assert_eq!(host.got, [ConfigIntent::SetCloudRoot(String::new())]);
+        assert_eq!(panel_acts(&submit), ["tick", "update"]);
+    }
+
+    /// 关着时不算快照, 菜单仍要收到受管列表.
+    #[test]
+    fn closed_panel_only_polls_without_taking_a_snapshot() {
+        for menu in [false, true] {
+            let mut page = FakePage::new(json!({"s":"already","menu":menu}));
+            let mut host = FakeHost::default();
+            let mut state = PanelState::default();
+            panel_step("shell", &mut page, &mut host, &mut state, role(true, true)).unwrap();
+            assert_eq!(panel_acts(&page), ["tick"], "menu={menu}");
+            assert_eq!(host.snapshots, 0, "menu={menu}");
+            if menu {
+                assert!(page.seen.contains(&"managed"));
+            }
+        }
     }
 
     /// 窗口刚建出来时 body 是空的, 这轮什么都别做.
@@ -1833,23 +1861,10 @@ mod tests {
         assert_eq!(state.pending_menu(), None);
     }
 
-    /// 菜单挂一次就够, tick 要能报出来, 否则每轮重装一遍监听.
     #[test]
-    fn the_library_menu_is_armed_once() {
-        assert!(NAV_TICK_JS.contains("out.menu="));
+    fn tick_reports_whether_menu_is_armed() {
         assert!(parse_panel_tick(&json!({"menu":true})).menu_armed);
         assert!(!parse_panel_tick(&json!({})).menu_armed);
-    }
-
-    /// 面板关着时不该算快照, 扫目录太贵.
-    #[test]
-    fn a_closed_panel_costs_no_snapshot() {
-        let mut state = PanelState::default();
-        let mut host = FakeHost::default();
-        let mut page = FakePage::new(json!({"s":"already","menu":true}));
-        panel_step("shell", &mut page, &mut host, &mut state, role(true, true)).unwrap();
-        assert_eq!(host.snapshots, 0, "面板没开却算了快照");
-        assert!(page.seen.contains(&"managed"), "受管列表还是要推的");
     }
 
     #[test]

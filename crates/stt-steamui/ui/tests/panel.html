@@ -1,0 +1,98 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>面板交互回归</title>
+<body>
+<output id="result">RUNNING</output>
+<script src="../embed/panel.iife.js"></script>
+<script>
+  const result = document.querySelector("#result");
+  const panel = window.__SteamToolsPanel;
+  const find = selector => document.querySelector("#stt-panel " + selector);
+  const tick = () => new Promise(resolve => setTimeout(resolve, 10));
+  const drain = () => window.__SteamToolsIntents.splice(0);
+  const snapshot = {
+    tools: [{ id: "lua_drop", name: "拖放导入", enabled: true }],
+    connect: {}, cloud_enabled: true, cloud_mode: "local", cloud_root: "custom",
+    catalog_mode: "custom_http", catalog_url_template: "https://example.invalid/{app_id}",
+    catalog_modes: [], cloud_modes: [], log_levels: [], manifest_sources: [], ipc_forge_modes: [],
+    note: "已导入"
+  };
+  async function push(changes) {
+    panel.update({ ...snapshot, ...changes });
+    await tick();
+  }
+  function check(ok, label) {
+    if (!ok) throw Error(label);
+  }
+  async function run() {
+    await push();
+    const toggle = find('[role="switch"]');
+    toggle.click();
+    await push({ note: "失败: 其他操作" });
+    check(toggle.disabled && drain()[0].on === false, "旧反馈不能解除保存中");
+    await push({ tools: [{ ...snapshot.tools[0], enabled: false }], note: "失败: 其他操作" });
+    check(!toggle.disabled && toggle.getAttribute("aria-checked") === "false", "工具回写后应解锁");
+    toggle.click();
+    await tick();
+    drain();
+    await push({ tools: [{ ...snapshot.tools[0], enabled: false }], note: "失败: 其他操作" });
+    check(!toggle.disabled && toggle.getAttribute("aria-checked") === "false", "失败后应恢复原值");
+
+    panel.go("source");
+    await push();
+    const input = find('[placeholder="steamtools/cloud"]');
+    input.value = "  ";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    input.nextElementSibling.click();
+    const [saved] = drain();
+    check(saved?.kind === "set_cloud_root" && saved.value === "", "目录清空应发送空字符串 " + JSON.stringify(saved));
+    const saveUrl = find('[placeholder^="https:"]').nextElementSibling;
+    saveUrl.click();
+    await push();
+    check(saveUrl.disabled && drain()[0].kind === "set_catalog_url_template", "相同 URL 也要等回执");
+    await push();
+    check(!saveUrl.disabled, "相同 URL 已保存");
+
+    panel.go("lua");
+    await push();
+    const picker = find('input[type="file"]');
+    const pick = (...files) => {
+      const transfer = new DataTransfer();
+      for (const file of files) transfer.items.add(file);
+      picker.files = transfer.files;
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    const lua = new File(["sample"], "sample.lua");
+    pick(lua, new File(["zip"], "sample.zip"));
+    await tick();
+    check(!picker.disabled && !drain().length && find(".stt-dropzone-local").textContent.includes("混选"), "混选应拒绝整批");
+    let finish;
+    File.prototype.text = () => new Promise(resolve => { finish = resolve; });
+    pick(lua);
+    await push();
+    check(picker.disabled && !drain().length, "旧的已导入不能打断读取");
+    finish("sample");
+    await push({ note: "失败: 其他操作" });
+    check(picker.disabled && drain()[0].files[0].name === lua.name, "导入等待自己的回执");
+    await push();
+    check(!picker.disabled && !find(".stt-dropzone-local"), "导入回执后恢复选择");
+    const zip = new File([new Uint8Array(512 * 1024), "a"], "sample.zip");
+    async function nextChunk() {
+      for (let i = 0; i < 100 && !window.__SteamToolsIntents.length; i++) await tick();
+      return drain()[0];
+    }
+    pick(zip);
+    const first = await nextChunk();
+    check(first?.index === 0 && first.total === 2 && first.total_bytes === zip.size, "清单包首块");
+    await push({ note: "已导入上一个清单包" });
+    check(picker.disabled, "首块回执不能解锁");
+    const last = await nextChunk();
+    check(last?.upload_id === first.upload_id && last.index === 1 && atob(last.data) === "a", "清单包尾块");
+    await push({ note: "失败: 清单包无效" });
+    check(!picker.disabled, "尾块失败后可重试");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    check(window.__SteamToolsClosed && !window.__SteamToolsPanel, "Escape 关闭面板");
+  }
+  run().then(() => result.value = "PASS", error => result.value = "FAIL " + error.message);
+</script>

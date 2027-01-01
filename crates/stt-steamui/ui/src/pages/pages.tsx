@@ -1,9 +1,9 @@
-import { h } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ConfigIntent, ConfigSnapshot, emitIntent } from "../bridge";
+import { ConfigIntent, ConfigSnapshot, emitIntent, queued } from "../bridge";
 import type { Page } from "../components/nav";
 import { Button, EmptyState, FolderArt, FormRow, Icon, Segmented, Toggle } from "../components/ui";
 import { ConnectPage, TUN_PERMISSION } from "./connect";
+import { filesFromDrop, readBytes, readSelection } from "./import-files";
 import { statusInfo } from "./status";
 
 const CATALOG_LABELS: Record<string, string> = { disabled: "关闭", custom_http: "自定义接口", lua: "本地脚本", community: "社区多源", mock: "开发模式" };
@@ -82,7 +82,8 @@ const TOOL_ICONS: Record<string, string> = {
   connect: "M12 3a9 9 0 100 18 9 9 0 000-18zM3 12h18M12 3c2.8 3.6 2.8 14.4 0 18M12 3c-2.8 3.6-2.8 14.4 0 18",
 };
 
-type FeatureSwitch = { id: string; name: string; detail: string; icon: string; value: (snapshot: ConfigSnapshot) => boolean; intent: (on: boolean) => ConfigIntent };
+type SwitchIntent = Extract<ConfigIntent, { on: boolean }>;
+type FeatureSwitch = { id: string; name: string; detail: string; icon: string; value: (snapshot: ConfigSnapshot) => boolean; intent: (on: boolean) => SwitchIntent };
 
 const FEATURE_SWITCHES: FeatureSwitch[] = [
   { id: "auto_dlc", name: "自动添加 DLC", detail: "刷新清单与导入时自动补 DLC; 关闭只加本体", icon: "M12 3l8 5-8 5-8-5 8-5zM4 13l8 5 8-5", value: (s) => s.catalog_auto_dlc, intent: (on) => ({ kind: "set_catalog_auto_dlc", on }) },
@@ -110,17 +111,17 @@ export function ToolsSummary({ snapshot }: { snapshot: ConfigSnapshot }) {
 }
 
 export function ToolsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
-  const [pending, setPending] = useState<Record<string, boolean>>({});
+  const [pending, setPending] = useState<Record<string, SwitchIntent>>({});
   const rows = [
     ...snapshot.tools.map((tool) => ({
       id: tool.id,
       name: tool.name,
       detail: tool.id === "connect" && snapshot.connect.mode === "tun"
         ? TUN_PERMISSION
-        : TOOL_DESCRIPTIONS[tool.id] || "内置工具",
+        : TOOL_DESCRIPTIONS[tool.id] || tool.detail,
+      diagnostic: tool.detail && tool.id !== "connect" ? `启动时 · ${tool.detail}` : tool.detail,
       icon: TOOL_ICONS[tool.id] || "M12 8v8M8 12h8",
       on: tool.enabled,
-      placeholder: tool.placeholder,
       toggle: (next: boolean) => emitIntent({ kind: "set_tool" as const, id: tool.id, on: next }),
     })),
     ...FEATURE_SWITCHES.map((feature) => ({
@@ -129,42 +130,37 @@ export function ToolsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
       detail: feature.detail,
       icon: feature.icon,
       on: feature.value(snapshot),
-      placeholder: false,
+      diagnostic: undefined,
       toggle: (next: boolean) => emitIntent(feature.intent(next)),
     })),
   ];
-  useEffect(() => {
+  useLayoutEffect(() => {
     setPending((old) => {
-      const next = { ...old };
-      let changed = false;
-      for (const row of rows) {
-        if (next[row.id] === row.on) {
-          delete next[row.id];
-          changed = true;
-        }
+      let next = old;
+      for (const id in old) {
+        if (queued(old[id])) continue;
+        if (next === old) next = { ...old };
+        delete next[id];
       }
-      if (snapshot.note.startsWith("失败")) return Object.keys(next).length ? {} : old;
-      return changed ? next : old;
+      return next;
     });
   }, [snapshot]);
   return (
     <div className="stt-tools">
       {rows.map((row) => {
-        const desired = pending[row.id];
+        const desired = pending[row.id]?.on;
         const isPending = desired !== undefined;
         const on = isPending ? desired : row.on;
-        const state = isPending ? "保存中" : row.placeholder ? "开发中" : "";
         return (
           <div key={row.id} className={`stt-tool-row${on ? " stt-tool-on" : ""}`}>
             <span className="stt-icon-tile" data-tool={row.id}><Icon path={row.icon} /></span>
             <div className="stt-tool-main">
-              <div className="stt-tool-name">{row.name}{state && <span role="status">{state}</span>}</div>
-              <div className="stt-tool-detail">{row.detail}</div>
+              <div className="stt-tool-name">{row.name}{isPending && <span role="status">保存中</span>}</div>
+              <div className="stt-tool-detail" title={row.diagnostic}>{row.detail}</div>
             </div>
-            <Toggle checked={on} disabled={row.placeholder || isPending} label={`${row.placeholder ? "查看" : "切换"} ${row.name}`} onChange={() => {
-              const next = !row.on;
-              setPending((old) => ({ ...old, [row.id]: next }));
-              row.toggle(next);
+            <Toggle checked={on} disabled={isPending} label={`切换 ${row.name}`} onChange={() => {
+              const intent = row.toggle(!row.on);
+              setPending((old) => ({ ...old, [row.id]: intent }));
             }} />
           </div>
         );
@@ -173,15 +169,15 @@ export function ToolsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   );
 }
 
-function PathField({ title, detail, value, placeholder, onSave }: { title: string; detail: string; value: string; placeholder: string; onSave: (value: string) => void }) {
+function PathField({ title, detail, value, placeholder, onSave, allowEmpty }: { title: string; detail: string; value: string; placeholder: string; onSave: (value: string) => void; allowEmpty?: boolean }) {
   const [draft, setDraft] = useState<string | null>(null);
   const current = draft ?? value;
-  useEffect(() => {
+  useLayoutEffect(() => {
     setDraft(null);
   }, [value]);
   const save = () => {
     const trimmed = current.trim();
-    if (!trimmed) return;
+    if (!trimmed && !allowEmpty) return;
     onSave(trimmed);
   };
   return (
@@ -206,19 +202,12 @@ export function ConfigPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   const [catalogDraft, setCatalogDraft] = useState<string | null>(null);
   const catalogDraftValue = catalogDraft ?? snapshot.catalog_url_template;
   const [catalogError, setCatalogError] = useState("");
-  const [catalogBusy, setCatalogBusy] = useState(false);
-  const [catalogPending, setCatalogPending] = useState<string | null>(null);
-  useEffect(() => {
-    if (!catalogPending) return;
-    if (snapshot.note.startsWith("失败")) {
-      setCatalogBusy(false);
-      setCatalogPending(null);
-    } else if (snapshot.catalog_url_template === catalogPending) {
-      setCatalogBusy(false);
-      setCatalogPending(null);
-      setCatalogDraft(null);
-    }
-  }, [catalogPending, snapshot.catalog_url_template, snapshot.note]);
+  const [catalogPending, setCatalogPending] = useState<Extract<ConfigIntent, { kind: "set_catalog_url_template" }> | null>(null);
+  useLayoutEffect(() => {
+    if (!catalogPending || queued(catalogPending)) return;
+    if (snapshot.catalog_url_template === catalogPending.value) setCatalogDraft(null);
+    setCatalogPending(null);
+  }, [snapshot]);
   const saveCatalog = () => {
     const value = catalogDraftValue.trim();
     if (!/^https?:\/\//.test(value) || value.split("{app_id}").length !== 2) {
@@ -226,9 +215,7 @@ export function ConfigPage({ snapshot }: { snapshot: ConfigSnapshot }) {
       return;
     }
     setCatalogError("");
-    setCatalogBusy(true);
-    setCatalogPending(value);
-    emitIntent({ kind: "set_catalog_url_template", value });
+    if (!catalogPending) setCatalogPending(emitIntent({ kind: "set_catalog_url_template", value }));
   };
   const jump = (index: number) => {
     const root = bodyRef.current;
@@ -283,10 +270,10 @@ export function ConfigPage({ snapshot }: { snapshot: ConfigSnapshot }) {
                           aria-describedby={catalogError ? "catalog-url-error" : undefined}
                           placeholder="https://catalog.example/v1/{app_id}"
                           value={catalogDraftValue}
-                          onInput={(event) => { setCatalogBusy(false); setCatalogPending(null); setCatalogError(""); setCatalogDraft((event.currentTarget as HTMLInputElement).value); }}
+                          onInput={(event) => { setCatalogPending(null); setCatalogError(""); setCatalogDraft((event.currentTarget as HTMLInputElement).value); }}
                           onKeyDown={(event) => { if (event.key === "Enter") saveCatalog(); }}
                         />
-                        <Button disabled={catalogBusy} onClick={saveCatalog}>{catalogBusy ? "保存中" : "保存 URL"}</Button>
+                        <Button disabled={!!catalogPending} onClick={saveCatalog}>{catalogPending ? "保存中" : "保存 URL"}</Button>
                       </div>
                     </div>
                   ) : null}
@@ -314,7 +301,7 @@ export function ConfigPage({ snapshot }: { snapshot: ConfigSnapshot }) {
                     control={<Segmented label="存储后端" values={snapshot.cloud_modes} current={snapshot.cloud_mode} labels={CLOUD_MODE_LABELS} onChange={(value) => emitIntent({ kind: "set_cloud_mode", value })} />}
                   />
                   {snapshot.cloud_mode === "local" ? (
-                    <PathField title="仓库目录" detail="相对 Steam, 留空用 steamtools/cloud" value={snapshot.cloud_root} placeholder="steamtools/cloud" onSave={(value) => emitIntent({ kind: "set_cloud_root", value })} />
+                    <PathField allowEmpty title="仓库目录" detail="相对 Steam, 留空用 steamtools/cloud" value={snapshot.cloud_root} placeholder="steamtools/cloud" onSave={(value) => emitIntent({ kind: "set_cloud_root", value })} />
                   ) : null}
                 </>
               ) : null}
@@ -495,48 +482,8 @@ export function AppsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   );
 }
 
-async function readLuaFiles(fileList: FileList | File[]): Promise<Array<{ name: string; body: string }>> {
-  const files = Array.from(fileList as ArrayLike<File>);
-  const out: Array<{ name: string; body: string }> = [];
-  for (const file of files) {
-    const name = String(file.name || "");
-    if (!/\.lua$/i.test(name)) continue;
-    if (file.size > 2 * 1024 * 1024) continue;
-    // CEF 上 File.text() 偶发不可用, 回退 FileReader.
-    let body = "";
-    try {
-      if (typeof file.text === "function") body = await file.text();
-      else {
-        body = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result || ""));
-          reader.onerror = () => reject(reader.error || new Error("read failed"));
-          reader.readAsText(file);
-        });
-      }
-    } catch {
-      continue;
-    }
-    if (!body.trim()) continue;
-    out.push({ name, body });
-    if (out.length >= 16) break;
-  }
-  return out;
-}
-
 const PACKAGE_CHUNK_BYTES = 512 * 1024;
-const PACKAGE_MAX_BYTES = 256 * 1024 * 1024;
 const PACKAGE_CHUNK_INTERVAL_MS = 700;
-
-async function readFileArrayBuffer(file: File): Promise<ArrayBuffer> {
-  if (typeof file.arrayBuffer === "function") return file.arrayBuffer();
-  return new Promise<ArrayBuffer>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as ArrayBuffer);
-    reader.onerror = () => reject(reader.error || new Error("read failed"));
-    reader.readAsArrayBuffer(file);
-  });
-}
 
 function base64FromBytes(bytes: Uint8Array): string {
   let binary = "";
@@ -546,73 +493,6 @@ function base64FromBytes(bytes: Uint8Array): string {
     binary += String.fromCharCode.apply(null, Array.from(part));
   }
   return btoa(binary);
-}
-
-/** CEF / 某些拖源只给 items 不给 files; 文件夹则走 webkit entry. */
-async function filesFromDataTransfer(dt: DataTransfer | null | undefined): Promise<File[]> {
-  if (!dt) return [];
-  const out: File[] = [];
-  const pushFile = (file: File | null | undefined) => {
-    if (!file) return;
-    if (out.some((f) => f.name === file.name && f.size === file.size)) return;
-    out.push(file);
-  };
-
-  if (dt.items && dt.items.length) {
-    const entries: Array<any> = [];
-    for (let i = 0; i < dt.items.length; i += 1) {
-      const item = dt.items[i];
-      if (!item) continue;
-      const entry = typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null;
-      if (entry) entries.push(entry);
-      else if (item.kind === "file") pushFile(item.getAsFile());
-    }
-    if (entries.length) {
-      const stack = entries.slice();
-      while (stack.length && out.length < 64) {
-        const entry = stack.pop();
-        if (!entry) continue;
-        if (entry.isFile) {
-          const file: File | null = await new Promise((resolve) => {
-            try {
-              entry.file((f: File) => resolve(f), () => resolve(null));
-            } catch {
-              resolve(null);
-            }
-          });
-          pushFile(file);
-        } else if (entry.isDirectory && typeof entry.createReader === "function") {
-          const reader = entry.createReader();
-          const kids: any[] = await new Promise((resolve) => {
-            const acc: any[] = [];
-            const pump = () => {
-              try {
-                reader.readEntries(
-                  (batch: any[]) => {
-                    if (!batch || !batch.length) resolve(acc);
-                    else {
-                      acc.push(...batch);
-                      pump();
-                    }
-                  },
-                  () => resolve(acc),
-                );
-              } catch {
-                resolve(acc);
-              }
-            };
-            pump();
-          });
-          for (const kid of kids) stack.push(kid);
-        }
-      }
-    }
-  }
-
-  if (!out.length && dt.files && dt.files.length) {
-    for (let i = 0; i < dt.files.length; i += 1) pushFile(dt.files.item(i));
-  }
-  return out;
 }
 
 function allowDrop(event: any, enabled: boolean): void {
@@ -630,7 +510,8 @@ function allowDrop(event: any, enabled: boolean): void {
 }
 
 export function LuaPage({ snapshot }: { snapshot: ConfigSnapshot }) {
-  const [importBusy, setImportBusy] = useState(false);
+  const [pending, setPending] = useState<"reading" | ConfigIntent | null>(null);
+  const importBusy = pending !== null;
   const [dragOver, setDragOver] = useState(false);
   const [localNote, setLocalNote] = useState("");
   const dropEnabled = snapshot.tools.some((tool) => tool.id === "lua_drop" && tool.enabled);
@@ -665,90 +546,56 @@ export function LuaPage({ snapshot }: { snapshot: ConfigSnapshot }) {
       document.removeEventListener("drop", onDrop, true);
     };
   }, [dropEnabled]);
-  useEffect(() => {
-    if (importBusy && (snapshot.note.startsWith("已导入") || snapshot.note.startsWith("失败") || snapshot.note.startsWith("正在导入"))) {
-      if (!snapshot.note.startsWith("正在导入")) setImportBusy(false);
+  useLayoutEffect(() => {
+    if (pending && pending !== "reading" && !queued(pending)) {
+      setPending(null);
       setLocalNote("");
     }
-  }, [importBusy, snapshot.note]);
+  }, [snapshot]);
   const uploadPackage = async (file: File) => {
-    if (file.size <= 0) {
-      setImportBusy(false);
-      setLocalNote("清单包为空");
-      return;
-    }
-    if (file.size > PACKAGE_MAX_BYTES) {
-      setImportBusy(false);
-      setLocalNote("清单包过大 (最多 256 MB)");
-      return;
-    }
-    let bytes: Uint8Array;
-    try {
-      bytes = new Uint8Array(await readFileArrayBuffer(file));
-    } catch {
-      setImportBusy(false);
-      setLocalNote("读取清单包失败, 请重试");
-      return;
-    }
-    const total = Math.max(1, Math.ceil(bytes.length / PACKAGE_CHUNK_BYTES));
+    const total = Math.ceil(file.size / PACKAGE_CHUNK_BYTES);
     const uploadId = `pkg_${Date.now()}_${Math.floor(Math.random() * 1e9)}`;
     for (let index = 0; index < total; index += 1) {
-      const chunk = bytes.subarray(
-        index * PACKAGE_CHUNK_BYTES,
-        Math.min(bytes.length, (index + 1) * PACKAGE_CHUNK_BYTES),
-      );
-      const data = base64FromBytes(chunk);
-      emitIntent({
+      const offset = index * PACKAGE_CHUNK_BYTES;
+      const chunk = file.slice(offset, offset + PACKAGE_CHUNK_BYTES);
+      const data = base64FromBytes(new Uint8Array(await readBytes(chunk)));
+      const intent = emitIntent({
         kind: "import_package_chunk",
         upload_id: uploadId,
         name: file.name,
         index,
         total,
-        total_bytes: bytes.length,
+        total_bytes: file.size,
         data,
       });
       setLocalNote(`正在上传清单包 ${index + 1}/${total}…`);
       if (index + 1 < total) {
         await new Promise((resolve) => setTimeout(resolve, PACKAGE_CHUNK_INTERVAL_MS));
+      } else {
+        setPending(intent);
       }
     }
     setLocalNote(`正在导入清单包 ${file.name}…`);
   };
-  const importFiles = async (list: FileList | File[] | null, source: "drop" | "picker") => {
+  const importFiles = async (list: File[] | DataTransfer | null) => {
     if (!dropEnabled) {
       setLocalNote("拖放导入已关闭, 请到「工具」页打开");
       return;
     }
     if (importBusy) return;
-    setImportBusy(true);
-    setLocalNote(source === "drop" ? "正在读取拖入的文件…" : "正在读取所选文件…");
+    setPending("reading");
+    setLocalNote("正在读取文件…");
     try {
-      const all = Array.from(list || []);
-      const zips = all.filter((file) => /\.zip$/i.test(String(file.name || "")));
-      if (zips.length > 1) {
-        setImportBusy(false);
-        setLocalNote("一次只能导入一个清单包");
-        return;
+      const { zip, lua } = await readSelection(Array.isArray(list) ? list : await filesFromDrop(list));
+      if (zip) {
+        await uploadPackage(zip);
+      } else {
+        setLocalNote(`正在导入 ${lua.length} 个 Lua…`);
+        setPending(emitIntent({ kind: "import_lua", files: lua }));
       }
-      if (zips.length === 1) {
-        await uploadPackage(zips[0]);
-        return;
-      }
-      const files = await readLuaFiles(all);
-      if (!files.length) {
-        setImportBusy(false);
-        setLocalNote(
-          source === "drop"
-            ? "没有识别到 .lua 或清单包 .zip（CEF 若仍禁止拖入请点「选择文件」）"
-            : "没有识别到 .lua 或 .zip 文件",
-        );
-        return;
-      }
-      setLocalNote(`正在导入 ${files.length} 个 lua…`);
-      emitIntent({ kind: "import_lua", files });
-    } catch {
-      setImportBusy(false);
-      setLocalNote("读取文件失败, 请重试或改用「选择文件」");
+    } catch (error) {
+      setPending(null);
+      setLocalNote(error instanceof Error ? error.message : "读取失败, 请重新选择文件");
     }
   };
   return (
@@ -766,37 +613,13 @@ export function LuaPage({ snapshot }: { snapshot: ConfigSnapshot }) {
         onDrop={(event) => {
           allowDrop(event, dropEnabled);
           setDragOver(false);
-          if (!dropEnabled) {
-            setLocalNote("拖放导入已关闭, 请到「工具」页打开");
-            return;
-          }
-          // DataTransfer 在 drop 回调返回后会失效; 必须同步摘 File,
-          // 目录 entry 的异步读取尽量在同一 tick 启动.
-          const dt = event.dataTransfer;
-          const syncFiles: File[] = [];
-          if (dt?.files) {
-            for (let i = 0; i < dt.files.length; i += 1) {
-              const f = dt.files.item(i);
-              if (f) syncFiles.push(f);
-            }
-          }
-          void (async () => {
-            let files = syncFiles;
-            if (!files.length) {
-              try {
-                files = await filesFromDataTransfer(dt);
-              } catch {
-                files = [];
-              }
-            }
-            await importFiles(files, "drop");
-          })();
+          void importFiles(event.dataTransfer);
         }}
       >
         <FolderArt />
         <div className="stt-dropzone-title">{importBusy ? "正在导入…" : dragOver ? "松开即可导入" : dropEnabled ? "拖入 .lua / .zip 清单包" : "拖放导入已关闭"}</div>
         <div className="stt-dropzone-detail">{dropEnabled ? "支持多个文件与文件夹" : "在「工具」页打开「拖放导入」后可用"}</div>
-        {localNote ? <div className="stt-dropzone-local">{localNote}</div> : null}
+        {localNote ? <div className="stt-dropzone-local" role="status">{localNote}</div> : null}
         {dropEnabled ? (
           <label
             className="stt-dropzone-pick"
@@ -809,7 +632,7 @@ export function LuaPage({ snapshot }: { snapshot: ConfigSnapshot }) {
               if (input) input.click();
             }}
           >
-            <input type="file" accept=".lua,.zip,text/plain,text/*" multiple disabled={importBusy} onChange={(event) => { void importFiles(event.currentTarget.files, "picker"); event.currentTarget.value = ""; }} />
+            <input type="file" accept=".lua,.zip" multiple disabled={importBusy} onChange={(event) => { void importFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ""; }} />
             {importBusy ? "导入中" : "选择文件"}
           </label>
         ) : null}
