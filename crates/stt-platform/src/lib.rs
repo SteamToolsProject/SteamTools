@@ -58,6 +58,64 @@ pub const DATA_DIR_NAME: &str = "steamtools";
 pub const LEGACY_DATA_DIR_NAME: &str = "opensteamtool";
 pub const HOST_DLL_NAME: &str = "stbase.dll";
 
+/// 取当前用户的首选 Windows 显示语言. 仅在列表不可用时使用区域格式.
+pub fn user_interface_language() -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Globalization::{
+        GetUserDefaultLocaleName, GetUserPreferredUILanguages, MUI_LANGUAGE_NAME,
+    };
+
+    let (mut count, mut len) = (0, 0);
+    // # Safety
+    // 首次只查询 UTF-16 缓冲区长度, 第二次传入对应容量, 调用后不保留指针.
+    unsafe {
+        if GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, PWSTR::null(), &mut len)
+            .is_ok()
+            && len > 1
+        {
+            let mut buf = vec![0; len as usize];
+            if GetUserPreferredUILanguages(
+                MUI_LANGUAGE_NAME,
+                &mut count,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok()
+            {
+                if let Some(name) = buf.split(|c| *c == 0).next().filter(|s| !s.is_empty()) {
+                    return String::from_utf16(name).ok();
+                }
+            }
+        }
+        let mut buf = [0; 85];
+        let n = GetUserDefaultLocaleName(&mut buf);
+        if n > 1 {
+            return String::from_utf16(&buf[..n as usize - 1]).ok();
+        }
+    }
+    None
+}
+
+/// 账号写入由本机窗口确认, 网页不能代为同意. 调用方应在工作线程等待.
+pub fn confirm_achievement_changes(title: &str, message: &str) -> bool {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND,
+    };
+    let caption = HSTRING::from(format!("SteamTools · {title}"));
+    let text = HSTRING::from(message);
+    // # Safety
+    // 文本在同步调用返回前有效, 取消或窗口创建失败都拒绝写入.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+        ) == IDOK
+    }
+}
+
 pub fn pattern_cache_dir(steam_root: &Path, component: &str) -> PathBuf {
     data_dir(steam_root).join("pattern").join(component)
 }
