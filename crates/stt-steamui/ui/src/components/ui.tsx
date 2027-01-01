@@ -1,5 +1,4 @@
 import type { ComponentChildren, JSX } from "preact";
-import { h } from "preact";
 
 export function Icon({ path }: { path: string }) {
   return (

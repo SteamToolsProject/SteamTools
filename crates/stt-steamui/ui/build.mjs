@@ -1,5 +1,5 @@
 import { build, transform } from "esbuild";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7,14 +7,7 @@ const root = dirname(fileURLToPath(import.meta.url));
 const output = resolve(root, "embed/panel.iife.js");
 const maxBytes = 96 * 1024;
 const verify = process.argv.includes("--verify");
-let previous = null;
-try {
-  previous = await readFile(output, "utf8");
-} catch {
-  // 首次构建没有旧产物, 由普通 build 生成.
-}
-
-await build({
+const { outputFiles } = await build({
   entryPoints: [resolve(root, "src/main.tsx")],
   bundle: true,
   format: "iife",
@@ -23,6 +16,7 @@ await build({
   minify: true,
   legalComments: "none",
   outfile: output,
+  write: false,
   charset: "utf8",
   plugins: [
     {
@@ -44,12 +38,7 @@ await build({
   logLevel: "warning"
 });
 
-const size = (await stat(output)).size;
-if (size > maxBytes) {
-  throw new Error(`panel bundle is ${size} bytes, limit is ${maxBytes}`);
-}
-
-const source = await readFile(output, "utf8");
+const source = outputFiles[0].text;
 for (const marker of ["stt-panel", "__SteamToolsPanel", "__SteamToolsIntents", "__SteamToolsClose"]) {
   if (!source.includes(marker)) throw new Error(`bundle is missing ${marker}`);
 }
@@ -63,18 +52,23 @@ for (const forbidden of ["fetch(", "XMLHttpRequest", "WebSocket", "window.open",
 const normalizeEol = (text) =>
   text.replace(/\\r\\n/gu, "\\n").replace(/\r\n?/gu, "\n").replace(/\s+$/u, "") + "\n";
 const normalized = normalizeEol(source);
-const previousNorm = previous === null ? null : normalizeEol(previous);
-if (verify && previousNorm !== null && previousNorm !== normalized) {
+const size = Buffer.byteLength(normalized);
+if (size > maxBytes) {
+  throw new Error(`panel bundle is ${size} bytes, limit is ${maxBytes}`);
+}
+const previousNorm = verify ? normalizeEol(await readFile(output, "utf8")) : null;
+if (verify && previousNorm !== normalized) {
   // 定位首个差异, 便于区分环境性差异 (行尾/空白) 与真实产物漂移.
   let i = 0;
   const max = Math.min(previousNorm.length, normalized.length);
   while (i < max && previousNorm.charCodeAt(i) === normalized.charCodeAt(i)) i += 1;
-  const prevChunk = previousNorm.slice(Math.max(0, i - 40), i + 40);
-  const newChunk = normalized.slice(Math.max(0, i - 40), i + 40);
   throw new Error(
     `embed/panel.iife.js is stale; run npm run build ` +
       `(first diff at ${i}, prev=${previousNorm.length} new=${normalized.length})`
   );
 }
-await writeFile(output, normalized, "utf8");
+if (!verify) {
+  await mkdir(dirname(output), { recursive: true });
+  await writeFile(output, normalized, "utf8");
+}
 console.log(`panel.iife.js: ${size} bytes`);

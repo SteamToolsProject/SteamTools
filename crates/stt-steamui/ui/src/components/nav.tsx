@@ -1,4 +1,3 @@
-import { h } from "preact";
 import { Icon } from "./ui";
 
 export type Page = "tools" | "source" | "apps" | "lua" | "connect" | "status";
