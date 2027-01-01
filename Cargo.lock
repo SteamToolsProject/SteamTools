@@ -633,7 +633,7 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "stt-catalog"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "aes",
  "keyvalues-parser",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "stt-config"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "mlua",
  "serde",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "stt-connect"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "sha2",
  "thiserror",
@@ -673,11 +673,11 @@ dependencies = [
 
 [[package]]
 name = "stt-core"
-version = "0.4.1"
+version = "0.4.2"
 
 [[package]]
 name = "stt-hook"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "thiserror",
  "windows",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "stt-host"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "flate2",
  "serde_json",
@@ -707,15 +707,15 @@ dependencies = [
 
 [[package]]
 name = "stt-loader-dwmapi"
-version = "0.4.1"
+version = "0.4.2"
 
 [[package]]
 name = "stt-loader-xinput"
-version = "0.4.1"
+version = "0.4.2"
 
 [[package]]
 name = "stt-metadata"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "stt-platform"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "sha2",
  "thiserror",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "stt-steamclient"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -751,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "stt-steamui"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde_json",
  "stt-config",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "stt-store-accel"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rustls",
  "serde",
@@ -779,11 +779,11 @@ dependencies = [
 
 [[package]]
 name = "stt-test-support"
-version = "0.4.1"
+version = "0.4.2"
 
 [[package]]
 name = "stt-update"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "stt-platform",
  "stt-test-support",
