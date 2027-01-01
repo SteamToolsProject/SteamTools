@@ -1,8 +1,10 @@
 import { h } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ConfigIntent, ConfigSnapshot, emitIntent } from "../bridge";
-import { Button, EmptyState, FormRow, Icon, Segmented, Toggle } from "../components/ui";
+import type { Page } from "../components/nav";
+import { Button, EmptyState, FolderArt, FormRow, Icon, Segmented, Toggle } from "../components/ui";
 import { ConnectPage, TUN_PERMISSION } from "./connect";
+import { statusInfo } from "./status";
 
 const CATALOG_LABELS: Record<string, string> = { disabled: "关闭", custom_http: "自定义接口", lua: "本地脚本", community: "社区多源", mock: "开发模式" };
 
@@ -10,12 +12,6 @@ const MANIFEST_LABELS: Record<string, string> = { "20770407": "20770407", manife
 
 const IPC_FORGE_LABELS: Record<string, string> = { off: "关闭", record: "仅记录", forge: "启用" };
 const CLOUD_MODE_LABELS: Record<string, string> = { local: "本地仓库", steam760: "Steam 760 云" };
-
-function channelLabel(channel: string): string {
-  if (channel === "pipe") return "高速通道";
-  if (channel.startsWith("127.")) return "兼容通道";
-  return channel;
-}
 
 const TOOL_DESCRIPTIONS: Record<string, string> = {
   catalog_add: "商店页显示「添加入库」按钮",
@@ -96,6 +92,23 @@ const FEATURE_SWITCHES: FeatureSwitch[] = [
   { id: "game_inject", name: "游戏进程注入", detail: "仅对识别的游戏进程按架构注入一次; 先到配置页填库路径", icon: "M9 3v5m6-5v5M7 8h10v4a5 5 0 01-10 0V8zM12 17v4", value: (s) => s.inject_enabled, intent: (on) => ({ kind: "set_inject_enabled", on }) },
 ];
 
+function toolCounts(snapshot: ConfigSnapshot) {
+  const flags = [...snapshot.tools.map(tool => tool.enabled), ...FEATURE_SWITCHES.map(feature => feature.value(snapshot))];
+  return { enabled: flags.filter(Boolean).length, total: flags.length };
+}
+
+export function ToolsSummary({ snapshot }: { snapshot: ConfigSnapshot }) {
+  const { enabled, total } = toolCounts(snapshot);
+  return (
+    <div className="stt-tools-head">
+      <span>已启用 <b>{enabled}</b> / {total}</span>
+      <span className="stt-tools-meter" aria-hidden="true">
+        {Array.from({ length: total }, (_, i) => <i key={i} className={i < enabled ? "stt-lit" : ""} />)}
+      </span>
+    </div>
+  );
+}
+
 export function ToolsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   const [pending, setPending] = useState<Record<string, boolean>>({});
   const rows = [
@@ -120,9 +133,6 @@ export function ToolsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
       toggle: (next: boolean) => emitIntent(feature.intent(next)),
     })),
   ];
-  const enabled = rows.filter((row) => row.on).length;
-  const total = rows.length;
-  const percent = total ? Math.round((enabled / total) * 100) : 0;
   useEffect(() => {
     setPending((old) => {
       const next = { ...old };
@@ -139,29 +149,26 @@ export function ToolsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   }, [snapshot]);
   return (
     <div className="stt-tools">
-      <div className="stt-tools-head">
-        <span>已启用 <b>{enabled}</b> / {total}</span>
-        <span className="stt-tools-meter"><i style={{ width: `${percent}%` }} /></span>
-      </div>
-      <div className="stt-tools-list">
-        {rows.map((row) => {
-          const desired = pending[row.id];
-          const isPending = desired !== undefined;
-          const on = isPending ? desired : row.on;
-          const state = isPending ? "保存中" : row.placeholder ? "开发中" : on ? "已启用" : "已关闭";
-          return (
-            <div key={row.id} className={`stt-tool-row${on ? " stt-tool-on" : ""}`}>
-              <span className="stt-icon-tile"><Icon path={row.icon} /></span>
-              <div className="stt-tool-main">
-                <div className="stt-tool-name">{row.name}</div>
-                <div className="stt-tool-detail">{row.detail}</div>
-              </div>
-              <span className={`stt-tool-state${isPending || on ? " stt-tool-state-on" : ""}`}>{state}</span>
-              <Toggle checked={on} disabled={row.placeholder || isPending} label={`${row.placeholder ? "查看" : "切换"} ${row.name}`} onChange={() => { const next = !row.on; setPending((old) => ({ ...old, [row.id]: next })); row.toggle(next); }} />
+      {rows.map((row) => {
+        const desired = pending[row.id];
+        const isPending = desired !== undefined;
+        const on = isPending ? desired : row.on;
+        const state = isPending ? "保存中" : row.placeholder ? "开发中" : "";
+        return (
+          <div key={row.id} className={`stt-tool-row${on ? " stt-tool-on" : ""}`}>
+            <span className="stt-icon-tile" data-tool={row.id}><Icon path={row.icon} /></span>
+            <div className="stt-tool-main">
+              <div className="stt-tool-name">{row.name}{state && <span role="status">{state}</span>}</div>
+              <div className="stt-tool-detail">{row.detail}</div>
             </div>
-          );
-        })}
-      </div>
+            <Toggle checked={on} disabled={row.placeholder || isPending} label={`${row.placeholder ? "查看" : "切换"} ${row.name}`} onChange={() => {
+              const next = !row.on;
+              setPending((old) => ({ ...old, [row.id]: next }));
+              row.toggle(next);
+            }} />
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -233,7 +240,7 @@ export function ConfigPage({ snapshot }: { snapshot: ConfigSnapshot }) {
     pinRef.current = 1;
     clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => { pinRef.current = 0; }, 1500);
-    root.scrollTo({ top, behavior: "smooth" });
+    root.scrollTo({ top, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
   };
   const track = (event: Event) => {
     if (pinRef.current) return;
@@ -437,7 +444,7 @@ export function AppsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
           <span className="stt-search-icon" aria-hidden="true">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.5" /><path d="M10.5 10.5L14 14" /></svg>
           </span>
-          <input className="stt-search" type="text" placeholder="搜索名称或 AppID…" value={query} onInput={(event) => setQuery((event.currentTarget as HTMLInputElement).value)} />
+          <input className="stt-search" type="text" aria-label="搜索名称或 AppID" placeholder="搜索名称或 AppID…" value={query} onInput={(event) => setQuery((event.currentTarget as HTMLInputElement).value)} />
         </div>
       </div>
       {filtered.length === 0 ? (
@@ -786,18 +793,14 @@ export function LuaPage({ snapshot }: { snapshot: ConfigSnapshot }) {
           })();
         }}
       >
-        <div className="stt-dropzone-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 4v11m0 0-4-4m4 4 4-4" />
-            <path d="M4.5 17.5V19a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-1.5" />
-          </svg>
-        </div>
+        <FolderArt />
         <div className="stt-dropzone-title">{importBusy ? "正在导入…" : dragOver ? "松开即可导入" : dropEnabled ? "拖入 .lua / .zip 清单包" : "拖放导入已关闭"}</div>
         <div className="stt-dropzone-detail">{dropEnabled ? "支持多个文件与文件夹" : "在「工具」页打开「拖放导入」后可用"}</div>
         {localNote ? <div className="stt-dropzone-local">{localNote}</div> : null}
         {dropEnabled ? (
           <label
             className="stt-dropzone-pick"
+            role="button"
             tabIndex={0}
             onKeyDown={(event) => {
               if (event.key !== "Enter" && event.key !== " ") return;
@@ -815,42 +818,87 @@ export function LuaPage({ snapshot }: { snapshot: ConfigSnapshot }) {
   );
 }
 
-export function StatusPage({ snapshot }: { snapshot: ConfigSnapshot }) {
-  const enabled = snapshot.tools.filter((tool) => tool.enabled).length;
-  const connected = Boolean(snapshot.channel);
+function StatusMonitor({ connected }: { connected: boolean }) {
+  return (
+    <svg className="stt-monitor" viewBox="0 0 40 36" shape-rendering="crispEdges" aria-hidden="true">
+      <path fill="#121c2b" d="M4 8h32v18H4zM7 32h26v2H7z" />
+      <path fill="#58789b" d="M15 26h10v4h5v2H10v-2h5zM4 4h32v2h2v19h-2v2H4v-2H2V6h2z" />
+      <path fill="#9cbcd7" d="M4 3h30v2h2v18h-2v2H4v-2H2V5h2zM10 29h18v2H10z" />
+      <path fill="#daeafa" d="M4 3h30v1H4zM2 5h1v18H2z" />
+      <path fill="#101e31" d="M5 6h28v15H5z" />
+      <path fill="#203d56" d="M6 7h18v2h-4v2h-4v2h-4v2H6z" />
+      <path fill={connected ? "var(--stt-live)" : "#ffcf83"} d={connected
+        ? "M8 14h6v-3h2V9h2v4h2v3h2v-3h8v2h-6v3h-6v-3h-2v1H8zM30 22h3v2h-3z"
+        : "M9 13h4v2H9zm8 0h4v2h-4zm8 0h4v2h-4zM30 22h3v2h-3z"} />
+    </svg>
+  );
+}
+
+const ABOUT_ICONS: Record<string, string> = {
+  开源组件: "M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16",
+  参考项目: "M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14",
+  免责声明: "M12 3 4 6v6q0 6 8 10 8-4 8-10V6zM12 8v5m0 3v.1"
+};
+
+type PageProps = { snapshot: ConfigSnapshot; onSelect: (page: Page) => void };
+
+export function StatusPage({ snapshot, onSelect }: PageProps) {
+  const { enabled, total } = toolCounts(snapshot);
+  const { games, channel, message, tone } = statusInfo(snapshot);
   return (
     <div className="stt-status-page">
-      <div className="stt-in">
-        <div className="stt-in-r">
-          <span className="stt-in-t">连接状态</span>
-          <span className="stt-in-x">
-            <span className={`stt-in-dot${connected ? " stt-in-on" : ""}`} />
-            {connected ? "已连接" : "等待连接"}
-            <span className="stt-in-sub"> · {connected ? channelLabel(snapshot.channel) : "SteamTools 与客户端界面之间的连接"}</span>
-          </span>
-          <span className="stt-in-v">v{snapshot.version || "?"}</span>
-        </div>
-        <div className="stt-in-r"><span className="stt-in-t">已管理应用</span><span className="stt-in-x"><b>{snapshot.owned_count}</b></span></div>
-        <div className="stt-in-r"><span className="stt-in-t">已启用工具</span><span className="stt-in-x"><b>{enabled}</b> / {snapshot.tools.length}</span></div>
-        <div className="stt-in-r"><span className="stt-in-t">自动更新</span><span className="stt-in-x">{snapshot.update_status || "检查中"}</span></div>
-      </div>
-      <div className="stt-in stt-ab">
-        {snapshot.about.map(([label, text]) => (
-          <div key={label} className="stt-in-r">
-            <span className="stt-in-t">{label}</span>
-            <span className="stt-in-x">{text}</span>
+      <section className="stt-overview" aria-label="运行概览">
+        <div className="stt-device">
+          <StatusMonitor connected={Boolean(snapshot.channel)} />
+          <div>
+            <strong>SteamTools</strong> <span>v{snapshot.version || "?"}</span>
+            <div>{channel}</div>
           </div>
-        ))}
-      </div>
+        </div>
+        <button type="button" className="stt-metric" onClick={() => onSelect("apps")}>
+          <span>已添加游戏<Icon path="M9 6l6 6-6 6" /></span>
+          <b>{games}</b>
+        </button>
+        <button type="button" className="stt-metric" onClick={() => onSelect("tools")}>
+          <span>已启用工具<Icon path="M9 6l6 6-6 6" /></span>
+          <b>{enabled} <small>/ {total}</small></b>
+        </button>
+        <div className="stt-update">
+          <Icon path={REFRESH_ICON} />
+          <span>自动更新</span>
+          <span role="status" data-tone={tone}>
+            {tone === "ok" && <Icon path="M4 12l5 5L20 6" />}
+            {tone === "error" && <Icon path="M12 3a9 9 0 100 18 9 9 0 000-18M12 7v6m0 3v.1" />}
+            {message}
+          </span>
+        </div>
+      </section>
+      {snapshot.about.map(([label, text]) => {
+        const notice = label === "免责声明";
+        const parts = text.split(" · ");
+        const license = parts.length > 1 && /^许可证[:：]/.test(parts[parts.length - 1]) ? parts.pop() : undefined;
+        return (
+          <section key={label} className={notice ? "stt-credit stt-disclaimer" : "stt-credit"}>
+            <Icon path={ABOUT_ICONS[label] || "M12 3a9 9 0 100 18 9 9 0 000-18M12 7v.1M12 11v6"} />
+            <h2>{label}</h2>
+            {parts.length > 1 ? (
+              <ul>{parts.map((part, i) => (
+                <li key={i}>{i > 0 && <span aria-hidden="true"> · </span>}{part}</li>
+              ))}</ul>
+            ) : <p>{parts[0]}</p>}
+            {license && <p className="stt-license">{license}</p>}
+          </section>
+        );
+      })}
     </div>
   );
 }
 
-export function PageBody({ page, snapshot }: { page: string; snapshot: ConfigSnapshot }) {
+export function PageBody({ page, snapshot, onSelect }: PageProps & { page: Page }) {
   if (page === "source") return <ConfigPage snapshot={snapshot} />;
   if (page === "apps") return <AppsPage snapshot={snapshot} />;
   if (page === "lua") return <LuaPage snapshot={snapshot} />;
   if (page === "connect") return <ConnectPage snapshot={snapshot} />;
-  if (page === "status") return <StatusPage snapshot={snapshot} />;
+  if (page === "status") return <StatusPage snapshot={snapshot} onSelect={onSelect} />;
   return <ToolsPage snapshot={snapshot} />;
 }

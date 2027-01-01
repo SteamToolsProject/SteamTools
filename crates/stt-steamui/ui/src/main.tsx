@@ -3,8 +3,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import css from "./panel.css";
 import connectCSS from "./pages/connect.css";
 import { ConfigSnapshot, EMPTY_SNAPSHOT, emitIntent } from "./bridge";
-import { SideNav, Page, PAGES, isPage, pageTitle } from "./components/nav";
-import { PageBody } from "./pages/pages";
+import { NightSky, SideNav, Page, PAGES, isPage, pageTitle } from "./components/nav";
+import { PageBody, ToolsSummary } from "./pages/pages";
 import { ConnectHeader } from "./pages/connect";
 import { LoadingState } from "./components/ui";
 
@@ -162,6 +162,10 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
   };
   useLayoutEffect(() => {
     bodyRef.current?.scrollTo(0, 0);
+    // 概览按钮切页后会卸载, 把焦点交给对应的导航项.
+    if (dir && document.activeElement === document.body) {
+      drag.layer.current?.querySelector<HTMLButtonElement>(".stt-nav-active")?.focus();
+    }
   }, [page]);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -178,37 +182,34 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
       <div className="stt-dialog" role="dialog" aria-modal="true" aria-label="SteamTools 设置">
         <aside className="stt-sidebar">
           <div className="stt-brand" title="SteamTools">
-            <svg className="stt-brand-logo" viewBox="0 0 256 256" aria-hidden="true">
-              <rect width="256" height="256" rx="56" fill="#171a21" />
-              <g transform="translate(64,64) scale(5.3333)" fill="none" stroke="#66c0f4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="7 10 12 15 17 10" />
-                <line x1="12" y1="15" x2="12" y2="3" />
-              </g>
+            <svg className="stt-brand-logo" viewBox="0 0 32 32" aria-hidden="true">
+              <path fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" d="M25 19v4a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-4M11 14l5 5 5-5M16 19V7" />
             </svg>
+            <span>SteamTools</span>
           </div>
           <SideNav page={page} onSelect={selectPage} />
-          <div className="stt-sidebar-footer" title={`版本 v${snapshot.version || "?"}`}>v{snapshot.version || "?"}</div>
+          <div className="stt-sidebar-footer">
+            <NightSky />
+            <span title={`版本 v${snapshot.version || "?"}`}>v{snapshot.version || "?"}</span>
+          </div>
         </aside>
         <section className="stt-pane">
           <header className={`stt-header${page === "connect" ? " stt-header-connect" : ""}`} title="拖动移动面板, 双击居中" onPointerDown={drag.start} onPointerMove={drag.update} onPointerUp={drag.finish} onPointerCancel={drag.finish} onLostPointerCapture={drag.finish} onDblClick={drag.reset}>
-            <h1 className={`stt-title${dir ? " stt-title-anim" : ""}`} key={page}>
-              <span className="stt-drag-grip" aria-hidden="true">
-                <svg viewBox="0 0 10 16" fill="currentColor"><circle cx="3" cy="3.5" r="1.1" /><circle cx="7" cy="3.5" r="1.1" /><circle cx="3" cy="8" r="1.1" /><circle cx="7" cy="8" r="1.1" /><circle cx="3" cy="12.5" r="1.1" /><circle cx="7" cy="12.5" r="1.1" /></svg>
-              </span>
-              {pageTitle(page)}
-            </h1>
+            <h1 className={`stt-title${dir ? " stt-title-anim" : ""}`} key={page}>{pageTitle(page)}</h1>
+            {page === "tools" && snapshot.tools.length > 0 && <ToolsSummary snapshot={snapshot} />}
             <div className="stt-header-actions">
               {page === "connect" && snapshot.tools.length ? <ConnectHeader snapshot={snapshot} /> : (
                 <span className={`stt-connection${snapshot.channel ? " stt-connection-on" : ""}`}><span className="stt-connection-dot" />{snapshot.channel ? "已连接" : "等待连接"}</span>
               )}
-              <button ref={closeRef} type="button" className="stt-close" aria-label="关闭设置" onClick={onClose}><span aria-hidden="true">×</span></button>
+              <button ref={closeRef} type="button" className="stt-close" aria-label="关闭设置" onClick={onClose}>
+                <svg className="stt-nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M5 5l10 10M15 5 5 15" /></svg>
+              </button>
             </div>
           </header>
           <main className={`stt-body${page === "source" ? " stt-body-config" : page === "connect" ? " stt-body-connect" : ""}`} ref={bodyRef}>
             {snapshot.tools.length ? (
               <div key={page} className={`stt-page${dir ? ` stt-page-${dir > 0 ? "next" : "prev"}` : ""}`}>
-                <PageBody page={page} snapshot={snapshot} />
+                <PageBody page={page} snapshot={snapshot} onSelect={selectPage} />
               </div>
             ) : <LoadingState />}
           </main>
@@ -239,7 +240,8 @@ function PanelApp({ snapshot, onClose }: { snapshot: ConfigSnapshot; onClose: ()
   const onKey = (event: KeyboardEvent) => {
     if (event.key === "Escape") close();
     if (event.key !== "Tab" || !root.contains(document.activeElement)) return;
-    const focusable = Array.from(root.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'));
+    const focusable = Array.from(root.querySelectorAll<HTMLElement>('button, input, summary, [tabindex]'))
+      .filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && !el.closest("[inert]") && el.getClientRects().length);
     if (!focusable.length) return;
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
