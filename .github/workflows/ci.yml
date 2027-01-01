@@ -75,6 +75,8 @@ jobs:
           sccache-version: 0.17.0
       - name: Clippy (all targets, all features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Check stt-host without default features
+        run: cargo check --locked -p stt-host --no-default-features --all-targets
 
   test:
     needs: changes
