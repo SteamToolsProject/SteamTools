@@ -8,10 +8,13 @@ const
   Danger = $9292FF;
 
 var
-  Heading, Description, Note: TNewStaticText;
+  Heading, Description, Note, VersionText: TNewStaticText;
   ReviewPath, ResultPath: TNewEdit;
   ActionFace, BrowseFace, BackFace, CancelFace: TPanel;
-  BlockReason: String;
+  ManageButton: TNewButton;
+  ManageFace: TPanel;
+  ManagementDone, ManagementNotice: Boolean;
+  BlockReason, BlockedFiles: String;
 
 procedure Place(Control: TControl; X, Y, W, H: Integer);
 begin
@@ -136,7 +139,6 @@ begin
 end;
 
 procedure BuildLayout;
-var VersionText: TNewStaticText;
 begin
   with WizardForm do
   begin
@@ -188,7 +190,80 @@ begin
     BackFace := StyleButton(BackButton, 434, 414, 94, False);
     ActionFace := StyleButton(NextButton, 540, 414, 140, True);
     CancelFace := StyleButton(CancelButton, 328, 414, 94, False);
+    ManageButton := TNewButton.Create(WizardForm);
+    ManageButton.Parent := WizardForm;
+    ManageButton.OnClick := @ManageClick;
+    ManageFace := StyleButton(ManageButton, 126, 414, 190, False);
+    ManageButton.Hide;
   end;
+end;
+
+procedure ShowPaused;
+begin
+  WizardForm.NextButton.Caption := Ui('重新检测', 'Scan again');
+  Note.Caption := CoreName(1) + ', ' + CoreName(2);
+  if CanManage then
+  begin
+    if PauseMask = 3 then
+    begin
+      Heading.Caption := Ui('SteamTools 已暂停', 'SteamTools is paused');
+      Description.Caption := Ui('两个同名文件已暂存。要恢复使用或更新，请先退出 Steam，再点击「恢复 SteamTools」。',
+        'Both files are saved. Exit Steam and restore them before using or updating SteamTools.');
+    end
+    else
+    begin
+      Heading.Caption := Ui('上次操作未完成', 'An earlier change was interrupted');
+      Description.Caption := Ui('已核对原件和暂存文件。请先退出 Steam，再恢复 SteamTools。',
+        'All files were verified. Exit Steam and restore SteamTools.');
+    end;
+    Exit;
+  end;
+  Note.Font.Color := Sunrise;
+  if PauseIssue <> '' then
+  begin
+    Heading.Caption := Ui('原位置已有同名文件', 'Original file names are in use');
+    Description.Caption := Ui('暂存文件和现有文件均已保留。请先在其他工具中停用下列文件，再重新检测。',
+      'Both copies were kept. Disable the files below in the other tool, then scan again.');
+    if OstVersion <> '' then
+      Description.Caption := Format(Ui('原位置的文件与 OpenSteamTool %s 匹配。两套文件均已保留，请先处理同名冲突。',
+        'Files match OpenSteamTool %s. Both sets were kept. Resolve the conflict first.'), [OstVersion]);
+    Note.Caption := PauseIssue;
+  end
+  else
+  begin
+    Heading.Caption := Ui('暂存文件需要核对', 'Saved files need review');
+    Description.Caption := Ui('无法核对整套文件。请使用对应版本的安装器，检查文件、安装记录和更新备份。',
+      'Use the matching installer. Check the files, installation record and update backups.');
+    Note.Caption := Ui('已保留所有文件。', 'All files kept.');
+  end;
+end;
+
+procedure ShowManagementResult(const MessageText: string; Succeeded: Boolean);
+begin
+  ManagementNotice := True;
+  ManagementDone := Succeeded;
+  Heading.Caption := MessageText;
+  if Succeeded then
+  begin
+    WizardForm.CancelButton.Caption := Ui('关闭', 'Close');
+    CancelFace.Caption := WizardForm.CancelButton.Caption;
+    if PauseMask = 0 then
+      Description.Caption := Ui('两个文件已恢复并通过校验。配置和脚本保持不变。',
+        'Both files were restored and verified. Settings and scripts were kept.')
+    else
+      Description.Caption := Ui('两个同名文件已移到暂存位置。可重新打开安装器恢复，其他工具的文件未改动。',
+        'Both names are free. Reopen setup to restore the files. Other tools were left unchanged.');
+  end
+  else
+  begin
+    Heading.Font.Color := Sunrise;
+    Description.Caption := Ui('请核对当前目录、文件占用和写入权限，再点「重新检测」。',
+      'Check the folder, file locks and permissions, then scan again.');
+  end;
+  ManageButton.Hide;
+  VersionText.Show;
+  WizardForm.NextButton.Caption := Ui('重新检测', 'Scan again');
+  ActionFace.Caption := WizardForm.NextButton.Caption;
 end;
 
 procedure ShowPreparation;
@@ -200,8 +275,14 @@ begin
       Heading.Caption := Ui('暂时无法安装', 'Installation paused');
       Description.Caption := BlockReason;
       Description.Font.Color := Sunrise;
-      Note.Caption := Ui('处理后，点击「返回」重新确认安装目录。',
-        'Once resolved, go back and review your Steam folder.');
+      if BlockedFiles <> '' then
+      begin
+        Note.Caption := BlockedFiles;
+        Note.Font.Color := Sunrise;
+      end
+      else
+        Note.Caption := Ui('处理后，点击「返回」重新确认安装目录。',
+          'Once resolved, go back and review your Steam folder.');
       OuterNotebook.Hide;
       if not NextButton.Enabled then
       begin
@@ -228,10 +309,14 @@ begin
   end;
 end;
 
-procedure ShowPage(ID: Integer);
+procedure ShowPage(ID: Integer; Rescanned: Boolean);
 begin
   with WizardForm do
   begin
+    ManagementDone := False;
+    ManagementNotice := False;
+    ManageButton.Hide;
+    VersionText.Show;
     Note.Caption := '';
     Note.Font.Color := TextSoft;
     Heading.Font.Color := TextMain;
@@ -272,20 +357,61 @@ begin
           ReadyMemo.Hide;
           ReviewPath.Text := ReviewedDir;
           ReviewPath.SelStart := 0;
-          if ReviewedFiles <> '' then
+          if CanManage and not WizardSilent then
           begin
-            Heading.Caption := Ui('将替换同名文件', 'Replace existing files?');
-            Description.Caption := Ui('这些文件可能来自旧版或其他工具。若不确定来源，请返回检查目录。',
-              'These files may belong to another tool. If unsure, go back and check the folder.');
-            Note.Caption := ReviewedFiles;
+            if PauseMask = 0 then ManageButton.Caption := Ui('暂停 SteamTools', 'Pause SteamTools')
+            else ManageButton.Caption := Ui('恢复 SteamTools', 'Restore SteamTools');
+            ManageFace.Caption := ManageButton.Caption;
+            VersionText.Hide;
+            ManageButton.Show;
+          end;
+          if PauseMask <> 0 then ShowPaused
+          else if Conflicts <> '' then
+          begin
+            if Rescanned then
+              Heading.Caption := Ui('重新检测完成，仍有同名文件冲突', 'Scan complete · File conflict remains')
+            else
+              Heading.Caption := Ui('同名文件冲突，安装已暂停', 'File conflict · Setup paused');
+            if OstVersion <> '' then
+              Description.Caption := Format(Ui('检测到与 OpenSteamTool %s 匹配的文件。安装会覆盖同名文件。',
+                'Files match OpenSteamTool %s. Installing here would replace shared files.'), [OstVersion])
+            else if OstPresent then
+              Description.Caption := Ui('目录中有 OpenSteamTool 数据，无法确认下列文件属于哪个工具。',
+                'OpenSteamTool data was found. The files below may belong to another tool.')
+            else
+              Description.Caption := Ui('无法确认下列文件属于哪个工具。',
+                'Setup could not identify the files below.');
+            Description.Caption := Description.Caption + #13#10 +
+              Ui('原文件已保留。请核对目录后重新检测，或取消安装。',
+                'Files kept. Check the folder and scan again, or cancel setup.');
+            Note.Caption := Conflicts;
             Note.Font.Color := Sunrise;
-            NextButton.Caption := Ui('替换并安装', 'Replace files');
+            NextButton.Caption := Ui('重新检测', 'Scan again');
+          end
+          else if ReviewedFiles <> '' then
+          begin
+            if Rescanned then
+              Heading.Caption := Ui('冲突已解除，请确认更新', 'Conflict cleared · Ready to update')
+            else
+              Heading.Caption := Ui('更新 SteamTools', 'Update SteamTools');
+            Description.Caption := Ui('已核对现有文件。将保留其他工具的配置和脚本。',
+              'Existing files verified. Other settings and scripts will be kept.');
+            if LegacyVersion <> '' then
+              Description.Caption := Format(Ui('已核对旧版 %s 的三个文件。升级后将保留配置和脚本。',
+                'Verified all three files from %s. Settings and scripts will be kept.'), [LegacyVersion]);
+            Note.Caption := ReviewedFiles;
+            NextButton.Caption := Ui('继续安装', 'Install');
           end
           else
           begin
-            Heading.Caption := Ui('确认安装', 'Ready to install');
+            if Rescanned then
+              Heading.Caption := Ui('冲突已解除，请确认安装', 'Conflict cleared · Ready to install')
+            else
+              Heading.Caption := Ui('确认安装', 'Ready to install');
             Description.Caption := Ui('SteamTools 将安装到以下目录。', 'SteamTools will be installed here.');
             Note.Caption := Ui('没有需要替换的同名核心文件。', 'No existing core files to replace.');
+            if OstPresent then Note.Caption := Ui('发现 OpenSteamTool 数据，没有同名文件冲突。',
+              'OpenSteamTool data found. No conflicting files.');
             NextButton.Caption := Ui('安装', 'Install');
           end;
         end;
@@ -314,7 +440,7 @@ begin
           end
           else
           begin
-            Heading.Caption := Ui('安装完成', 'Installation complete');
+            Heading.Caption := Ui('文件已安装', 'Files installed');
             Description.Caption := Ui('三个核心文件均已通过校验。', 'All three core files passed verification.');
             Note.Caption := Ui('启动 Steam 后，请检查菜单中是否出现 SteamTools。',
               'Start Steam and check that SteamTools appears in the menu.');
