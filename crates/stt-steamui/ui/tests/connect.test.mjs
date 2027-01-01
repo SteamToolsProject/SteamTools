@@ -44,10 +44,15 @@ test("房间名和聊天使用宿主提供的 UTF-8 字节上限", () => {
   assert.ok(chatError("你好", 5));
 });
 
-test("合并连续草稿, 保留建房时的值, 撤销未发送的修改", t => {
+function intentQueue(t) {
   const queue = [];
   globalThis.window = { __SteamToolsIntents: queue };
   t.after(() => { delete globalThis.window; });
+  return queue;
+}
+
+test("合并连续草稿, 保留建房时的值, 撤销未发送的修改", t => {
+  const queue = intentQueue(t);
   const name = { kind: "set_connect_room_name", value: "一号房" };
   const port = { kind: "set_connect_bind_port", port: 9000 };
   let pending = saveRoomSetting(name, "原名");
@@ -60,9 +65,7 @@ test("合并连续草稿, 保留建房时的值, 撤销未发送的修改", t =>
 });
 
 test("上次保存还未回写时改回原值, 失焦和建房只提交一次撤销", t => {
-  const queue = [];
-  globalThis.window = { __SteamToolsIntents: queue };
-  t.after(() => { delete globalThis.window; });
+  const queue = intentQueue(t);
   const name = { kind: "set_connect_room_name", value: "原名" };
   let pending = saveRoomSetting({ ...name, value: "初稿" }, name.value);
   queue.splice(0);
@@ -73,9 +76,7 @@ test("上次保存还未回写时改回原值, 失焦和建房只提交一次撤
 });
 
 test("宿主还没取走草稿时改回原端口, 不发送保存命令", t => {
-  const queue = [];
-  globalThis.window = { __SteamToolsIntents: queue };
-  t.after(() => { delete globalThis.window; });
+  const queue = intentQueue(t);
   const port = { kind: "set_connect_local_port", port: 9000 };
   const pending = saveRoomSetting(port, "8888");
   assert.equal(saveRoomSetting({ ...port, port: 8888 }, "8888", pending), undefined);

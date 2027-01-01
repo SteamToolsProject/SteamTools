@@ -1310,78 +1310,44 @@ mod tests {
         assert!(tick.recon.is_none());
     }
 
-    /// 小窗口既不挂入口也不算挂上, 免得每个弹窗角上都多一块.
     #[test]
-    fn small_windows_are_left_alone() {
-        let tick = parse_panel_tick(&json!({"s":"small"}));
-        assert!(!tick.mounted());
-        assert!(!tick.just_mounted());
-        assert!(NAV_TICK_JS.contains("innerWidth"));
-    }
-
-    /// Steam 刚起时窗口只有个空根节点; 这时候挂兜底就等于永远错过导航行.
-    #[test]
-    fn a_bare_document_is_not_a_mount_point() {
-        let tick = parse_panel_tick(&json!({"s":"sparse"}));
-        assert!(!tick.mounted());
-        assert!(!tick.just_mounted());
-        assert!(NAV_TICK_JS.contains("getElementsByTagName"));
-    }
-
-    /// 入口只认用户名旁那一个真 tab, 认不到就不显示, 不挂右下角悬浮按钮.
-    #[test]
-    fn the_entry_is_only_the_real_tab_next_to_the_username() {
-        let tick = parse_panel_tick(&json!({"s":"nav"}));
-        assert!(tick.mounted());
-        assert!(tick.just_mounted());
-        let norow = parse_panel_tick(&json!({"s":"norow"}));
-        assert!(!norow.mounted());
-        assert!(!NAV_TICK_JS.contains("data-stt-fallback"));
-        assert!(NAV_TICK_JS.contains("__SteamToolsRescan"));
-    }
-
-    /// 菜单栏和标签行一样, 要打分不能取第一个.
-    #[test]
-    fn the_tab_row_is_scored_not_just_the_first_match() {
-        assert!(NAV_TICK_JS.contains("bestScore"));
-        assert!(NAV_TICK_JS.contains("h*4+r.top"));
-    }
-
-    #[test]
-    fn tick_script_keeps_its_contract() {
-        // 入口标记与队列名是宿主这侧解析的依据, 改名要同步.
-        assert!(NAV_TICK_JS.contains("data-stt-nav"));
-        assert!(NAV_TICK_JS.contains("__SteamToolsIntents"));
-        assert!(NAV_TICK_JS.contains("__SteamToolsWant"));
-        assert!(NAV_TICK_JS.contains("stt-panel"));
-        // 已挂上时必须早退, 否则每轮都去扫全文档.
-        assert!(NAV_TICK_JS.contains("[data-stt-nav]"));
+    fn views_without_navigation_are_not_mounted() {
+        for state in ["small", "sparse", "norow"] {
+            let tick = parse_panel_tick(&json!({"s":state}));
+            assert!(!tick.mounted(), "{state}");
+            assert!(!tick.just_mounted(), "{state}");
+        }
     }
 
     #[test]
     fn panel_script_keeps_its_contract() {
-        assert!(PANEL_JS.contains("__SteamToolsPanel"));
-        assert!(PANEL_JS.contains("stt-panel"));
-        assert!(PANEL_JS.contains("set_tool"));
-        assert!(PANEL_JS.contains("refresh_app"));
-        assert!(PANEL_JS.contains("remove_app"));
-        assert!(PANEL_JS.contains("import_lua"));
-        assert!(PANEL_JS.contains("stt-dropzone"));
+        for marker in [
+            "__SteamToolsPanel",
+            "stt-panel",
+            "set_tool",
+            "refresh_app",
+            "remove_app",
+            "import_lua",
+            "stt-dropzone",
+            "set_catalog_url_template",
+        ] {
+            assert!(PANEL_JS.contains(marker), "缺少 {marker}");
+        }
     }
 
     /// 内嵌包保留 Steam 原生设置页的中性视觉基线, 不依赖 Steam 私有模块.
     #[test]
     fn panel_bundle_keeps_visual_baseline() {
-        assert!(PANEL_JS.contains("#1a1a1a"));
-        assert!(PANEL_JS.contains("#141414"));
-        assert!(PANEL_JS.contains("#66c0f4"));
-        assert!(PANEL_JS.contains("#0072c6"));
-    }
-
-    #[test]
-    fn panel_bundle_keeps_machine_value_fonts() {
-        assert!(PANEL_JS.contains("Motiva Sans"));
-        assert!(PANEL_JS.contains("Consolas"));
+        for marker in [
+            "#1a1a1a",
+            "#141414",
+            "#66c0f4",
+            "#0072c6",
+            "Motiva Sans",
+            "Consolas",
+        ] {
+            assert!(PANEL_JS.contains(marker), "缺少 {marker}");
+        }
     }
 
     #[test]
@@ -1410,18 +1376,9 @@ mod tests {
     /// 挑视图要可见且够大, 1x1 不算.
     #[test]
     fn the_tick_reports_what_it_takes_to_pick_a_view() {
-        assert!(NAV_TICK_JS.contains("visibilityState"));
-        assert!(NAV_TICK_JS.contains("out.w=window.innerWidth"));
         assert!(!parse_panel_tick(&json!({"vis":true,"w":1,"h":1})).showing);
         assert!(parse_panel_tick(&json!({"vis":true,"w":1200,"h":800})).showing);
         assert!(!parse_panel_tick(&json!({"vis":false,"w":1200,"h":800})).showing);
-    }
-
-    /// 入口要紧挨着用户名; margin-left:auto 会把它顶到行尾去.
-    #[test]
-    fn the_entry_sits_next_to_its_neighbour() {
-        assert!(!NAV_TICK_JS.contains("marginLeft=\"auto\""));
-        assert!(NAV_TICK_JS.contains("__SteamToolsNavRow"));
     }
 
     #[test]
@@ -1435,22 +1392,13 @@ mod tests {
     }
 
     #[test]
-    fn tools_are_switched_not_buttoned() {
+    fn panel_bundle_includes_switch_and_focus_styles() {
         assert!(PANEL_JS.contains("stt-toggle"));
-        assert!(PANEL_JS.contains("switch"));
-    }
-
-    #[test]
-    fn everything_is_reachable_by_keyboard() {
+        assert!(PANEL_JS.contains("aria-checked"));
+        assert!(PANEL_JS.contains("\"switch\""));
         assert!(PANEL_JS.contains("focus-visible"));
         assert!(PANEL_JS.contains("stt-button"));
         assert!(PANEL_JS.contains("stt-input"));
-    }
-
-    #[test]
-    fn the_bundle_contains_local_draft_pages() {
-        assert!(PANEL_JS.contains("catalog_url_template"));
-        assert!(PANEL_JS.contains("set_catalog_url_template"));
     }
 
     #[test]

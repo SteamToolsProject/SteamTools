@@ -7,36 +7,88 @@ const script = await readFile(new URL("../src/navigation.js", import.meta.url), 
 
 function fixture() {
   const reads = { scans: 0, layout: 0 };
-  function item(textContent) {
+  function item(textContent, top, height) {
     const attrs = new Map();
     return {
-      textContent, style: {}, cloneNode: () => item(""),
+      textContent, style: {}, cloneNode: () => item("", top, height),
       getAttribute: key => attrs.get(key),
       setAttribute: (key, value) => attrs.set(key, value),
       addEventListener(type, handler) { this[type] = handler; },
-      remove() { row.children.splice(row.children.indexOf(this), 1); this.parentNode = null; },
-      getBoundingClientRect() { return { width: 96, height: 32, top: 42 }; }
+      remove() {
+        const siblings = this.parentNode.children;
+        siblings.splice(siblings.indexOf(this), 1);
+        this.parentNode = null;
+      },
+      getBoundingClientRect() { return { width: 96, height, top }; }
     };
   }
-  const row = {
-    isConnected: true,
-    children: ["A", "B", "C"].map(item),
-    getBoundingClientRect() { reads.layout++; return { width: 640, height: 32, top: 42 }; },
-    appendChild(node) { node.parentNode = this; this.children.push(node); }
-  };
+  function tabs(top, height) {
+    return {
+      isConnected: true,
+      children: ["A", "B", "C"].map(text => item(text, top, height)),
+      getBoundingClientRect() { reads.layout++; return { width: 640, height, top }; },
+      appendChild(node) { node.parentNode = this; this.children.push(node); }
+    };
+  }
+  const row = tabs(42, 32);
   const document = {
     body: { children: [row] },
     visibilityState: "visible",
-    getElementById() { return this.panel; },
+    getElementById(id) { return id === "stt-panel" ? this.panel : null; },
     getElementsByTagName: () => ({ length: 100 }),
     querySelectorAll(selector) {
       reads.scans++;
-      return selector === "[data-stt-nav]" ? row.children.slice(3) : [row];
+      if (selector === "[data-stt-nav]") {
+        return this.body.children.flatMap(r => r.children.filter(n => n.getAttribute("data-stt-nav")));
+      }
+      return this.body.children;
     }
   };
   const window = { innerWidth: 1200, innerHeight: 800, __SteamToolsMountEntry: true };
-  return { window, document, row, reads, start: () => runInNewContext(script, { window, document }) };
+  return { window, document, row, tabs, reads, start: () => runInNewContext(script, { window, document }) };
 }
+
+test("空文档仍上报尺寸和菜单状态, 意图只交付一次", () => {
+  const { start, window, document } = fixture();
+  document.body.children = [];
+  window.__SteamToolsMenuHandler = () => {};
+  window.__SteamToolsIntents = [{ kind: "connect_refresh" }];
+  const tick = start();
+  assert.equal(tick.s, "empty");
+  assert.deepEqual([tick.vis, tick.w, tick.h, tick.menu], [true, 1200, 800, true]);
+  assert.deepEqual(tick.q, [{ kind: "connect_refresh" }]);
+  assert.equal(window.__SteamToolsReadNav().q.length, 0);
+});
+
+test("小窗口和稀疏文档不挂入口, 导航行就绪后再挂载", () => {
+  const { start, window, document, row, reads } = fixture();
+  window.innerWidth = 399;
+  assert.equal(start().s, "small");
+  window.innerWidth = 1200;
+  document.getElementsByTagName = () => ({ length: 29 });
+  assert.equal(window.__SteamToolsReadNav().s, "sparse");
+  assert.equal(reads.layout, 0);
+  document.getElementsByTagName = () => ({ length: 100 });
+  const last = row.children.pop();
+  assert.equal(window.__SteamToolsReadNav().s, "norow");
+  assert.equal(row.children.length, 2);
+  row.children.push(last);
+  assert.equal(window.__SteamToolsReadNav().s, "nav");
+  assert.equal(row.children.length, 5);
+});
+
+test("多个候选行中只在导航标签后追加两个入口", () => {
+  const { start, document, row, tabs } = fixture();
+  const menu = tabs(8, 32);
+  const shortcuts = tabs(72, 18);
+  const settings = tabs(160, 40);
+  document.body.children = [menu, row, shortcuts, settings];
+  assert.equal(start().s, "nav");
+  assert.deepEqual(document.body.children.map(r => r.children.length), [3, 5, 3, 3]);
+  const entries = row.children.slice(3);
+  assert.deepEqual(entries.map(n => n.getAttribute("data-stt-nav")), ["1", "connect"]);
+  assert.ok(entries.every(n => n.style.marginLeft !== "auto"));
+});
 
 test("稳定导航复用节点, 缺少入口时当轮恢复, 不重复添加", () => {
   const { start, window, row, reads } = fixture();
