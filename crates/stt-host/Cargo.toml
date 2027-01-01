@@ -21,7 +21,7 @@ default = [
 download-manifest = ["stt-steamclient/download-manifest"]
 download-key = ["stt-steamclient/download-key"]
 download-token = ["stt-steamclient/download-token"]
-download-request-code = ["stt-steamclient/download-request-code", "dep:serde_json"]
+download-request-code = ["stt-steamclient/download-request-code"]
 
 [dependencies]
 stt-core = { workspace = true }
@@ -34,7 +34,7 @@ stt-steamui = { workspace = true }
 stt-steamclient = { workspace = true }
 stt-store-accel = { workspace = true }
 stt-update = { workspace = true }
-serde_json = { version = "1", optional = true }
+serde_json = "1"
 thiserror = "2"
 # 与工作区现有 ZIP 共用纯 Rust 解码器. 临时文件只在组件需修复时创建.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

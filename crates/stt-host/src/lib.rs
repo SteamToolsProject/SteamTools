@@ -571,6 +571,7 @@ fn evidence_note_suffix(evidence: stt_catalog::CatalogEvidence) -> &'static str 
 }
 
 /// 入库后异步预检每个 depot 的 manifest request code, 结果只进日志.
+#[cfg(feature = "download-request-code")]
 fn spawn_request_code_preflight(
     steam_root: &Path,
     state: &ConfigState,
@@ -1473,6 +1474,7 @@ fn spawn_catalog_worker(
                             ),
                         );
                         // 后台预检 request code, 只记日志不阻断入库结果.
+                        #[cfg(feature = "download-request-code")]
                         spawn_request_code_preflight(&root, &state, job.app_id, &out.owned_apps);
                         let mut note_detail = "已写入 SteamTools 管理".to_owned();
                         if applied.result == CatalogJobResult::Partial {
