@@ -6,6 +6,7 @@ mod child_pipe;
 mod credential_store;
 mod dynamic_library;
 mod elevate;
+mod encoding;
 mod file_ops;
 mod hash;
 mod http;
@@ -34,6 +35,7 @@ pub use credential_store::{
 };
 pub use dynamic_library::{DynamicLibrary, DynamicLibraryError};
 pub use elevate::{is_elevated, spawn_elevated, ElevateError, ElevatedProcess};
+pub use encoding::base64_encode;
 pub use file_ops::replace_file_atomic;
 pub use hash::{sha256_bytes, sha256_file};
 pub use http::{

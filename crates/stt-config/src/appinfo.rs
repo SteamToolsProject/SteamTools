@@ -3,12 +3,17 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use stt_platform::base64_encode;
+
 const APPINFO_PATH: &str = "appcache/appinfo.vdf";
 const LIBRARY_CACHE_PATH: &str = "appcache/librarycache";
 const COMMON_NAME_SUFFIX: [u8; 10] = [0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00];
 const MAX_NAME_LEN: usize = 256;
 
 pub fn app_names(steam_root: &Path, app_ids: &[u32]) -> BTreeMap<u32, String> {
+    if app_ids.is_empty() {
+        return BTreeMap::new();
+    }
     let path = steam_root.join(APPINFO_PATH);
     let Ok(bytes) = std::fs::read(path) else {
         return BTreeMap::new();
@@ -21,9 +26,6 @@ pub fn app_names(steam_root: &Path, app_ids: &[u32]) -> BTreeMap<u32, String> {
     let Some(last_offset) = bytes.len().checked_sub(pattern_len) else {
         return names;
     };
-    if wanted.is_empty() {
-        return names;
-    }
     for offset in 0..=last_offset {
         if bytes[offset + 4..offset + 4 + suffix_len] != COMMON_NAME_SUFFIX {
             continue;
@@ -90,30 +92,6 @@ pub fn app_capsule_data_uris(steam_root: &Path, app_ids: &[u32]) -> BTreeMap<u32
         );
     }
     uris
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[(n >> 18) as usize & 63] as char);
-        out.push(TABLE[(n >> 12) as usize & 63] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(n >> 6) as usize & 63] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[n as usize & 63] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 #[cfg(test)]
