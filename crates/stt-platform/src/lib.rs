@@ -34,7 +34,7 @@ pub use credential_store::{
 };
 pub use dynamic_library::{DynamicLibrary, DynamicLibraryError};
 pub use elevate::{is_elevated, spawn_elevated, ElevateError, ElevatedProcess};
-pub use file_ops::replace_file_atomic;
+pub use file_ops::{file_identity, replace_file_atomic, GuardedFile};
 pub use hash::{sha256_bytes, sha256_file};
 pub use http::{
     winhttp_get, winhttp_post, winhttp_request, HttpError, HttpMethod, HttpResponse,

@@ -13,13 +13,9 @@ try {
         Copy-Item -LiteralPath "target/release/$name" -Destination dist -Force
     }
     Copy-Item -LiteralPath LICENSE, README.md -Destination dist -Force
-    # 自更新读取 sha256sum 格式, 文件名不能包含目录.
-    $dlls | ForEach-Object {
-        $hash = (Get-FileHash -LiteralPath "dist/$_" -Algorithm SHA256).Hash
-        "{0}  {1}" -f $hash.ToLowerInvariant(), $_
-    } | Set-Content -LiteralPath dist/checksums.sha256 -Encoding ascii
-    $files = $dlls + @('checksums.sha256', 'LICENSE', 'README.md')
     $dist = (Resolve-Path -LiteralPath dist).Path
+    & "$PSScriptRoot\write-release-checksums.ps1" -Dist $dist
+    $files = $dlls + @('checksums.sha256', 'steamtools/installed.sha256', 'LICENSE', 'README.md')
     $zip = Join-Path $dist "SteamTools-$Tag-win64.zip"
     $temp = "$zip.$([guid]::NewGuid().ToString('N')).tmp"
     # 旧版 PowerShell 7 自带的 .NET 没有 SmallestSize.

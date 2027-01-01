@@ -30,6 +30,10 @@ pub enum UpdateError {
     InvalidPe { name: String, reason: String },
     #[error("another update is already in progress")]
     Busy,
+    #[error("SteamTools 已暂停或文件尚未恢复, 请重新打开安装器检查")]
+    Paused,
+    #[error("文件归属无法确认, 已暂停自动更新: {0}")]
+    Ownership(&'static str),
     #[error("io error on {path}: {source}")]
     Io {
         path: PathBuf,

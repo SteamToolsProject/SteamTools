@@ -79,17 +79,13 @@ const LEGACY_LUA_PREFIX: &str = "stt_";
 pub struct LuaRenameReport {
     /// `stt_<id>.lua` 改成 `<id>.lua`.
     pub renamed: Vec<(String, String)>,
-    /// 目标内容相同, 删掉旧文件.
+    /// 保留旧接口. 共享目录不再自动去重或挪动同名脚本.
     pub deduped: Vec<String>,
-    /// 目标被别的文件占了, 把它挪到 `import_<id>.lua` 再改名.
     pub displaced: Vec<(String, String)>,
     pub errors: Vec<String>,
 }
 
-/// 把默认目录里的 `stt_<id>.lua` 改回 `<id>.lua`.
-///
-/// 目标已存在时: 内容相同直接删旧文件; 不同则把已有文件挪到 `import_<id>.lua`
-/// 再改名, 避免覆盖别的工具写的规则.
+/// 启动时恢复中断的脚本变更. 只有来源明确且目标空闲的旧文件才改名.
 pub fn migrate_legacy_lua_names(steam_root: &Path) -> LuaRenameReport {
     let dir = default_lua_dir(steam_root);
     let mut report = LuaRenameReport::default();
@@ -99,12 +95,17 @@ pub fn migrate_legacy_lua_names(steam_root: &Path) -> LuaRenameReport {
     let mut legacy: Vec<(u32, PathBuf)> = Vec::new();
     for ent in rd.flatten() {
         let path = ent.path();
-        if !path.is_file() {
-            continue;
-        }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if name.ends_with(".stt-old") || name.ends_with(".stt-new") {
+            if crate::lua_ownership::recover_sidecar(&path).is_err() {
+                report
+                    .errors
+                    .push(format!("{name}: 脚本恢复暂停, 请检查文件冲突或占用"));
+            }
+            continue;
+        }
         let Some(id) = legacy_lua_app_id(name) else {
             continue;
         };
@@ -112,45 +113,12 @@ pub fn migrate_legacy_lua_names(steam_root: &Path) -> LuaRenameReport {
     }
     legacy.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     for (id, src) in legacy {
-        let src_name = file_name_string(&src);
-        let target = dir.join(format!("{id}.lua"));
+        let src_name = src.file_name().unwrap().to_string_lossy().into_owned();
         let target_name = format!("{id}.lua");
-        if !target.exists() {
-            match std::fs::rename(&src, &target) {
-                Ok(()) => report.renamed.push((src_name, target_name)),
-                Err(e) => report.errors.push(format!("{src_name}: {e}")),
-            }
-            continue;
-        }
-        if same_file_content(&src, &target) {
-            match std::fs::remove_file(&src) {
-                Ok(()) => report.deduped.push(src_name),
-                Err(e) => report.errors.push(format!("{src_name}: {e}")),
-            }
-            continue;
-        }
-        let Some(displaced) = free_import_name(&dir, id) else {
-            report
-                .errors
-                .push(format!("{src_name}: 没有空闲的 import_{id} 文件名"));
-            continue;
-        };
-        if let Err(e) = std::fs::rename(&target, &displaced) {
-            report.errors.push(format!("{target_name}: {e}"));
-            continue;
-        }
-        match std::fs::rename(&src, &target) {
-            Ok(()) => {
-                report
-                    .displaced
-                    .push((target_name.clone(), file_name_string(&displaced)));
-                report.renamed.push((src_name, target_name));
-            }
-            Err(e) => {
-                // 改名失败: 把已有文件挪回去, 别留下半截状态.
-                let _ = std::fs::rename(&displaced, &target);
-                report.errors.push(format!("{src_name}: {e}"));
-            }
+        match crate::lua_ownership::migrate(&src, &dir.join(&target_name)) {
+            Ok(true) => report.renamed.push((src_name, target_name)),
+            Ok(false) => {}
+            Err(_) => report.errors.push(format!("{src_name}: 无法安全迁移脚本")),
         }
     }
     report
@@ -163,34 +131,6 @@ fn legacy_lua_app_id(name: &str) -> Option<u32> {
         return None;
     }
     id.parse().ok().filter(|id| *id != 0)
-}
-
-fn free_import_name(dir: &Path, id: u32) -> Option<PathBuf> {
-    let first = dir.join(format!("import_{id}.lua"));
-    if !first.exists() {
-        return Some(first);
-    }
-    for n in 2..100 {
-        let alt = dir.join(format!("import_{id}_{n}.lua"));
-        if !alt.exists() {
-            return Some(alt);
-        }
-    }
-    None
-}
-
-fn same_file_content(a: &Path, b: &Path) -> bool {
-    match (std::fs::read(a), std::fs::read(b)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
-}
-
-fn file_name_string(path: &Path) -> String {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_owned()
 }
 
 #[cfg(test)]
@@ -221,8 +161,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let lua_dir = root.path().join("config").join("lua");
         fs::create_dir_all(&lua_dir).unwrap();
-        fs::write(lua_dir.join("stt_730.lua"), "addappid(730)\n").unwrap();
-        fs::write(lua_dir.join("stt_42.lua"), "addappid(42)\n").unwrap();
+        for id in [730, 42] {
+            let path = lua_dir.join(format!("stt_{id}.lua"));
+            crate::lua_ownership::write(&path, "-- managed", false).unwrap();
+        }
         fs::write(lua_dir.join("mine.lua"), "addappid(777)\n").unwrap();
 
         let report = migrate_legacy_lua_names(root.path());
@@ -239,43 +181,31 @@ mod tests {
         assert!(!lua_dir.join("stt_42.lua").exists());
         assert!(!lua_dir.join("stt_730.lua").exists());
         assert!(lua_dir.join("mine.lua").is_file());
+        assert!(crate::lua_ownership::remove(&lua_dir.join("42.lua")).unwrap());
     }
 
     #[test]
-    fn migration_dedupes_identical_target_and_displaces_different_one() {
+    fn migration_preserves_unrecorded_duplicates_and_occupied_targets() {
         let root = tempfile::tempdir().unwrap();
         let lua_dir = root.path().join("config").join("lua");
         fs::create_dir_all(&lua_dir).unwrap();
-        // 目标内容相同: 删旧文件.
+        // 没有写入记录的旧文件保留原名.
+        fs::write(lua_dir.join("stt_13.lua"), "-- original").unwrap();
         fs::write(lua_dir.join("stt_730.lua"), "addappid(730)\n").unwrap();
         fs::write(lua_dir.join("730.lua"), "addappid(730)\n").unwrap();
-        // 目标内容不同: 已有文件挪到 import_42.lua, 旧受管文件改名成 42.lua.
-        fs::write(lua_dir.join("stt_42.lua"), "addappid(42)\naddappid(420)\n").unwrap();
+        let src = lua_dir.join("stt_42.lua");
+        crate::lua_ownership::write(&src, "-- managed", false).unwrap();
         fs::write(lua_dir.join("42.lua"), "addappid(42)\n").unwrap();
 
         let report = migrate_legacy_lua_names(root.path());
-        assert_eq!(report.deduped, vec!["stt_730.lua".to_owned()]);
-        assert_eq!(
-            report.displaced,
-            vec![("42.lua".to_owned(), "import_42.lua".to_owned())]
-        );
-        assert_eq!(
-            report.renamed,
-            vec![("stt_42.lua".to_owned(), "42.lua".to_owned())]
-        );
+        assert!(report.renamed.is_empty());
         assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert!(lua_dir.join("730.lua").is_file());
-        assert!(!lua_dir.join("stt_730.lua").exists());
-        assert!(lua_dir.join("42.lua").is_file());
-        assert!(lua_dir.join("import_42.lua").is_file());
-        assert!(!lua_dir.join("stt_42.lua").exists());
-
-        // 迁移后两边的规则都还在.
-        let (rules, load) = load_lua_directories(root.path());
-        assert_eq!(load.files_ok, 3, "{load:?}");
-        assert!(rules.is_owned(42));
-        assert!(rules.is_owned(420));
-        assert!(rules.is_owned(730));
+        assert!(lua_dir.join("stt_13.lua").exists());
+        assert!(lua_dir.join("730.lua").exists());
+        assert!(lua_dir.join("stt_730.lua").exists());
+        assert_eq!(fs::read(&src).unwrap(), b"-- managed");
+        assert_eq!(fs::read(lua_dir.join("42.lua")).unwrap(), b"addappid(42)\n");
+        assert!(!lua_dir.join("import_42.lua").exists());
     }
 
     #[test]
@@ -283,12 +213,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let lua_dir = root.path().join("config").join("lua");
         fs::create_dir_all(&lua_dir).unwrap();
-        fs::write(lua_dir.join("stt_730.lua"), "addappid(730)\n").unwrap();
+        crate::lua_ownership::write(&lua_dir.join("stt_730.lua"), "-- managed", false).unwrap();
         assert_eq!(migrate_legacy_lua_names(root.path()).renamed.len(), 1);
         let second = migrate_legacy_lua_names(root.path());
         assert!(second.renamed.is_empty());
-        assert!(second.deduped.is_empty());
-        assert!(second.displaced.is_empty());
         assert!(second.errors.is_empty());
     }
 }

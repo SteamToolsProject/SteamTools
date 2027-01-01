@@ -95,6 +95,20 @@ fn fake_root() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
 
+fn write_receipt(root: &Path, host: Option<&[u8]>, backup: Option<&[u8]>) {
+    let data = stt_platform::data_dir(root);
+    std::fs::create_dir_all(&data).unwrap();
+    let missing = "0".repeat(64);
+    let primary = host
+        .map(stt_platform::sha256_bytes)
+        .unwrap_or_else(|| missing.clone());
+    let old = backup
+        .map(stt_platform::sha256_bytes)
+        .unwrap_or_else(|| "-".to_owned());
+    let text = format!("{primary}\n{missing}\n{missing}\n{old}\n-\n-\n");
+    std::fs::write(data.join("installed.sha256"), text).unwrap();
+}
+
 /// 最小合法 x64 DLL 头, 满足宿主 PE 预检.
 fn minimal_host_pe() -> Vec<u8> {
     let mut data = vec![0u8; 0x200];
@@ -109,7 +123,9 @@ fn minimal_host_pe() -> Vec<u8> {
 }
 
 fn install_old_host(root: &Path) {
-    std::fs::write(root.join("stbase.dll"), b"old-host-bytes").unwrap();
+    let old = b"old-host-bytes";
+    std::fs::write(root.join("stbase.dll"), old).unwrap();
+    write_receipt(root, Some(old), None);
 }
 
 #[test]
@@ -155,6 +171,7 @@ fn legacy_applied_tag_is_cleaned_on_startup() {
     let root = fake_root();
     std::fs::write(root.path().join("stbase.dll"), &new_host).unwrap();
     std::fs::write(root.path().join("stbase.dll.old"), b"old").unwrap();
+    write_receipt(root.path(), Some(&new_host), Some(b"old"));
     let update_dir = root.path().join("steamtools").join("update");
     std::fs::create_dir_all(&update_dir).unwrap();
     std::fs::write(update_dir.join("applied_tag.txt"), &current_tag).unwrap();
@@ -197,6 +214,7 @@ fn broken_swap_recovers_from_old() {
 
     let root = fake_root();
     std::fs::write(root.path().join("stbase.dll.old"), b"old-host-bytes").unwrap();
+    write_receipt(root.path(), None, Some(b"old-host-bytes"));
 
     assert_eq!(
         run(root.path(), &fetcher),

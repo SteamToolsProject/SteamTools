@@ -43,6 +43,8 @@ jobs:
               - 'tools/prepare-connect-helper.ps1'
               - 'tools/package-product.ps1'
               - 'tools/smoke-release.ps1'
+              - 'tools/write-release-checksums.ps1'
+              - 'installer/**'
               - '.github/workflows/ci.yml'
             ui:
               - 'crates/stt-steamui/ui/**'

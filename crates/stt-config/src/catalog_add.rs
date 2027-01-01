@@ -10,7 +10,6 @@ use stt_platform::WinHttpGetOptions;
 
 use crate::catalog_dlc::{expand_dlcs, CatalogDlcMode, DlcExpandOptions, DlcExpandReport};
 use crate::error::{ConfigError, Result};
-use crate::lua_load::default_lua_dir;
 use crate::tools::ToolId;
 use crate::ConfigState;
 
@@ -289,7 +288,7 @@ pub fn format_catalog_lua(app_id: AppId, bundle: &CatalogBundle) -> String {
 }
 
 pub fn catalog_lua_path(steam_root: &Path, app_id: AppId) -> PathBuf {
-    default_lua_dir(steam_root).join(format!("{app_id}.lua"))
+    ConfigState::default_lua_dir(steam_root).join(format!("{app_id}.lua"))
 }
 
 pub fn write_catalog_lua(
@@ -297,14 +296,14 @@ pub fn write_catalog_lua(
     app_id: AppId,
     bundle: &CatalogBundle,
 ) -> Result<PathBuf> {
-    let dir = default_lua_dir(steam_root);
+    let dir = ConfigState::default_lua_dir(steam_root);
     std::fs::create_dir_all(&dir).map_err(|source| ConfigError::Io {
         path: dir.clone(),
         source,
     })?;
     let path = catalog_lua_path(steam_root, app_id);
     let body = format_catalog_lua(app_id, bundle);
-    crate::intent::write_atomic(&path, &body)?;
+    crate::lua_ownership::write(&path, &body, true)?;
     Ok(path)
 }
 
@@ -599,11 +598,14 @@ fn add_to_library_inner(
     })
 }
 
+#[cfg(feature = "lua")]
 #[derive(Debug, Clone)]
 pub struct RemoveFromLibraryOutcome {
     pub app_id: AppId,
-    /// 删掉的 lua; 文件本来就不在时为 `None` (仍算成功).
+    /// 最后删除的脚本. 未删除文件时为 `None`.
     pub lua_path: Option<PathBuf>,
+    pub removed_count: usize,
+    pub preserved_count: usize,
     pub epoch: u64,
     pub owned_count: usize,
 }
@@ -615,21 +617,21 @@ pub fn remove_from_library(
     steam_root: &Path,
     app_id: AppId,
 ) -> Result<RemoveFromLibraryOutcome> {
-    let mut paths = crate::import_local::managed_lua_paths_for_app(steam_root, app_id);
-    let catalog = catalog_lua_path(steam_root, app_id);
-    if !paths.iter().any(|p| p == &catalog) {
-        paths.push(catalog);
-    }
+    let paths = crate::import_local::managed_lua_paths_for_app(steam_root, app_id);
     let mut last_ok: Option<PathBuf> = None;
+    let mut removed_count = 0;
+    let mut preserved_count = 0;
     for path in paths {
-        match std::fs::remove_file(&path) {
-            Ok(()) => last_ok = Some(path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(ConfigError::Io {
-                    path: path.clone(),
-                    source,
-                })
+        match crate::lua_ownership::remove(&path) {
+            Ok(true) => {
+                removed_count += 1;
+                last_ok = Some(path);
+            }
+            Ok(false) => preserved_count += 1,
+            Err(error) => {
+                // 前面的文件可能已经删除, 失败时也按磁盘内容重扫.
+                state.reload_lua_dirs(steam_root);
+                return Err(error);
             }
         }
     }
@@ -637,6 +639,8 @@ pub fn remove_from_library(
     Ok(RemoveFromLibraryOutcome {
         app_id,
         lua_path: last_ok,
+        removed_count,
+        preserved_count,
         epoch: state.rules_epoch(),
         owned_count: state.owned_count(),
     })
@@ -710,7 +714,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = catalog_lua_path(root.path(), 42);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "old").unwrap();
+        crate::lua_ownership::write(&path, "old", false).unwrap();
         let provider = MockCatalogProvider::new()
             .with_auto_generate(true)
             .with_simple_app(42, 43, &"ab".repeat(32), 100);
@@ -1096,6 +1100,40 @@ mod tests {
 
     #[cfg(feature = "lua")]
     #[test]
+    fn unrecorded_scripts_survive_refresh_and_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = ConfigState::default_lua_dir(root.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["42.lua", "stt_42.lua", "import_42.lua", "import_42_2.lua"];
+        for name in names {
+            std::fs::write(dir.join(name), b"-- original").unwrap();
+        }
+        assert!(write_catalog_lua(root.path(), 42, &CatalogBundle::default()).is_err());
+        let result = remove_from_library(&ConfigState::new(), root.path(), 42).unwrap();
+        assert!(result.lua_path.is_none());
+        assert_eq!((result.removed_count, result.preserved_count), (0, 4));
+        for name in names {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"-- original");
+        }
+    }
+
+    #[cfg(feature = "lua")]
+    #[test]
+    fn same_length_external_edit_prevents_refresh_and_removal() {
+        let (root, state, out) = add_app_42();
+        let path = out.lua_path;
+        let changed = vec![b' '; std::fs::read(&path).unwrap().len()];
+        std::fs::write(&path, &changed).unwrap();
+        assert!(write_catalog_lua(root.path(), 42, &CatalogBundle::default()).is_err());
+        assert!(remove_from_library(&state, root.path(), 42)
+            .unwrap()
+            .lua_path
+            .is_none());
+        assert_eq!(std::fs::read(path).unwrap(), changed);
+    }
+
+    #[cfg(feature = "lua")]
+    #[test]
     fn remove_deletes_our_lua() {
         let (root, state, out) = add_app_42();
         let gone = remove_from_library(&state, root.path(), 42).unwrap();
@@ -1115,7 +1153,7 @@ mod tests {
     #[test]
     fn remove_keeps_hand_written_lua() {
         let (root, state, _out) = add_app_42();
-        let mine = default_lua_dir(root.path()).join("mine.lua");
+        let mine = ConfigState::default_lua_dir(root.path()).join("mine.lua");
         std::fs::write(&mine, "addappid(777)\n").unwrap();
         state.reload_lua_dirs(root.path());
 
