@@ -523,10 +523,7 @@ mod tests {
         let mut locked = permissions.clone();
         locked.set_readonly(true);
         std::fs::set_permissions(&receipt, locked).unwrap();
-        let fetcher = FakeFetcher::new(remote_responses(
-            "v9.9.9",
-            &[(HOST_FILE_NAME, &host_pe())],
-        ));
+        let fetcher = FakeFetcher::new(remote_responses("v9.9.9", &[(HOST_FILE_NAME, &host_pe())]));
         let result = run(root.path(), &fetcher);
         std::fs::set_permissions(&receipt, permissions).unwrap();
         assert!(matches!(result, UpdateOutcome::Failed(_)));
