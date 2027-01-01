@@ -23,6 +23,7 @@ jobs:
         run: |
           cargo build -p stt-host -p stt-store-accel -p stt-loader-dwmapi -p stt-loader-xinput --release
           cargo build -p stt-steamclient --bin stt-connect-helper --release
+          cargo build -p stt-update --bin stt-maintenance --release
 
       - name: Extract changelog section for this tag
         shell: pwsh
@@ -58,10 +59,7 @@ jobs:
           $connectHelper = ./tools/prepare-connect-helper.ps1 -DestinationDirectory dist/steamtools/connect
           "CONNECT_HELPER_SOURCE=$connectHelper" >> $env:GITHUB_ENV
           Copy-Item LICENSE, README.md dist/
-          # 自更新用的 SHA-256 清单 (sha256sum 格式: <hex>  <name>).
-          Get-FileHash dist/stbase.dll, dist/dwmapi.dll, dist/xinput1_4.dll -Algorithm SHA256 |
-            ForEach-Object { "{0}  {1}" -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf) } |
-            Set-Content -Path dist/checksums.sha256 -Encoding ascii
+          ./tools/write-release-checksums.ps1 -Dist dist
           # 便携 zip (不用安装器时手动解压).
           Compress-Archive -Path dist/* -DestinationPath "SteamTools-$tag-win64.zip"
           Get-ChildItem dist, SteamTools-$tag-win64.zip | Select-Object Name, Length

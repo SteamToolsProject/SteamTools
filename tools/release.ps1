@@ -93,11 +93,8 @@ try {
     $connectHelper = & "$PSScriptRoot\prepare-connect-helper.ps1" -DestinationDirectory (Join-Path $dist 'steamtools\connect')
     Copy-Item LICENSE $dist -Force
     Copy-Item README.md $dist -Force
-    # 自更新用的 SHA-256 清单 (sha256sum 格式: <hex>  <name>).
-    Get-FileHash $dist/stbase.dll, $dist/dwmapi.dll, $dist/xinput1_4.dll -Algorithm SHA256 |
-        ForEach-Object { "{0}  {1}" -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf) } |
-        Set-Content -Path (Join-Path $dist 'checksums.sha256') -Encoding ascii
-    Log "产物已复制到 dist/ (含 checksums.sha256)"
+    & "$PSScriptRoot\write-release-checksums.ps1" -Dist $dist
+    Log "产物已复制到 dist/ (含校验清单和便携版安装记录)"
 
     # ---------- 3.5 安装器 (可选) ----------
     $iscc = Get-Command iscc -ErrorAction SilentlyContinue
@@ -114,6 +111,9 @@ try {
         }
     }
     if ($iscc) {
+        Invoke-Step "cargo build installer maintenance --release" {
+            cargo build -p stt-update --bin stt-maintenance --release
+        }
         Invoke-Step "iscc installer" {
             # 官方 Inno 不带简体中文语言包, 从官方仓库补一份, 否则编译报缺文件.
             # ISCC.exe 在 <安装目录>\ISCC.exe; Languages 在 <安装目录>\Languages.
