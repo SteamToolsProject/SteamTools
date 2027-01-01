@@ -413,9 +413,10 @@ export function AppsPage({ snapshot }: { snapshot: ConfigSnapshot }) {
     if (!keyword) return snapshot.managed;
     return snapshot.managed.filter((id) => {
       const name = (names.get(id) || `Steam 应用 ${id}`).toLowerCase();
-      return name.includes(keyword) || String(id).includes(keyword);
+      return name.includes(keyword) || String(id).includes(keyword)
+        || snapshot.managed_original_names?.[id]?.toLowerCase().includes(keyword);
     });
-  }, [names, keyword]);
+  }, [names, keyword, snapshot.managed_original_names]);
   const cards = useCardWindow(filtered.length, keyword);
   if (!snapshot.managed.length) {
     return <EmptyState title="还没有添加游戏" detail="在 Steam 商店详情页点「添加入库」, 游戏会出现在这里" />;
