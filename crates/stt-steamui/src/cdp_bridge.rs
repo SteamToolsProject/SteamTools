@@ -1755,30 +1755,9 @@ impl WsClient {
         }
         self.send_text(&msg.to_string())?;
         // 总时限兜底, 别把轮询线程挂死.
-        let deadline = std::time::Instant::now() + WS_CALL_TIMEOUT;
-        self.stream
-            .set_read_timeout(Some(WS_CALL_TIMEOUT))
-            .map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + WS_CALL_TIMEOUT;
         loop {
-            if std::time::Instant::now() >= deadline {
-                return Err(format!(
-                    "reply timeout after {}ms for {method}",
-                    WS_CALL_TIMEOUT.as_millis()
-                ));
-            }
-            let raw = match self.recv_text() {
-                Ok(raw) => raw,
-                Err(e) => {
-                    // 归为总时限超时.
-                    if std::time::Instant::now() >= deadline {
-                        return Err(format!(
-                            "reply timeout after {}ms for {method}",
-                            WS_CALL_TIMEOUT.as_millis()
-                        ));
-                    }
-                    return Err(e);
-                }
-            };
+            let raw = self.recv_text(deadline, method)?;
             let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
             if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
                 if let Some(err) = v.get("error") {
@@ -1831,11 +1810,9 @@ impl WsClient {
         self.stream.write_all(&frame).map_err(|e| e.to_string())
     }
 
-    fn recv_text(&mut self) -> Result<String, String> {
+    fn recv_text(&mut self, deadline: Instant, method: &str) -> Result<String, String> {
         loop {
-            while self.buf.len() < 2 {
-                self.read_more()?;
-            }
+            self.fill_buffer(2, deadline, method)?;
             let b1 = self.buf[0];
             let b2 = self.buf[1];
             let opcode = b1 & 0x0f;
@@ -1843,22 +1820,16 @@ impl WsClient {
             let mut len = (b2 & 0x7f) as usize;
             let mut off = 2;
             if len == 126 {
-                while self.buf.len() < 4 {
-                    self.read_more()?;
-                }
+                self.fill_buffer(4, deadline, method)?;
                 len = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
                 off = 4;
             } else if len == 127 {
-                while self.buf.len() < 10 {
-                    self.read_more()?;
-                }
+                self.fill_buffer(10, deadline, method)?;
                 len = u64::from_be_bytes(self.buf[2..10].try_into().unwrap()) as usize;
                 off = 10;
             }
             let mask_len = if masked { 4 } else { 0 };
-            while self.buf.len() < off + mask_len + len {
-                self.read_more()?;
-            }
+            self.fill_buffer(off + mask_len + len, deadline, method)?;
             let mask = if masked {
                 let m = [
                     self.buf[off],
@@ -1901,14 +1872,32 @@ impl WsClient {
         }
     }
 
-    fn read_more(&mut self) -> Result<(), String> {
+    fn fill_buffer(&mut self, min: usize, deadline: Instant, method: &str) -> Result<(), String> {
+        use std::io::ErrorKind;
+
         let mut tmp = [0u8; 4096];
-        let n = self.stream.read(&mut tmp).map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("ws eof".into());
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "reply timeout after {}ms for {method}",
+                    WS_CALL_TIMEOUT.as_millis()
+                ));
+            }
+            if self.buf.len() >= min {
+                return Ok(());
+            }
+            // Windows 可能提前报读超时. 分段读取共用同一截止时间.
+            self.stream
+                .set_read_timeout(Some(remaining))
+                .map_err(|e| e.to_string())?;
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Err("ws eof".into()),
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e) => return Err(e.to_string()),
+            }
         }
-        self.buf.extend_from_slice(&tmp[..n]);
-        Ok(())
     }
 }
 
@@ -2267,21 +2256,19 @@ mod tests {
     /// 不回复时必须在总时限内失败.
     #[test]
     fn ws_call_bounds_reply_wait_with_deadline() {
-        use std::io::{Read, Write};
+        use std::io::{BufRead, BufReader, Read, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut req = Vec::new();
-            let mut tmp = [0u8; 1];
-            while req.len() < 8192 && !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                if sock.read(&mut tmp).unwrap() == 0 {
-                    break;
-                }
-                req.push(tmp[0]);
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new((&sock).take(8192));
+            let mut req = String::new();
+            while !req.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut req).unwrap(), 0);
             }
-            // 101 握手完成, 之后保持连接但永不回复.
+            assert!(req.starts_with("GET /devtools/page/probe HTTP/1.1\r\n"));
             sock.write_all(
                 b"HTTP/1.1 101 Switching Protocols\r\n\
                   Upgrade: websocket\r\n\
@@ -2290,12 +2277,13 @@ mod tests {
                   \r\n",
             )
             .unwrap();
-            std::thread::sleep(std::time::Duration::from_secs(4));
+            sock
         });
 
         let ws_url = format!("ws://{addr}/devtools/page/probe");
-        // 读超时比总时限长, 靠 deadline 拦.
         let mut client = WsClient::connect(&ws_url, Duration::from_secs(10)).unwrap();
+        // 握手后持有对端, 不回复也不提前断开.
+        let _peer = server.join().unwrap();
         let start = std::time::Instant::now();
         let err = client.call("Runtime.evaluate", None).unwrap_err();
         let elapsed = start.elapsed();
@@ -2304,6 +2292,5 @@ mod tests {
             elapsed >= Duration::from_millis(2500) && elapsed < Duration::from_secs(6),
             "超时边界不对: {elapsed:?}"
         );
-        server.join().unwrap();
     }
 }
