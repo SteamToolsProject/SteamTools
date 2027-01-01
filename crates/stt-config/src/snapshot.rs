@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::intent::{
     CATALOG_MODES, CLOUD_MODES, CONNECT_MODES, IPC_FORGE_MODES, LOG_LEVELS, MANIFEST_SOURCES,
@@ -25,6 +25,18 @@ pub struct ToolView {
 
 /// 宿主给的工具状态, id 对应一句话.
 pub type ToolDetails = std::collections::HashMap<&'static str, String>;
+
+/// 每个远端成员的 Steam 会话采样. 质量为按序送达的千分比.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectLinkView {
+    pub relayed: Option<bool>,
+    pub ping_ms: Option<u32>,
+    pub queue_ms: Option<u32>,
+    pub quality_local: Option<u16>,
+    pub quality_remote: Option<u16>,
+    pub limit_exceeded: u32,
+}
 
 /// 联机房间成员, SteamID 用字符串避免 JS 精度丢失.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

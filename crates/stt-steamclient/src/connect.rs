@@ -18,6 +18,7 @@ use stt_platform::{DynamicLibrary, TunDevice, TunError};
 
 use crate::connect_proxy as proxy;
 
+mod link;
 mod requests;
 use requests::{LobbyRequests, PendingCreate, PendingRoom, ReplyKind, TimedCall};
 
@@ -225,6 +226,8 @@ struct GameLobbyJoinRequested {
 pub struct ConnectMemberInfo {
     pub steam_id: u64,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<stt_config::ConnectLinkView>,
 }
 
 /// 大厅列表里的一个房间.
@@ -428,6 +431,7 @@ struct SteamApi {
     identity_set_steam_id: IdentitySetSteamId64,
     identity_get_steam_id: IdentityGetSteamId64,
     send_message: MessagesSendToUser,
+    session_info: Option<link::SessionInfoFn>,
     receive_messages: MessagesReceiveOnChannel,
     accept_session: MessagesAcceptSession,
     close_session: MessagesCloseSession,
@@ -526,6 +530,7 @@ struct ConnectRuntime {
     lobbies: Vec<ConnectLobbyInfo>,
     last_lobby_matches: u32,
     members: Vec<ConnectMemberInfo>,
+    links: link::RoomLinks,
     chat: Vec<ConnectChatEntry>,
     invite_lobby: u64,
     last_error: String,
@@ -710,6 +715,9 @@ impl SteamApi {
                     "SteamAPI_ISteamNetworkingMessages_SendMessageToUser",
                     MessagesSendToUser
                 ),
+                session_info: lib
+                    .symbol("SteamAPI_ISteamNetworkingMessages_GetSessionConnectionInfo")
+                    .map(|p| std::mem::transmute::<*const c_void, link::SessionInfoFn>(p)),
                 receive_messages: sym!(
                     "SteamAPI_ISteamNetworkingMessages_ReceiveMessagesOnChannel",
                     MessagesReceiveOnChannel
@@ -804,14 +812,7 @@ impl SteamApi {
         }
     }
 
-    fn send_to(&self, messages: *mut c_void, steam_id: u64, data: &[u8]) -> bool {
-        self.send_to_flags(messages, steam_id, data, SEND_FLAGS)
-    }
-
-    fn send_to_flags(&self, messages: *mut c_void, steam_id: u64, data: &[u8], flags: i32) -> bool {
-        if messages.is_null() || steam_id == 0 || data.is_empty() {
-            return false;
-        }
+    fn send_to_flags(&self, messages: *mut c_void, steam_id: u64, data: &[u8], flags: i32) -> i32 {
         let mut identity = NetIdentity::zeroed();
         // # Safety
         // identity 在本栈帧, SDK 只读; data 在调用期间有效.
@@ -824,7 +825,7 @@ impl SteamApi {
                 data.len() as u32,
                 flags,
                 NETWORKING_CHANNEL,
-            ) == 1
+            )
         }
     }
 
@@ -1189,6 +1190,7 @@ pub fn connect_start() -> Result<ConnectProbe, String> {
         lobbies: Vec::new(),
         last_lobby_matches: 0,
         members: Vec::new(),
+        links: link::RoomLinks::default(),
         chat: Vec::new(),
         invite_lobby: 0,
         last_error: String::new(),
@@ -1743,13 +1745,6 @@ impl ConnectRuntime {
         }
     }
 
-    fn send_p2p(&self, steam_id: u64, data: &[u8]) -> bool {
-        if steam_id == 0 || steam_id == self.steam_id {
-            return false;
-        }
-        self.api.send_to(self.messages_ptr(), steam_id, data)
-    }
-
     fn accept_peer(&self, steam_id: u64) {
         if steam_id == 0 || steam_id == self.steam_id {
             return;
@@ -1805,15 +1800,16 @@ impl ConnectRuntime {
         Ok(())
     }
 
-    fn send_p2p_flags(&self, steam_id: u64, data: &[u8], flags: i32) -> bool {
-        if steam_id == 0 || steam_id == self.steam_id || data.is_empty() {
-            return false;
+    fn send_p2p_flags(&mut self, steam_id: u64, data: &[u8], flags: i32) {
+        let messages = self.messages_ptr();
+        if messages.is_null() || steam_id == 0 || steam_id == self.steam_id || data.is_empty() {
+            return;
         }
-        self.api
-            .send_to_flags(self.messages_ptr(), steam_id, data, flags)
+        let result = self.api.send_to_flags(messages, steam_id, data, flags);
+        self.links.sent(steam_id, result);
     }
 
-    fn send_session_hello(&self, peer: u64) {
+    fn send_session_hello(&mut self, peer: u64) {
         if let Ok(data) = encode_envelope(VpnMessageType::SessionHello, &[]) {
             self.send_p2p_flags(peer, &data, SEND_FLAGS);
         }
@@ -1860,8 +1856,8 @@ impl ConnectRuntime {
                     } else {
                         SEND_UNRELIABLE_FLAGS
                     };
-                    for member in &self.members {
-                        self.send_p2p_flags(member.steam_id, &data, flags);
+                    for index in 0..self.members.len() {
+                        self.send_p2p_flags(self.members[index].steam_id, &data, flags);
                     }
                 }
                 VpnAction::WriteTun(packet) => {
@@ -1910,6 +1906,7 @@ impl ConnectRuntime {
         self.is_host = false;
         self.host_steam_id = 0;
         self.members.clear();
+        self.links.clear();
         self.chat.clear();
         self.phase = RoomPhase::Idle;
         self.last_error.clear();
@@ -1940,6 +1937,7 @@ impl ConnectRuntime {
         self.clear_tunnel();
         self.stop_vpn();
         self.members.clear();
+        self.links.clear();
         self.chat.clear();
         self.lobby_id = lobby_id;
         self.last_error.clear();
@@ -2063,7 +2061,11 @@ impl ConnectRuntime {
             if !previous.contains(&steam_id) {
                 added.push(steam_id);
             }
-            members.push(ConnectMemberInfo { steam_id, name });
+            members.push(ConnectMemberInfo {
+                steam_id,
+                name,
+                link: self.links.member(self.steam_id, steam_id),
+            });
         }
         let host = self.host_steam_id;
         members.sort_by_key(|m| (m.steam_id != host, m.steam_id));
@@ -2089,6 +2091,7 @@ impl ConnectRuntime {
             if steam_id == self.steam_id {
                 continue;
             }
+            self.links.remove(steam_id);
             self.close_peer(steam_id);
             if self.effective_mode == "tun" {
                 self.vpn.remove_peer(steam_id);
@@ -2157,6 +2160,10 @@ impl ConnectRuntime {
                 self.close_peer(previous);
             }
         }
+        // 复用每秒房间检查. 大厅回调触发的成员刷新只取缓存.
+        let messages = self.messages_ptr();
+        self.links
+            .refresh(|peer| self.api.session_link(messages, peer));
         self.refresh_members();
     }
 
@@ -2535,9 +2542,7 @@ impl ConnectRuntime {
                             .unwrap_or(0),
                         None => 0,
                     };
-                    if dest != 0 && dest != self.steam_id {
-                        self.send_p2p(dest, &frame);
-                    }
+                    self.send_p2p_flags(dest, &frame, SEND_FLAGS);
                 }
                 TunnelAction::OpenTarget { id } => {
                     let addr = SocketAddr::from((LOOPBACK, self.config.local_port));
@@ -2807,6 +2812,7 @@ mod tests {
         let members = [ConnectMemberInfo {
             steam_id: 7,
             name: "甲".into(),
+            link: None,
         }];
         let lobbies = [ConnectLobbyInfo {
             id: 42,
@@ -2844,10 +2850,12 @@ mod tests {
             ConnectMemberInfo {
                 steam_id: 1,
                 name: "local".into(),
+                link: None,
             },
             ConnectMemberInfo {
                 steam_id: 2,
                 name: "guest".into(),
+                link: None,
             },
         ];
         assert_eq!(room_peer(&members, 1, 2).unwrap().name, "guest");

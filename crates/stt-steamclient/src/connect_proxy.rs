@@ -1109,6 +1109,14 @@ mod tests {
             members: vec![ConnectMemberInfo {
                 steam_id: 7,
                 name: "host".into(),
+                link: Some(stt_config::ConnectLinkView {
+                    relayed: Some(true),
+                    ping_ms: Some(23),
+                    queue_ms: Some(1300),
+                    quality_local: Some(998),
+                    quality_remote: None,
+                    limit_exceeded: 169,
+                }),
             }],
             lobbies: vec![ConnectLobbyInfo {
                 id: 42,
@@ -1147,7 +1155,15 @@ mod tests {
             true
         })
         .unwrap();
-        assert!(!out.is_empty());
+        let wire: HelperMsg = serde_json::from_slice(&out).unwrap();
+        assert!(matches!(wire, HelperMsg::State { view } if view.members.is_empty()));
+    }
+
+    #[test]
+    fn legacy_members_have_no_link_sample() {
+        let view: ConnectView =
+            serde_json::from_str(r#"{"members":[{"steam_id":7,"name":"host"}]}"#).unwrap();
+        assert_eq!(view.members[0].link, None);
     }
 
     #[test]

@@ -66,9 +66,9 @@ pub use local_ticket::{
 #[cfg(feature = "lua")]
 pub use package::{export_app_package, ExportPackageOutcome, ExportSource};
 pub use snapshot::{
-    dlc_only_apps, managed_apps, ConfigSnapshot, ConnectChatView, ConnectLobbyView,
-    ConnectMemberView, ConnectRuntimeFacts, ConnectSnapshot, ConnectTunRouteView, HostFacts,
-    ToolDetails, ToolView,
+    dlc_only_apps, managed_apps, ConfigSnapshot, ConnectChatView, ConnectLinkView,
+    ConnectLobbyView, ConnectMemberView, ConnectRuntimeFacts, ConnectSnapshot, ConnectTunRouteView,
+    HostFacts, ToolDetails, ToolView,
 };
 pub use tools::{builtin_manifests, ToolId, ToolManifest, ToolRegistry};
 pub use watch::DebouncedWatcher;
