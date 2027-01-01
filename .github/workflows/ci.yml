@@ -41,6 +41,7 @@ jobs:
               - 'assets/*.dll'
               - 'tools/build-product.ps1'
               - 'tools/prepare-connect-helper.ps1'
+              - 'tools/prepare-pattern-bundle.ps1'
               - 'tools/package-product.ps1'
               - 'tools/smoke-release.ps1'
               - '.github/workflows/ci.yml'

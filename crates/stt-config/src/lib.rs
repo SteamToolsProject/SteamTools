@@ -49,8 +49,9 @@ pub use catalog_dlc::{
 pub use error::{ConfigError, Result};
 pub use host_toml::{
     CatalogMode, CatalogSection, CloudSection, HostConfig, InjectSection, LogSection,
-    ManifestSection, StatsSection, StoreAccelEgress, StoreAccelSection, TicketSection,
-    ToolsSection, HOST_TOML_NAME, LEGACY_TOML_NAME,
+    ManifestSection, PatternSection, StatsSection, StoreAccelEgress, StoreAccelSection,
+    TicketSection, ToolsSection, DEFAULT_PATTERN_MIRRORS, HOST_TOML_NAME, LEGACY_TOML_NAME,
+    MAX_PATTERN_MIRRORS,
 };
 #[cfg(feature = "lua")]
 pub use import_local::{

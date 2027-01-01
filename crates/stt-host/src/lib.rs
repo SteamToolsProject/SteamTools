@@ -31,7 +31,8 @@ use stt_config::{
     import_local_texts, list_related_dlcs, remove_from_library, CatalogDlcMode, CatalogMode,
     CatalogSection, ConfigIntent, ConfigSnapshot, ConfigState, DlcCandidates, DlcExpandOptions,
     HostConfig, LuaCatalogProvider, LuaHttpClient, LuaHttpErrorKind, LuaHttpMethod, LuaHttpRequest,
-    LuaHttpResponse, MissingDownloadData, StoreAccelEgress, StoreAccelSection, ToolId,
+    LuaHttpResponse, MissingDownloadData, PatternSection, StoreAccelEgress, StoreAccelSection,
+    ToolId,
 };
 use stt_core::{AppId, AppRules};
 use stt_steamclient::ipc_hooks::{IpcInstallReport, IpcInstallStatus};
@@ -1255,7 +1256,7 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
     spawn_update_worker(steam_root, &state);
     log_module_hashes(steam_root);
     log_install_env(steam_root);
-    let patterns = log_pattern_probe(steam_root);
+    let patterns = log_pattern_probe(steam_root, &state.host().pattern);
     // 移除保护要查原生/共享许可, 必须在 library detour 装上之前注册.
     stt_steamui::register_license_validator(stt_steamclient::has_valid_license);
     let library_ux_report = log_library_ux_plan(steam_root, &state, &patterns);
@@ -3019,9 +3020,6 @@ fn log_install_env(steam_root: &Path) {
     );
 }
 
-/// 钉死 commit: manifest 无完整性校验, 只能靠 commit 钉信任根.
-const PATTERN_MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/SteamToolsProject/SteamTools-Patterns/e85d2d63123822838f00cf0feedad052632f0a95/manifests/stable.json";
 const PATTERN_RAW_BASE_URL: &str =
     "https://raw.githubusercontent.com/SteamToolsProject/SteamTools-Patterns/main";
 const PATTERN_JSDELIVR_BASE_URL: &str =
@@ -3030,6 +3028,27 @@ const STEAM_MONITOR_RAW_BASE_URL: &str =
     "https://raw.githubusercontent.com/OpenSteam001/steam-monitor/pattern";
 const STEAM_MONITOR_JSDELIVR_BASE_URL: &str =
     "https://cdn.jsdelivr.net/gh/OpenSteam001/steam-monitor@pattern";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PatternDownloadSource {
+    name: String,
+    base_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PatternRefreshJob {
+    component: &'static str,
+    sha: String,
+}
+
+struct BundledPattern {
+    component: &'static str,
+    dll_sha256: &'static str,
+    body: &'static [u8],
+}
+
+// 发布脚本准备特征目录, 构建脚本按目录内容生成清单并嵌入 DLL.
+include!(concat!(env!("OUT_DIR"), "/pattern_bundle.rs"));
 
 #[derive(Debug, thiserror::Error)]
 enum PatternFetchError {
@@ -3047,6 +3066,8 @@ enum PatternFetchError {
     EmptyPattern,
     #[error("pattern cache write failed: {0}")]
     Cache(#[from] io::Error),
+    #[error("no pattern download source is configured")]
+    NoSources,
 }
 
 fn pattern_http_options() -> stt_platform::WinHttpGetOptions {
@@ -3061,21 +3082,59 @@ fn pattern_http_options() -> stt_platform::WinHttpGetOptions {
     }
 }
 
-fn fetch_pattern_manifest() -> Result<stt_metadata::PatternManifest, PatternFetchError> {
-    let response = stt_platform::winhttp_get(PATTERN_MANIFEST_URL, pattern_http_options())?;
-    if !(200..300).contains(&response.status) {
-        return Err(PatternFetchError::UnexpectedStatus {
-            resource: "manifest",
-            status: response.status,
-        });
+fn pattern_download_sources(config: &PatternSection) -> Vec<PatternDownloadSource> {
+    let mut sources = Vec::new();
+    let mut push_unique = |name: String, base_url: String| {
+        let base_url = base_url.trim().trim_end_matches('/').to_owned();
+        if !base_url.is_empty()
+            && !sources.iter().any(|source: &PatternDownloadSource| {
+                source.base_url.eq_ignore_ascii_case(&base_url)
+            })
+        {
+            sources.push(PatternDownloadSource { name, base_url });
+        }
+    };
+    push_unique("patterns_main".into(), PATTERN_RAW_BASE_URL.into());
+    push_unique("patterns_jsd".into(), PATTERN_JSDELIVR_BASE_URL.into());
+    for (index, mirror) in config.mirrors.iter().enumerate() {
+        push_unique(format!("patterns_mirror_{}", index + 1), mirror.clone());
     }
-    let manifest = stt_metadata::PatternManifest::parse(&response.body)?;
-    if manifest.channel() != "stable" {
-        return Err(PatternFetchError::UnexpectedChannel {
-            actual: manifest.channel().to_owned(),
-        });
+    sources
+}
+
+fn fetch_pattern_manifest(
+    sources: &[PatternDownloadSource],
+) -> Result<(stt_metadata::PatternManifest, String), PatternFetchError> {
+    let mut last_error = None;
+    for source in sources {
+        let url = format!(
+            "{}/manifests/stable.json",
+            source.base_url.trim_end_matches('/')
+        );
+        match stt_platform::winhttp_get(&url, pattern_http_options()) {
+            Ok(response) if (200..300).contains(&response.status) => {
+                match stt_metadata::PatternManifest::parse(&response.body) {
+                    Ok(manifest) if manifest.channel() == "stable" => {
+                        return Ok((manifest, source.name.clone()));
+                    }
+                    Ok(manifest) => {
+                        last_error = Some(PatternFetchError::UnexpectedChannel {
+                            actual: manifest.channel().to_owned(),
+                        });
+                    }
+                    Err(error) => last_error = Some(error.into()),
+                }
+            }
+            Ok(response) => {
+                last_error = Some(PatternFetchError::UnexpectedStatus {
+                    resource: "manifest",
+                    status: response.status,
+                });
+            }
+            Err(error) => last_error = Some(error.into()),
+        }
     }
-    Ok(manifest)
+    Err(last_error.unwrap_or(PatternFetchError::NoSources))
 }
 
 fn is_pattern_sha256(value: &str) -> bool {
@@ -3083,24 +3142,36 @@ fn is_pattern_sha256(value: &str) -> bool {
 }
 
 /// SHA 对不上时的回退源顺序.
-fn pattern_sha_sources(component: &str, sha: &str) -> Option<Vec<(&'static str, String)>> {
+fn pattern_sha_sources(
+    component: &str,
+    sha: &str,
+    project_sources: &[PatternDownloadSource],
+) -> Option<Vec<(String, String)>> {
     if !matches!(component, "steamui" | "steamclient") || !is_pattern_sha256(sha) {
         return None;
     }
     let sha = sha.to_ascii_lowercase();
     let rel = format!("{component}/{sha}.toml");
-    Some(vec![
-        ("patterns_main", format!("{PATTERN_RAW_BASE_URL}/{rel}")),
-        ("patterns_jsd", format!("{PATTERN_JSDELIVR_BASE_URL}/{rel}")),
+    let mut sources: Vec<(String, String)> = project_sources
+        .iter()
+        .map(|source| {
+            (
+                source.name.clone(),
+                format!("{}/{rel}", source.base_url.trim_end_matches('/')),
+            )
+        })
+        .collect();
+    sources.extend([
         (
-            "steam_monitor",
+            "steam_monitor".into(),
             format!("{STEAM_MONITOR_RAW_BASE_URL}/{rel}"),
         ),
         (
-            "steam_monitor_jsd",
+            "steam_monitor_jsd".into(),
             format!("{STEAM_MONITOR_JSDELIVR_BASE_URL}/{rel}"),
         ),
-    ])
+    ]);
+    Some(sources)
 }
 
 fn store_pattern_body(
@@ -3119,43 +3190,29 @@ fn store_pattern_body(
     Ok(())
 }
 
-fn fetch_remote_pattern(
+fn fetch_pattern_at_sources(
     steam_root: &Path,
     component: &str,
-    dll: &str,
     sha: &str,
-    manifest: &stt_metadata::PatternManifest,
-) -> Result<bool, PatternFetchError> {
-    let Some(relative_path) = manifest.matching_pattern(component, dll, sha)? else {
-        return Ok(false);
-    };
-    let url = format!("{PATTERN_RAW_BASE_URL}/{relative_path}");
-    let response = stt_platform::winhttp_get(&url, pattern_http_options())?;
-    if !(200..300).contains(&response.status) {
-        return Err(PatternFetchError::UnexpectedStatus {
-            resource: "pattern",
-            status: response.status,
-        });
+    sources: &[(String, String)],
+    preferred: Option<&str>,
+) -> Result<Option<String>, PatternFetchError> {
+    let mut ordered: Vec<&(String, String)> = sources.iter().collect();
+    if let Some(preferred) = preferred {
+        if let Some(index) = ordered
+            .iter()
+            .position(|source| source.0.as_str() == preferred)
+        {
+            let source = ordered.remove(index);
+            ordered.insert(0, source);
+        }
     }
-    store_pattern_body(steam_root, component, sha, &response.body)?;
-    Ok(true)
-}
-
-/// manifest 未收录本机 SHA 时, 按文件名向 Patterns / steam-monitor 要 toml.
-fn fetch_remote_pattern_by_sha(
-    steam_root: &Path,
-    component: &str,
-    sha: &str,
-) -> Result<Option<&'static str>, PatternFetchError> {
-    let Some(sources) = pattern_sha_sources(component, sha) else {
-        return Ok(None);
-    };
     let mut last_error = None;
-    for (source, url) in sources {
-        match stt_platform::winhttp_get(&url, pattern_http_options()) {
+    for (source, url) in ordered {
+        match stt_platform::winhttp_get(url, pattern_http_options()) {
             Ok(response) if (200..300).contains(&response.status) => {
                 match store_pattern_body(steam_root, component, sha, &response.body) {
-                    Ok(()) => return Ok(Some(source)),
+                    Ok(()) => return Ok(Some(source.clone())),
                     Err(error) => last_error = Some(error),
                 }
             }
@@ -3166,6 +3223,180 @@ fn fetch_remote_pattern_by_sha(
     match last_error {
         Some(error) => Err(error),
         None => Ok(None),
+    }
+}
+
+fn fetch_remote_pattern(
+    steam_root: &Path,
+    component: &str,
+    dll: &str,
+    sha: &str,
+    manifest: &stt_metadata::PatternManifest,
+    sources: &[PatternDownloadSource],
+    preferred: Option<&str>,
+) -> Result<Option<String>, PatternFetchError> {
+    let Some(relative_path) = manifest.matching_pattern(component, dll, sha)? else {
+        return Ok(None);
+    };
+    let ordered: Vec<(String, String)> = sources
+        .iter()
+        .map(|source| {
+            (
+                source.name.clone(),
+                format!("{}/{relative_path}", source.base_url.trim_end_matches('/')),
+            )
+        })
+        .collect();
+    fetch_pattern_at_sources(steam_root, component, sha, &ordered, preferred)
+}
+
+/// manifest 未收录本机 SHA 时, 按文件名向 Patterns / steam-monitor 要 toml.
+fn fetch_remote_pattern_by_sha(
+    steam_root: &Path,
+    component: &str,
+    sha: &str,
+    sources: &[PatternDownloadSource],
+    preferred: Option<&str>,
+) -> Result<Option<String>, PatternFetchError> {
+    let Some(candidates) = pattern_sha_sources(component, sha, sources) else {
+        return Ok(None);
+    };
+    fetch_pattern_at_sources(steam_root, component, sha, &candidates, preferred)
+}
+
+fn bundled_pattern(component: &str, sha: &str) -> Option<&'static [u8]> {
+    BUNDLED_PATTERNS
+        .iter()
+        .find(|pattern| {
+            pattern.component == component && pattern.dll_sha256.eq_ignore_ascii_case(sha)
+        })
+        .map(|pattern| pattern.body)
+}
+
+fn pattern_cache_is_valid(component: &str, path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| stt_metadata::PatternMap::parse_str(component, &text).ok())
+        .is_some_and(|patterns| !patterns.is_empty())
+}
+
+fn materialize_bundled_pattern(
+    steam_root: &Path,
+    component: &str,
+    sha: &str,
+) -> Result<bool, PatternFetchError> {
+    let Some(body) = bundled_pattern(component, sha) else {
+        return Ok(false);
+    };
+    materialize_pattern_body(steam_root, component, sha, body)
+}
+
+fn materialize_pattern_body(
+    steam_root: &Path,
+    component: &str,
+    sha: &str,
+    body: &[u8],
+) -> Result<bool, PatternFetchError> {
+    let primary = stt_platform::pattern_cache_file(steam_root, component, sha);
+    if pattern_cache_is_valid(component, &primary) {
+        return Ok(false);
+    }
+    store_pattern_body(steam_root, component, sha, body)?;
+    Ok(true)
+}
+
+const PATTERN_REFRESH_MARKER: &str = ".last_refresh";
+
+fn pattern_refresh_due_at(
+    now_unix_secs: u64,
+    last_unix_secs: Option<u64>,
+    interval_hours: u32,
+) -> bool {
+    last_unix_secs
+        .is_none_or(|last| now_unix_secs.saturating_sub(last) >= u64::from(interval_hours) * 3600)
+}
+
+fn pattern_refresh_due(steam_root: &Path, interval_hours: u32) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let last = std::fs::read_to_string(
+        stt_platform::data_dir(steam_root)
+            .join("pattern")
+            .join(PATTERN_REFRESH_MARKER),
+    )
+    .ok()
+    .and_then(|value| value.trim().parse().ok());
+    pattern_refresh_due_at(now, last, interval_hours)
+}
+
+fn mark_pattern_refresh(steam_root: &Path) {
+    let path = stt_platform::data_dir(steam_root)
+        .join("pattern")
+        .join(PATTERN_REFRESH_MARKER);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let _ = std::fs::write(path, now.to_string());
+}
+
+fn refresh_pattern_cache(
+    steam_root: &Path,
+    sources: &[PatternDownloadSource],
+    jobs: &[PatternRefreshJob],
+) {
+    if jobs.is_empty() {
+        return;
+    }
+    mark_pattern_refresh(steam_root);
+    for job in jobs {
+        match fetch_remote_pattern_by_sha(steam_root, job.component, &job.sha, sources, None) {
+            Ok(Some(source)) => append_host_log(
+                steam_root,
+                &format!(
+                    "pattern_{}=update source={source} sha={} apply=next_start",
+                    job.component, job.sha
+                ),
+            ),
+            Ok(None) => append_host_log(
+                steam_root,
+                &format!("pattern_{}=update miss sha={}", job.component, job.sha),
+            ),
+            Err(error) => append_host_log(
+                steam_root,
+                &format!(
+                    "pattern_{}=update unavailable ({error}) sha={}",
+                    job.component, job.sha
+                ),
+            ),
+        }
+    }
+}
+
+fn spawn_pattern_refresh(
+    steam_root: &Path,
+    sources: &[PatternDownloadSource],
+    jobs: &[PatternRefreshJob],
+) {
+    if jobs.is_empty() {
+        return;
+    }
+    let root = steam_root.to_path_buf();
+    let sources = sources.to_vec();
+    let jobs = jobs.to_vec();
+    let count = jobs.len();
+    match std::thread::Builder::new()
+        .name("pattern-update".into())
+        .spawn(move || refresh_pattern_cache(&root, &sources, &jobs))
+    {
+        Ok(_) => append_host_log(steam_root, &format!("pattern_update=queued count={count}")),
+        Err(error) => append_host_log(
+            steam_root,
+            &format!("pattern_update=spawn failed ({error})"),
+        ),
     }
 }
 
@@ -3229,7 +3460,7 @@ fn write_pattern_cache(path: &Path, body: &[u8]) -> io::Result<()> {
     }
 }
 
-/// pattern 缓存结构版本; 改远程 pattern 语义后递增, 启动时强制重新拉取覆盖旧缓存.
+/// pattern 缓存结构版本; 本地缓存通过解析后记录, 在线刷新由独立周期控制.
 const PATTERN_CACHE_REV: &str = "2";
 
 fn pattern_cache_rev_path(steam_root: &Path) -> std::path::PathBuf {
@@ -3252,10 +3483,27 @@ fn write_pattern_cache_rev(steam_root: &Path) {
     let _ = std::fs::write(&path, PATTERN_CACHE_REV);
 }
 
-fn log_pattern_probe(steam_root: &Path) -> stt_metadata::PatternStore {
+fn log_pattern_probe(steam_root: &Path, config: &PatternSection) -> stt_metadata::PatternStore {
     let mut store = stt_metadata::PatternStore::new();
-    let mut remote_manifest: Option<Result<stt_metadata::PatternManifest, PatternFetchError>> =
-        None;
+    let bundled_commit = if BUNDLED_PATTERN_COMMIT.is_empty() {
+        "none"
+    } else {
+        BUNDLED_PATTERN_COMMIT
+    };
+    append_host_log(
+        steam_root,
+        &format!(
+            "pattern_bundle=commit={bundled_commit} count={}",
+            BUNDLED_PATTERNS.len()
+        ),
+    );
+    let sources = pattern_download_sources(config);
+    let refresh_due =
+        config.update_enabled && pattern_refresh_due(steam_root, config.update_interval_hours);
+    let mut refresh_jobs = Vec::new();
+    let mut remote_manifest: Option<
+        Result<(stt_metadata::PatternManifest, String), PatternFetchError>,
+    > = None;
     let rev_stale = pattern_cache_rev_is_stale(steam_root);
     if rev_stale {
         append_host_log(
@@ -3263,7 +3511,7 @@ fn log_pattern_probe(steam_root: &Path) -> stt_metadata::PatternStore {
             &format!("pattern_cache_rev=stale want={PATTERN_CACHE_REV}"),
         );
     }
-    let mut rev_complete = !rev_stale;
+    let mut rev_complete = true;
     for component in ["steamui", "steamclient"] {
         let dll = if component == "steamui" {
             "steamui.dll"
@@ -3274,6 +3522,7 @@ fn log_pattern_probe(steam_root: &Path) -> stt_metadata::PatternStore {
         let sha = match stt_platform::sha256_file(&path) {
             Ok(h) => h,
             Err(_) => {
+                rev_complete = false;
                 append_host_log(
                     steam_root,
                     &format!("pattern_{component}=skip (dll hash unavailable)"),
@@ -3283,22 +3532,55 @@ fn log_pattern_probe(steam_root: &Path) -> stt_metadata::PatternStore {
         };
 
         let primary = stt_platform::pattern_cache_file(steam_root, component, &sha);
-        let mut fetched = false;
-        if rev_stale || !primary.is_file() {
-            match remote_manifest.get_or_insert_with(fetch_pattern_manifest) {
-                Ok(manifest) => {
-                    match fetch_remote_pattern(steam_root, component, dll, &sha, manifest) {
-                        Ok(true) => {
+        let mut local_ready = pattern_cache_is_valid(component, &primary);
+        if !local_ready {
+            match materialize_bundled_pattern(steam_root, component, &sha) {
+                Ok(true) => {
+                    local_ready = true;
+                    append_host_log(
+                        steam_root,
+                        &format!("pattern_{component}=bundled source=builtin sha={sha}"),
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => append_host_log(
+                    steam_root,
+                    &format!("pattern_{component}=bundle failed ({error}) sha={sha}"),
+                ),
+            }
+        }
+
+        if local_ready && refresh_due {
+            refresh_jobs.push(PatternRefreshJob {
+                component,
+                sha: sha.clone(),
+            });
+        } else if !local_ready && config.update_enabled {
+            let mut fetched = false;
+            let manifest_source = match remote_manifest
+                .get_or_insert_with(|| fetch_pattern_manifest(&sources))
+            {
+                Ok((manifest, source)) => {
+                    match fetch_remote_pattern(
+                        steam_root,
+                        component,
+                        dll,
+                        &sha,
+                        manifest,
+                        &sources,
+                        Some(source),
+                    ) {
+                        Ok(Some(remote_source)) => {
                             fetched = true;
                             append_host_log(
                                 steam_root,
                                 &format!(
-                                    "pattern_{component}=remote source=patterns_manifest build={} sha={sha}",
+                                    "pattern_{component}=remote source={remote_source} build={} sha={sha}",
                                     manifest.steam_build()
                                 ),
                             );
                         }
-                        Ok(false) => {}
+                        Ok(None) => {}
                         Err(error) => append_host_log(
                             steam_root,
                             &format!(
@@ -3306,14 +3588,24 @@ fn log_pattern_probe(steam_root: &Path) -> stt_metadata::PatternStore {
                             ),
                         ),
                     }
+                    Some(source.clone())
                 }
-                Err(error) => append_host_log(
+                Err(error) => {
+                    append_host_log(
+                        steam_root,
+                        &format!("pattern_{component}=manifest unavailable ({error}) sha={sha}"),
+                    );
+                    None
+                }
+            };
+            if !fetched {
+                match fetch_remote_pattern_by_sha(
                     steam_root,
-                    &format!("pattern_{component}=manifest unavailable ({error}) sha={sha}"),
-                ),
-            }
-            if !fetched && (rev_stale || !primary.is_file()) {
-                match fetch_remote_pattern_by_sha(steam_root, component, &sha) {
+                    component,
+                    &sha,
+                    &sources,
+                    manifest_source.as_deref(),
+                ) {
                     Ok(Some(source)) => {
                         fetched = true;
                         append_host_log(
@@ -3331,13 +3623,15 @@ fn log_pattern_probe(steam_root: &Path) -> stt_metadata::PatternStore {
                     ),
                 }
             }
-        }
-        if rev_stale && !fetched {
-            rev_complete = false;
+            local_ready = fetched && pattern_cache_is_valid(component, &primary);
         }
 
         let legacy = stt_platform::legacy_pattern_cache_file(steam_root, component, &sha);
-        match store.load_with_fallback(component, &primary, Some(&legacy)) {
+        let loaded = store.load_with_fallback(component, &primary, Some(&legacy));
+        if loaded.is_err() {
+            rev_complete = false;
+        }
+        match loaded {
             Ok(loaded) => append_host_log(
                 steam_root,
                 &format!(
@@ -3363,10 +3657,11 @@ fn log_pattern_probe(steam_root: &Path) -> stt_metadata::PatternStore {
         } else {
             append_host_log(
                 steam_root,
-                "pattern_cache_rev=deferred (remote unavailable, keeping cached patterns)",
+                "pattern_cache_rev=deferred (local pattern unavailable)",
             );
         }
     }
+    spawn_pattern_refresh(steam_root, &sources, &refresh_jobs);
     store
 }
 
@@ -6071,24 +6366,139 @@ mod tests {
     }
 
     #[test]
-    fn pattern_sha_sources_prefer_project_then_ost_monitor() {
+    fn pattern_sha_sources_prefer_project_then_mirrors_then_ost_monitor() {
         let sha = "C".repeat(64);
-        let sources = pattern_sha_sources("steamclient", &sha).unwrap();
+        let downloads = pattern_download_sources(&PatternSection::default());
+        let sources = pattern_sha_sources("steamclient", &sha, &downloads).unwrap();
         let file = format!("/steamclient/{}.toml", sha.to_ascii_lowercase());
 
         assert_eq!(
-            sources.iter().map(|item| item.0).collect::<Vec<_>>(),
+            sources
+                .iter()
+                .map(|item| item.0.as_str())
+                .collect::<Vec<_>>(),
             [
                 "patterns_main",
                 "patterns_jsd",
+                "patterns_mirror_1",
+                "patterns_mirror_2",
                 "steam_monitor",
                 "steam_monitor_jsd"
             ]
         );
         assert!(sources[0].1.ends_with(&file));
-        assert!(sources[2].1.contains("/steam-monitor/pattern/steamclient/"));
-        assert!(pattern_sha_sources("steam", &sha).is_none());
-        assert!(pattern_sha_sources("steamclient", "zz").is_none());
+        assert!(sources[2].1.starts_with("https://gh-proxy.com/https://"));
+        assert!(sources[3].1.starts_with("https://ghproxy.net/https://"));
+        assert!(sources[4].1.contains("/steam-monitor/pattern/steamclient/"));
+        assert!(pattern_sha_sources("steam", &sha, &downloads).is_none());
+        assert!(pattern_sha_sources("steamclient", "zz", &downloads).is_none());
+    }
+
+    #[test]
+    fn bundled_patterns_parse_when_present() {
+        if BUNDLED_PATTERNS.is_empty() {
+            assert!(BUNDLED_PATTERN_COMMIT.is_empty());
+            return;
+        }
+        assert_eq!(BUNDLED_PATTERN_COMMIT.len(), 40);
+        assert!(BUNDLED_PATTERN_COMMIT
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit()));
+        let mut seen = HashSet::new();
+        for pattern in BUNDLED_PATTERNS {
+            assert!(matches!(pattern.component, "steamclient" | "steamui"));
+            assert_eq!(pattern.dll_sha256.len(), 64);
+            assert!(pattern
+                .dll_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit()));
+            assert!(seen.insert((pattern.component, pattern.dll_sha256.to_ascii_lowercase())));
+            assert_eq!(
+                bundled_pattern(pattern.component, &pattern.dll_sha256.to_ascii_uppercase()),
+                Some(pattern.body)
+            );
+            let map = stt_metadata::PatternMap::parse_str(
+                pattern.component,
+                std::str::from_utf8(pattern.body).expect("bundled pattern UTF-8"),
+            )
+            .unwrap();
+            assert!(!map.is_empty());
+        }
+    }
+
+    #[test]
+    fn pattern_body_materializes_without_network() {
+        let root = tempfile::tempdir().unwrap();
+        let sha = "86733271337f4da121be79dbf1112373ffe1dc96484e4f5d8882f4bdafe0a8b1";
+        let body = b"[0x12345678]\nname = \"Demo\"\nrva = \"0x10\"\n";
+
+        assert!(materialize_pattern_body(root.path(), "steamclient", sha, body).unwrap());
+        let path = stt_platform::pattern_cache_file(root.path(), "steamclient", sha);
+        assert!(path.is_file());
+        assert!(stt_metadata::PatternMap::load_file("steamclient", &path).is_ok());
+        assert!(!materialize_pattern_body(root.path(), "steamclient", sha, body).unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), body);
+    }
+
+    #[test]
+    fn pattern_download_falls_back_to_next_source() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let sha = "86733271337f4da121be79dbf1112373ffe1dc96484e4f5d8882f4bdafe0a8b1";
+        let body: &'static [u8] = b"[0x12345678]\nname = \"Demo\"\nrva = \"0x10\"\n";
+        let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+        let unavailable_addr = unavailable.local_addr().unwrap();
+        drop(unavailable);
+
+        let mirror = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mirror_addr = mirror.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = mirror.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..read]).into_owned();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            request
+        });
+        let sources = vec![
+            PatternDownloadSource {
+                name: "unavailable".into(),
+                base_url: format!("http://{unavailable_addr}"),
+            },
+            PatternDownloadSource {
+                name: "mirror_good".into(),
+                base_url: format!("http://{mirror_addr}"),
+            },
+        ];
+        let root = tempfile::tempdir().unwrap();
+
+        let selected =
+            fetch_remote_pattern_by_sha(root.path(), "steamclient", sha, &sources, None).unwrap();
+        let request = server.join().unwrap();
+        assert_eq!(selected.as_deref(), Some("mirror_good"));
+        assert!(request.starts_with(&format!("GET /steamclient/{sha}.toml HTTP/1.1\r\n")));
+        let cached = std::fs::read(stt_platform::pattern_cache_file(
+            root.path(),
+            "steamclient",
+            sha,
+        ))
+        .unwrap();
+        assert_eq!(cached, body);
+    }
+
+    #[test]
+    fn pattern_refresh_respects_configured_interval() {
+        let now = 2_000_000;
+        assert!(pattern_refresh_due_at(now, None, 24));
+        assert!(!pattern_refresh_due_at(now, Some(now - 23 * 3600), 24));
+        assert!(pattern_refresh_due_at(now, Some(now - 24 * 3600), 24));
+        assert!(!pattern_refresh_due_at(now, Some(now + 1), 24));
     }
 
     #[test]

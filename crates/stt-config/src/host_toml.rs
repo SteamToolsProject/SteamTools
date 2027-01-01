@@ -21,6 +21,8 @@ pub struct HostConfig {
     #[serde(default)]
     pub manifest: ManifestSection,
     #[serde(default)]
+    pub pattern: PatternSection,
+    #[serde(default)]
     pub store_accel: StoreAccelSection,
     #[serde(default)]
     pub update: UpdateSection,
@@ -720,6 +722,83 @@ impl ManifestSection {
     }
 }
 
+pub const DEFAULT_PATTERN_MIRRORS: &[&str] = &[
+    "https://gh-proxy.com/https://raw.githubusercontent.com/SteamToolsProject/SteamTools-Patterns/main",
+    "https://ghproxy.net/https://raw.githubusercontent.com/SteamToolsProject/SteamTools-Patterns/main",
+];
+pub const MAX_PATTERN_MIRRORS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatternSection {
+    /// 联网更新 pattern 缓存; 关闭后仍可使用内置资源和已有缓存.
+    #[serde(default = "default_pattern_update_enabled")]
+    pub update_enabled: bool,
+    /// 两次更新检查的间隔, 小时.
+    #[serde(default = "default_pattern_update_interval_hours")]
+    pub update_interval_hours: u32,
+    /// SteamTools-Patterns 仓库根的 HTTPS 镜像, 按顺序在官方源之后尝试.
+    #[serde(default = "default_pattern_mirrors")]
+    pub mirrors: Vec<String>,
+}
+
+fn default_pattern_update_enabled() -> bool {
+    true
+}
+
+fn default_pattern_update_interval_hours() -> u32 {
+    24
+}
+
+fn default_pattern_mirrors() -> Vec<String> {
+    DEFAULT_PATTERN_MIRRORS
+        .iter()
+        .map(|mirror| (*mirror).to_owned())
+        .collect()
+}
+
+impl Default for PatternSection {
+    fn default() -> Self {
+        Self {
+            update_enabled: default_pattern_update_enabled(),
+            update_interval_hours: default_pattern_update_interval_hours(),
+            mirrors: default_pattern_mirrors(),
+        }
+    }
+}
+
+impl PatternSection {
+    pub fn validate(&self) -> Result<()> {
+        if self.update_interval_hours == 0 || self.update_interval_hours > 720 {
+            return Err(ConfigError::Invalid(
+                "pattern.update_interval_hours must be within 1..=720".into(),
+            ));
+        }
+        if self.mirrors.len() > MAX_PATTERN_MIRRORS {
+            return Err(ConfigError::Invalid(format!(
+                "pattern.mirrors supports at most {MAX_PATTERN_MIRRORS} entries"
+            )));
+        }
+        for mirror in &self.mirrors {
+            let rest = mirror.strip_prefix("https://").unwrap_or("");
+            let authority = rest.split('/').next().unwrap_or("");
+            let valid_authority = !authority.is_empty()
+                && !authority.starts_with(':')
+                && !authority.contains('@')
+                && !authority.contains('\\');
+            let valid_url = mirror.len() <= 512
+                && valid_authority
+                && !mirror.chars().any(|c| c.is_whitespace() || c.is_control())
+                && !mirror.contains(['?', '#']);
+            if !valid_url {
+                return Err(ConfigError::Invalid(format!(
+                    "pattern.mirrors entry must be an HTTPS base URL without query or fragment: {mirror}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 单条路径长度上限.
 const MAX_PATH_LEN: usize = 260;
 
@@ -734,8 +813,12 @@ impl HostConfig {
         let mut config: Self = toml::from_str(s)?;
         config.connect.mode = config.connect.mode.trim().to_owned();
         config.connect.room_name = config.connect.room_name.trim().to_owned();
+        for mirror in &mut config.pattern.mirrors {
+            *mirror = mirror.trim().trim_end_matches('/').to_owned();
+        }
         config.catalog.validate()?;
         config.manifest.validate()?;
+        config.pattern.validate()?;
         config.store_accel.validate()?;
         config.update.validate()?;
         config.cloud.validate()?;
@@ -801,6 +884,15 @@ mod tests {
         assert_eq!(c.catalog.mode, CatalogMode::Community);
         assert_eq!(c.manifest.url, "manifestdex");
         assert!(c.manifest.failover);
+        assert!(c.pattern.update_enabled);
+        assert_eq!(c.pattern.update_interval_hours, 24);
+        assert_eq!(
+            c.pattern.mirrors,
+            DEFAULT_PATTERN_MIRRORS
+                .iter()
+                .map(|mirror| (*mirror).to_owned())
+                .collect::<Vec<_>>()
+        );
         assert_eq!(c.store_accel.egress, StoreAccelEgress::Disabled);
         assert!(c.update.enabled);
         assert_eq!(c.update.channel, "stable");
@@ -813,6 +905,46 @@ mod tests {
         assert_eq!(c.connect.local_port, 25565);
         assert_eq!(c.connect.remote_port, 25565);
         assert!(c.connect.publish);
+    }
+
+    #[test]
+    fn pattern_section_accepts_custom_https_mirror_and_trims_slash() {
+        let config = HostConfig::parse_str(
+            r#"
+[pattern]
+update_enabled = false
+update_interval_hours = 6
+mirrors = [" https://mirror.example/steamtools-patterns/ "]
+"#,
+        )
+        .unwrap();
+
+        assert!(!config.pattern.update_enabled);
+        assert_eq!(config.pattern.update_interval_hours, 6);
+        assert_eq!(
+            config.pattern.mirrors,
+            ["https://mirror.example/steamtools-patterns"]
+        );
+    }
+
+    #[test]
+    fn pattern_section_rejects_insecure_or_malformed_mirrors() {
+        for mirror in [
+            "http://mirror.example/patterns",
+            "https://user@mirror.example/patterns",
+            "https://mirror.example/patterns?token=value",
+            "https://mirror.example/patterns#fragment",
+            "https://",
+            "",
+        ] {
+            let input = format!("[pattern]\nmirrors = [{mirror:?}]");
+            assert!(
+                HostConfig::parse_str(&input).is_err(),
+                "mirror should be rejected: {mirror}"
+            );
+        }
+        assert!(HostConfig::parse_str("[pattern]\nupdate_interval_hours = 0").is_err());
+        assert!(HostConfig::parse_str("[pattern]\nupdate_interval_hours = 721").is_err());
     }
 
     #[test]
