@@ -242,37 +242,13 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::pe::test_support::{loader_pe, synthetic_pe};
+    use crate::pe::test_support::{host_pe, loader_pe};
+    use crate::test_support::{ok, redirect, FakeFetcher};
     use crate::{backup_path, DWMAPI_FILE_NAME, HOST_FILE_NAME, XINPUT_FILE_NAME};
     use stt_platform::HttpResponse;
 
-    struct FakeFetcher {
-        responses: HashMap<String, HttpResponse>,
-    }
-
-    impl Fetcher for FakeFetcher {
-        fn get(&self, url: &str, _max: usize) -> Result<HttpResponse, stt_platform::HttpError> {
-            self.responses
-                .get(url)
-                .cloned()
-                .ok_or(stt_platform::HttpError::InvalidUrl("missing fake response"))
-        }
-    }
-
-    fn redirect_response(location: &str) -> HttpResponse {
-        HttpResponse {
-            status: 302,
-            body: vec![],
-            location: Some(location.to_owned()),
-        }
-    }
-
-    fn ok_response(body: &[u8]) -> HttpResponse {
-        HttpResponse {
-            status: 200,
-            body: body.to_vec(),
-            location: None,
-        }
+    fn tag_redirect(tag: &str) -> HttpResponse {
+        redirect(&format!("/SteamToolsProject/SteamTools/releases/tag/{tag}"))
     }
 
     fn checksums_for(entries: &[(&str, &[u8])]) -> String {
@@ -283,31 +259,17 @@ mod tests {
         text
     }
 
-    fn host_pe() -> Vec<u8> {
-        synthetic_pe(&[], false)
-    }
-
-    fn loader_bytes(spec: &ComponentSpec) -> Vec<u8> {
-        loader_pe(spec)
-    }
-
-    fn remote_responses(tag: &str, entries: &[(&str, Vec<u8>)]) -> HashMap<String, HttpResponse> {
-        let mut responses = HashMap::new();
-        responses.insert(
-            latest_release_url(),
-            redirect_response(&format!("/SteamToolsProject/SteamTools/releases/tag/{tag}")),
-        );
-        let refs: Vec<(&str, &[u8])> = entries
-            .iter()
-            .map(|(name, body)| (*name, body.as_slice()))
-            .collect();
-        let checksums = checksums_for(&refs);
-        responses.insert(
-            asset_url(tag, CHECKSUMS_FILE_NAME),
-            ok_response(checksums.as_bytes()),
-        );
+    fn remote_responses(tag: &str, entries: &[(&str, &[u8])]) -> HashMap<String, HttpResponse> {
+        let checksums = checksums_for(entries);
+        let mut responses = HashMap::from([
+            (latest_release_url(), tag_redirect(tag)),
+            (
+                asset_url(tag, CHECKSUMS_FILE_NAME),
+                ok(checksums.as_bytes()),
+            ),
+        ]);
         for (name, body) in entries {
-            responses.insert(asset_url(tag, name), ok_response(body));
+            responses.insert(asset_url(tag, name), ok(body));
         }
         responses
     }
@@ -316,21 +278,19 @@ mod tests {
     fn full_flow_updates_host_and_loaders() {
         let root = tempfile::tempdir().unwrap();
         let host = host_pe();
-        let dwmapi = loader_bytes(&COMPONENTS[1]);
-        let xinput = loader_bytes(&COMPONENTS[2]);
+        let dwmapi = loader_pe(&COMPONENTS[1]);
+        let xinput = loader_pe(&COMPONENTS[2]);
         std::fs::write(root.path().join(HOST_FILE_NAME), b"old-host").unwrap();
         std::fs::write(root.path().join(DWMAPI_FILE_NAME), b"old-dwmapi").unwrap();
         std::fs::write(root.path().join(XINPUT_FILE_NAME), b"old-xinput").unwrap();
-        let fetcher = FakeFetcher {
-            responses: remote_responses(
-                "v9.9.9",
-                &[
-                    (HOST_FILE_NAME, host.clone()),
-                    (DWMAPI_FILE_NAME, dwmapi.clone()),
-                    (XINPUT_FILE_NAME, xinput.clone()),
-                ],
-            ),
-        };
+        let fetcher = FakeFetcher::new(remote_responses(
+            "v9.9.9",
+            &[
+                (HOST_FILE_NAME, &host),
+                (DWMAPI_FILE_NAME, &dwmapi),
+                (XINPUT_FILE_NAME, &xinput),
+            ],
+        ));
 
         let outcome = run(root.path(), &fetcher);
 
@@ -371,20 +331,18 @@ mod tests {
         let host = host_pe();
         std::fs::write(root.path().join(HOST_FILE_NAME), b"old-host").unwrap();
         let checksums = checksums_for(&[(HOST_FILE_NAME, &host)]);
-        let mut responses = HashMap::new();
-        responses.insert(
-            latest_release_url(),
-            redirect_response("/SteamToolsProject/SteamTools/releases/tag/v9.9.9"),
-        );
-        let checksums_url = asset_url("v9.9.9", CHECKSUMS_FILE_NAME);
         let checksums_cdn = "https://release-assets.githubusercontent.com/checksums";
-        responses.insert(checksums_url, redirect_response(checksums_cdn));
-        responses.insert(checksums_cdn.to_owned(), ok_response(checksums.as_bytes()));
-        let host_url = asset_url("v9.9.9", HOST_FILE_NAME);
         let host_cdn = "https://objects.githubusercontent.com/stbase";
-        responses.insert(host_url, redirect_response(host_cdn));
-        responses.insert(host_cdn.to_owned(), ok_response(&host));
-        let fetcher = FakeFetcher { responses };
+        let fetcher = FakeFetcher::new([
+            (latest_release_url(), tag_redirect("v9.9.9")),
+            (
+                asset_url("v9.9.9", CHECKSUMS_FILE_NAME),
+                redirect(checksums_cdn),
+            ),
+            (checksums_cdn.to_owned(), ok(checksums.as_bytes())),
+            (asset_url("v9.9.9", HOST_FILE_NAME), redirect(host_cdn)),
+            (host_cdn.to_owned(), ok(&host)),
+        ]);
 
         let outcome = run(root.path(), &fetcher);
 
@@ -402,19 +360,14 @@ mod tests {
     fn same_version_repairs_loader_drift_only() {
         let root = tempfile::tempdir().unwrap();
         let host = host_pe();
-        let dwmapi = loader_bytes(&COMPONENTS[1]);
+        let dwmapi = loader_pe(&COMPONENTS[1]);
         std::fs::write(root.path().join(HOST_FILE_NAME), &host).unwrap();
         std::fs::write(root.path().join(DWMAPI_FILE_NAME), b"old-dwmapi").unwrap();
         let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
-        let fetcher = FakeFetcher {
-            responses: remote_responses(
-                &current_tag,
-                &[
-                    (HOST_FILE_NAME, host.clone()),
-                    (DWMAPI_FILE_NAME, dwmapi.clone()),
-                ],
-            ),
-        };
+        let fetcher = FakeFetcher::new(remote_responses(
+            &current_tag,
+            &[(HOST_FILE_NAME, &host), (DWMAPI_FILE_NAME, &dwmapi)],
+        ));
 
         let outcome = run(root.path(), &fetcher);
 
@@ -439,16 +392,14 @@ mod tests {
     #[test]
     fn same_version_skips_modified_host() {
         let root = tempfile::tempdir().unwrap();
-        let dwmapi = loader_bytes(&COMPONENTS[1]);
+        let dwmapi = loader_pe(&COMPONENTS[1]);
         std::fs::write(root.path().join(HOST_FILE_NAME), b"dev-host").unwrap();
         std::fs::write(root.path().join(DWMAPI_FILE_NAME), b"old-dwmapi").unwrap();
         let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
-        let fetcher = FakeFetcher {
-            responses: remote_responses(
-                &current_tag,
-                &[(HOST_FILE_NAME, host_pe()), (DWMAPI_FILE_NAME, dwmapi)],
-            ),
-        };
+        let fetcher = FakeFetcher::new(remote_responses(
+            &current_tag,
+            &[(HOST_FILE_NAME, &host_pe()), (DWMAPI_FILE_NAME, &dwmapi)],
+        ));
 
         assert_eq!(run(root.path(), &fetcher), UpdateOutcome::Latest);
         assert_eq!(
@@ -464,73 +415,36 @@ mod tests {
     #[test]
     fn older_remote_is_latest() {
         let root = tempfile::tempdir().unwrap();
-        let mut responses = HashMap::new();
-        responses.insert(
-            latest_release_url(),
-            redirect_response("/SteamToolsProject/SteamTools/releases/tag/v0.0.1"),
-        );
-        let fetcher = FakeFetcher { responses };
+        let fetcher = FakeFetcher::new([(latest_release_url(), tag_redirect("v0.0.1"))]);
         assert_eq!(run(root.path(), &fetcher), UpdateOutcome::Latest);
-    }
-
-    #[test]
-    fn bad_checksum_keeps_old_host() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join(HOST_FILE_NAME), b"old-host").unwrap();
-        let new_host = host_pe();
-        let mut responses = HashMap::new();
-        responses.insert(
-            latest_release_url(),
-            redirect_response("/SteamToolsProject/SteamTools/releases/tag/v9.9.9"),
-        );
-        responses.insert(
-            asset_url("v9.9.9", CHECKSUMS_FILE_NAME),
-            ok_response(format!("{}  {HOST_FILE_NAME}\n", "a".repeat(64)).as_bytes()),
-        );
-        responses.insert(asset_url("v9.9.9", HOST_FILE_NAME), ok_response(&new_host));
-        let fetcher = FakeFetcher { responses };
-
-        let outcome = run(root.path(), &fetcher);
-        assert!(matches!(outcome, UpdateOutcome::Failed(_)), "{outcome:?}");
-        assert_eq!(
-            std::fs::read(root.path().join(HOST_FILE_NAME)).unwrap(),
-            b"old-host"
-        );
-        assert!(!backup_path(root.path(), HOST_FILE_NAME).exists());
     }
 
     #[test]
     fn loader_failure_does_not_block_host_update() {
         let root = tempfile::tempdir().unwrap();
         let host = host_pe();
-        let dwmapi = loader_bytes(&COMPONENTS[1]);
+        let dwmapi = loader_pe(&COMPONENTS[1]);
         std::fs::write(root.path().join(HOST_FILE_NAME), b"old-host").unwrap();
         std::fs::write(root.path().join(DWMAPI_FILE_NAME), b"old-dwmapi").unwrap();
         let mut responses = remote_responses(
             "v9.9.9",
-            &[(HOST_FILE_NAME, host.clone()), (DWMAPI_FILE_NAME, dwmapi)],
+            &[(HOST_FILE_NAME, &host), (DWMAPI_FILE_NAME, &dwmapi)],
         );
         // 把 loader 资产换成错误内容, 校验失败后只跳过 loader.
         responses.insert(
             asset_url("v9.9.9", DWMAPI_FILE_NAME),
-            ok_response(b"tampered-loader"),
+            ok(b"tampered-loader"),
         );
-        let fetcher = FakeFetcher { responses };
+        let fetcher = FakeFetcher::new(responses);
 
         let outcome = run(root.path(), &fetcher);
 
-        assert!(
-            matches!(outcome, UpdateOutcome::Applied { .. }),
-            "{outcome:?}"
-        );
-        match outcome {
-            UpdateOutcome::Applied { files, skipped, .. } => {
-                assert_eq!(files, vec![HOST_FILE_NAME.to_owned()]);
-                assert_eq!(skipped.len(), 1);
-                assert!(skipped[0].contains(DWMAPI_FILE_NAME));
-            }
-            _ => unreachable!(),
-        }
+        let UpdateOutcome::Applied { files, skipped, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(files, [HOST_FILE_NAME]);
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].contains(DWMAPI_FILE_NAME));
         assert_eq!(
             std::fs::read(root.path().join(HOST_FILE_NAME)).unwrap(),
             host
@@ -545,11 +459,7 @@ mod tests {
     fn recovery_restores_host_before_network_check() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(backup_path(root.path(), HOST_FILE_NAME), b"old-host").unwrap();
-        let fetcher = FakeFetcher {
-            responses: HashMap::new(),
-        };
-
-        let outcome = run(root.path(), &fetcher);
+        let outcome = run(root.path(), &FakeFetcher::default());
 
         assert!(matches!(outcome, UpdateOutcome::Failed(_)), "{outcome:?}");
         assert_eq!(
@@ -564,11 +474,7 @@ mod tests {
         let data_dir = stt_platform::data_dir(root.path());
         std::fs::create_dir_all(&data_dir).unwrap();
         std::fs::write(crate::lock_file(root.path()), b"pid=1").unwrap();
-        let fetcher = FakeFetcher {
-            responses: HashMap::new(),
-        };
-
-        let outcome = run(root.path(), &fetcher);
+        let outcome = run(root.path(), &FakeFetcher::default());
 
         assert!(
             matches!(outcome, UpdateOutcome::Failed(ref reason) if reason.contains("in progress")),

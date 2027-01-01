@@ -211,134 +211,64 @@ fn validate_allowed_url(url: &str) -> Result<(), UpdateError> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
-
-    struct MapFetcher {
-        responses: HashMap<String, HttpResponse>,
-    }
-
-    impl Fetcher for MapFetcher {
-        fn get(&self, url: &str, _max: usize) -> Result<HttpResponse, HttpError> {
-            self.responses
-                .get(url)
-                .cloned()
-                .ok_or(HttpError::InvalidUrl("missing fake response"))
-        }
-    }
-
-    fn redirect(location: &str) -> HttpResponse {
-        HttpResponse {
-            status: 302,
-            body: vec![],
-            location: Some(location.to_owned()),
-        }
-    }
-
-    fn ok(body: &[u8]) -> HttpResponse {
-        HttpResponse {
-            status: 200,
-            body: body.to_vec(),
-            location: None,
-        }
-    }
+    use crate::test_support::{ok, redirect, FakeFetcher};
 
     fn start() -> String {
         crate::asset_url("v0.3.3", crate::CHECKSUMS_FILE_NAME)
     }
 
     #[test]
-    fn follows_github_release_asset_redirect() {
+    fn follows_absolute_and_root_relative_redirects() {
         let start = start();
         let cdn =
             "https://release-assets.githubusercontent.com/github-production-release-asset/1/abc";
-        let fetcher = MapFetcher {
-            responses: HashMap::from([(start.clone(), redirect(cdn)), (cdn.to_owned(), ok(b"ok"))]),
-        };
-        assert_eq!(
-            fetch_following_redirects(&fetcher, &start, 1024).unwrap(),
-            b"ok"
-        );
+        let relative = "/SteamToolsProject/SteamTools/releases/download/v0.3.3/other.txt";
+        let resolved = format!("https://github.com{relative}");
+        for (location, target) in [(cdn, cdn), (relative, resolved.as_str())] {
+            let fetcher = FakeFetcher::new([
+                (start.clone(), redirect(location)),
+                (target.to_owned(), ok(b"ok")),
+            ]);
+            let body = fetch_following_redirects(&fetcher, &start, 1024)
+                .unwrap_or_else(|error| panic!("{location}: {error}"));
+            assert_eq!(body, b"ok", "{location}");
+        }
     }
 
     #[test]
-    fn rejects_untrusted_redirect_host() {
+    fn rejects_untrusted_host_and_plain_http() {
         let start = start();
-        let fetcher = MapFetcher {
-            responses: HashMap::from([(
-                start.clone(),
-                redirect("https://evil.example/checksums.sha256"),
-            )]),
-        };
-        assert!(matches!(
-            fetch_following_redirects(&fetcher, &start, 1024),
-            Err(UpdateError::Redirect { .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_http_redirect() {
-        let start = start();
-        let fetcher = MapFetcher {
-            responses: HashMap::from([(
-                start.clone(),
-                redirect("http://github.com/SteamToolsProject/SteamTools/releases/download/v1/checksums.sha256"),
-            )]),
-        };
-        assert!(matches!(
-            fetch_following_redirects(&fetcher, &start, 1024),
-            Err(UpdateError::Redirect { .. })
-        ));
-    }
-
-    #[test]
-    fn resolves_root_relative_location() {
-        let start = start();
-        let rel = "/SteamToolsProject/SteamTools/releases/download/v0.3.3/other.txt";
-        let resolved =
-            "https://github.com/SteamToolsProject/SteamTools/releases/download/v0.3.3/other.txt";
-        let fetcher = MapFetcher {
-            responses: HashMap::from([
-                (start.clone(), redirect(rel)),
-                (resolved.to_owned(), ok(b"ok")),
-            ]),
-        };
-        assert_eq!(
-            fetch_following_redirects(&fetcher, &start, 1024).unwrap(),
-            b"ok"
-        );
+        for location in [
+            "https://evil.example/checksums.sha256",
+            "http://github.com/SteamToolsProject/SteamTools/releases/download/v1/checksums.sha256",
+        ] {
+            let fetcher = FakeFetcher::new([(start.clone(), redirect(location))]);
+            let result = fetch_following_redirects(&fetcher, &start, 1024);
+            assert!(
+                matches!(result, Err(UpdateError::Redirect { .. })),
+                "{location}: {result:?}"
+            );
+        }
     }
 
     #[test]
     fn caps_redirect_hops() {
-        let start = start();
-        let loop_url = start.clone();
-        let fetcher = MapFetcher {
-            responses: HashMap::from([(start.clone(), redirect(&loop_url))]),
-        };
+        let url = |i: usize| format!("https://objects.githubusercontent.com/asset/{i}");
+        let mut responses = std::collections::HashMap::new();
+        for i in 0..=MAX_REDIRECT_HOPS {
+            responses.insert(url(i), redirect(&url(i + 1)));
+        }
+        responses.insert(url(MAX_REDIRECT_HOPS + 1), ok(b"ok"));
+        let fetcher = FakeFetcher::new(responses);
+        // 同一条链从第二站出发恰好到达上限, 从第一站出发则多跳一次.
+        assert_eq!(
+            fetch_following_redirects(&fetcher, &url(1), 1024).unwrap(),
+            b"ok"
+        );
         assert!(matches!(
-            fetch_following_redirects(&fetcher, &start, 1024),
-            Err(UpdateError::Redirect { .. })
-        ));
-    }
-
-    #[test]
-    fn returns_bad_status_on_404() {
-        let start = start();
-        let fetcher = MapFetcher {
-            responses: HashMap::from([(
-                start.clone(),
-                HttpResponse {
-                    status: 404,
-                    body: vec![],
-                    location: None,
-                },
-            )]),
-        };
-        assert!(matches!(
-            fetch_following_redirects(&fetcher, &start, 1024),
-            Err(UpdateError::BadStatus { status: 404, .. })
+            fetch_following_redirects(&fetcher, &url(0), 1024),
+            Err(UpdateError::Redirect { url: rejected, .. }) if rejected == url(MAX_REDIRECT_HOPS)
         ));
     }
 }

@@ -12,6 +12,9 @@ pub mod swap;
 pub mod version;
 pub mod worker;
 
+#[cfg(test)]
+mod test_support;
+
 pub use component::{ComponentKind, ComponentSpec, COMPONENTS};
 pub use error::UpdateError;
 

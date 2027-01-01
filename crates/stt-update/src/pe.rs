@@ -297,42 +297,35 @@ pub(crate) mod test_support {
         data
     }
 
+    pub(crate) fn host_pe() -> Vec<u8> {
+        synthetic_pe(&[], false)
+    }
+
     pub(crate) fn loader_pe(spec: &ComponentSpec) -> Vec<u8> {
-        let exports: Vec<(&str, bool)> = spec
+        let mut exports: Vec<(&str, bool)> = spec
             .required_exports
             .iter()
             .map(|name| (*name, false))
             .collect();
-        let mut bytes = synthetic_pe(&exports, true);
-        // 补足 min_exports 需要的 NONAME 序号 (不参与名称检查).
+        // 用占位名称补足最小导出数.
         let extra = spec.min_exports.saturating_sub(exports.len());
-        if extra > 0 {
-            let mut named: Vec<(&str, bool)> = exports;
-            let names: Vec<String> = (0..extra).map(|i| format!("SttExtra{i}")).collect();
-            for n in &names {
-                named.push((n.as_str(), false));
-            }
-            bytes = synthetic_pe(&named, true);
-        }
-        bytes
+        let names: Vec<String> = (0..extra).map(|i| format!("SttExtra{i}")).collect();
+        exports.extend(names.iter().map(|name| (name.as_str(), false)));
+        synthetic_pe(&exports, true)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{loader_pe, synthetic_pe, write_u16};
+    use super::test_support::{host_pe, loader_pe, synthetic_pe, write_u16};
     use super::validate_component;
     use crate::component::COMPONENTS;
     use crate::error::UpdateError;
 
-    fn loader_bytes() -> Vec<u8> {
-        loader_pe(&COMPONENTS[1])
-    }
-
     #[test]
     fn accepts_valid_host_and_loader() {
-        assert!(validate_component(&COMPONENTS[0], &synthetic_pe(&[], false)).is_ok());
-        assert!(validate_component(&COMPONENTS[1], &loader_bytes()).is_ok());
+        validate_component(&COMPONENTS[0], &host_pe()).unwrap();
+        validate_component(&COMPONENTS[1], &loader_pe(&COMPONENTS[1])).unwrap();
     }
 
     #[test]
@@ -354,7 +347,7 @@ mod tests {
     #[test]
     fn rejects_missing_required_export() {
         let spec = COMPONENTS[1];
-        let mut bytes = loader_bytes();
+        let mut bytes = loader_pe(&spec);
         // 改名第一个导出名 (等长替换), 让必需导出缺失.
         let needle = &b"DllCanUnloadNow"[..];
         let pos = bytes
@@ -374,7 +367,7 @@ mod tests {
             validate_component(&COMPONENTS[0], b"not a pe"),
             Err(UpdateError::InvalidPe { .. })
         ));
-        let mut host = synthetic_pe(&[], false);
+        let mut host = host_pe();
         write_u16(&mut host, 0x80 + 4 + 18, 0);
         assert!(validate_component(&COMPONENTS[0], &host).is_err());
     }

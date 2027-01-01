@@ -26,8 +26,11 @@ mod tests {
 
     #[test]
     fn extracts_tag_from_github_redirect() {
-        let location = Some("/SteamToolsProject/SteamTools/releases/tag/v0.2.0");
-        assert_eq!(latest_tag_from_redirect(location).unwrap(), "v0.2.0");
+        for suffix in ["", "?foo=1", "#assets"] {
+            let location = format!("/SteamToolsProject/SteamTools/releases/tag/v0.2.0{suffix}");
+            let tag = latest_tag_from_redirect(Some(&location)).unwrap();
+            assert_eq!(tag, "v0.2.0", "{location}");
+        }
     }
 
     #[test]
@@ -39,33 +42,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unrelated_path() {
-        assert!(matches!(
-            latest_tag_from_redirect(Some("/login?return_to=/releases")),
-            Err(UpdateError::InvalidTag(_))
-        ));
-    }
-
-    #[test]
-    fn rejects_tag_that_is_not_semver() {
-        assert!(matches!(
-            latest_tag_from_redirect(Some("/SteamToolsProject/SteamTools/releases/tag/random")),
-            Err(UpdateError::InvalidTag(_))
-        ));
-    }
-
-    #[test]
-    fn strips_query_string() {
-        let location = Some("/SteamToolsProject/SteamTools/releases/tag/v0.2.0?foo=1");
-        assert_eq!(latest_tag_from_redirect(location).unwrap(), "v0.2.0");
-    }
-
-    #[test]
-    fn rejects_other_repository_path() {
-        let location = Some("/SomeoneElse/SteamTools/releases/tag/v0.2.0");
-        assert!(matches!(
-            latest_tag_from_redirect(location),
-            Err(UpdateError::InvalidTag(_))
-        ));
+    fn rejects_unrelated_paths_and_invalid_tags() {
+        for location in [
+            "/login?return_to=/releases",
+            "/SomeoneElse/SteamTools/releases/tag/v0.2.0",
+            "/SteamToolsProject/SteamTools/releases/tag/random",
+            "/SteamToolsProject/SteamTools/releases/tag/",
+        ] {
+            assert!(
+                matches!(
+                    latest_tag_from_redirect(Some(location)),
+                    Err(UpdateError::InvalidTag(value)) if value == location
+                ),
+                "{location}"
+            );
+        }
     }
 }

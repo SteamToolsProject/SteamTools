@@ -48,39 +48,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_sha256sum_lines() {
+    fn parses_text_and_binary_entries_across_blank_lines() {
         let hex_a = "a".repeat(64);
-        let hex_b = "b".repeat(64);
-        let text = format!("ab\n{hex_a}  stbase.dll\n{hex_b}  dwmapi.dll");
-        let checksums = Checksums::parse(&text);
-        // 第一行 hex 不足 64 位被跳过.
-        assert_eq!(checksums.len(), 2);
-        assert_eq!(checksums.get("stbase.dll"), Some(hex_a.as_str()));
-        assert_eq!(checksums.get("dwmapi.dll"), Some(hex_b.as_str()));
-    }
-
-    #[test]
-    fn handles_binary_marker_and_blank_lines() {
-        let text = format!(
-            "{}  dwmapi.dll\n\n{} *stbase.dll\n",
-            "a".repeat(64),
-            "b".repeat(64)
-        );
+        let hex_b = "AB".repeat(32);
+        let text = format!("{hex_a}  dwmapi.dll\n\n{hex_b} *stbase.dll\n");
         let checksums = Checksums::parse(&text);
         assert_eq!(checksums.len(), 2);
-        assert_eq!(checksums.get("stbase.dll"), Some("b".repeat(64).as_str()));
-        assert_eq!(checksums.get("dwmapi.dll"), Some("a".repeat(64).as_str()));
-    }
-
-    #[test]
-    fn lowercases_hex() {
-        let checksums = Checksums::parse(&format!("{}  stbase.dll", "AB".repeat(32)));
+        assert_eq!(checksums.get("dwmapi.dll"), Some(hex_a.as_str()));
         assert_eq!(checksums.get("stbase.dll"), Some("ab".repeat(32).as_str()));
+        assert_eq!(checksums.get("missing.dll"), None);
     }
 
     #[test]
-    fn missing_entry_returns_none() {
-        let checksums = Checksums::parse(&format!("{}  stbase.dll", "a".repeat(64)));
-        assert_eq!(checksums.get("missing.dll"), None);
+    fn skips_malformed_lines_without_losing_valid_entries() {
+        let valid = "a".repeat(64);
+        let invalid = "z".repeat(64);
+        let text = format!("{valid}\nab  short.dll\n{invalid}  bad.dll\n{valid}  stbase.dll");
+        let checksums = Checksums::parse(&text);
+        assert_eq!(checksums.len(), 1);
+        assert_eq!(checksums.get("stbase.dll"), Some(valid.as_str()));
     }
 }

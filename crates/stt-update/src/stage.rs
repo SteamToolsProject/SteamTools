@@ -87,115 +87,71 @@ pub fn clear_staging(steam_root: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use crate::component::COMPONENTS;
-    use crate::Fetcher;
-    use stt_platform::{HttpError, HttpResponse};
+    use crate::pe::test_support::host_pe;
+    use crate::test_support::{ok, FakeFetcher};
+    use stt_platform::HttpResponse;
 
-    struct FakeFetcher {
-        responses: HashMap<String, HttpResponse>,
-    }
-
-    impl Fetcher for FakeFetcher {
-        fn get(&self, url: &str, _max: usize) -> Result<HttpResponse, HttpError> {
-            self.responses
-                .get(url)
-                .cloned()
-                .ok_or(HttpError::InvalidUrl("missing fake response"))
-        }
-    }
-
-    fn ok_response(body: &[u8]) -> HttpResponse {
-        HttpResponse {
-            status: 200,
-            body: body.to_vec(),
-            location: None,
-        }
-    }
-
-    fn minimal_host_pe() -> Vec<u8> {
-        let mut data = vec![0u8; 0x200];
-        data[..2].copy_from_slice(b"MZ");
-        data[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-        data[0x80..0x84].copy_from_slice(b"PE\0\0");
-        data[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
-        data[0x84 + 16..0x84 + 18].copy_from_slice(&240u16.to_le_bytes());
-        data[0x84 + 18..0x84 + 20].copy_from_slice(&0x2000u16.to_le_bytes());
-        data[0x84 + 20..0x84 + 22].copy_from_slice(&0x20bu16.to_le_bytes());
-        data
+    fn stage_host(
+        root: &Path,
+        response: HttpResponse,
+        expected: &str,
+    ) -> Result<PathBuf, UpdateError> {
+        let tag = "v0.2.0";
+        let spec = &COMPONENTS[0];
+        let fetcher = FakeFetcher::new([(asset_url(tag, spec.name), response)]);
+        stage_component(root, &fetcher, tag, spec, expected)
     }
 
     #[test]
     fn stages_and_verifies_good_host() {
         let root = tempfile::tempdir().unwrap();
-        let spec = &COMPONENTS[0];
-        let body = minimal_host_pe();
-        let url = asset_url("v0.2.0", spec.name);
-        let fetcher = FakeFetcher {
-            responses: HashMap::from([(url, ok_response(&body))]),
-        };
+        let body = host_pe();
         let expected = stt_platform::sha256_bytes(&body);
 
-        let path = stage_component(root.path(), &fetcher, "v0.2.0", spec, &expected).unwrap();
-        assert!(path.is_file());
-        assert_eq!(std::fs::read(&path).unwrap(), body);
+        let path = stage_host(root.path(), ok(&body), &expected).unwrap();
+        assert_eq!(path, staging_dir(root.path()).join(crate::HOST_FILE_NAME));
+        assert_eq!(std::fs::read(path).unwrap(), body);
     }
 
     #[test]
     fn rejects_checksum_mismatch() {
         let root = tempfile::tempdir().unwrap();
-        let spec = &COMPONENTS[0];
-        let body = minimal_host_pe();
-        let url = asset_url("v0.2.0", spec.name);
-        let fetcher = FakeFetcher {
-            responses: HashMap::from([(url, ok_response(&body))]),
-        };
         let expected = stt_platform::sha256_bytes(b"other");
 
         assert!(matches!(
-            stage_component(root.path(), &fetcher, "v0.2.0", spec, &expected),
+            stage_host(root.path(), ok(&host_pe()), &expected),
             Err(UpdateError::ChecksumMismatch { .. })
         ));
-        assert!(!staging_dir(root.path()).join(spec.name).exists());
+        assert!(!staging_dir(root.path()).exists());
     }
 
     #[test]
     fn rejects_invalid_host_pe() {
         let root = tempfile::tempdir().unwrap();
-        let spec = &COMPONENTS[0];
-        let body = b"not a pe".to_vec();
-        let url = asset_url("v0.2.0", spec.name);
-        let fetcher = FakeFetcher {
-            responses: HashMap::from([(url, ok_response(&body))]),
-        };
-        let expected = stt_platform::sha256_bytes(&body);
+        let body = b"not a pe";
+        let expected = stt_platform::sha256_bytes(body);
 
         assert!(matches!(
-            stage_component(root.path(), &fetcher, "v0.2.0", spec, &expected),
+            stage_host(root.path(), ok(body), &expected),
             Err(UpdateError::InvalidPe { .. })
         ));
+        assert!(!staging_dir(root.path()).exists());
     }
 
     #[test]
-    fn rejects_non_200() {
+    fn propagates_http_404_without_staging() {
         let root = tempfile::tempdir().unwrap();
-        let spec = &COMPONENTS[0];
-        let url = asset_url("v0.2.0", spec.name);
-        let fetcher = FakeFetcher {
-            responses: HashMap::from([(
-                url,
-                HttpResponse {
-                    status: 404,
-                    body: vec![],
-                    location: None,
-                },
-            )]),
+        let response = HttpResponse {
+            status: 404,
+            body: vec![],
+            location: None,
         };
         assert!(matches!(
-            stage_component(root.path(), &fetcher, "v0.2.0", spec, &"a".repeat(64)),
+            stage_host(root.path(), response, &"a".repeat(64)),
             Err(UpdateError::BadStatus { status: 404, .. })
         ));
+        assert!(!staging_dir(root.path()).exists());
     }
 }
