@@ -86,6 +86,8 @@ type SteamFriendsAccessor = unsafe extern "C" fn() -> *mut c_void;
 type SteamFriendsGetPersonaName = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type SteamNetworkingSocketsFn = unsafe extern "C" fn() -> *mut c_void;
 type SteamNetworkingMessagesFn = unsafe extern "C" fn() -> *mut c_void;
+type SteamNetworkingUtilsFn = unsafe extern "C" fn() -> *mut c_void;
+type SetGlobalConfigInt32 = unsafe extern "C" fn(*mut c_void, i32, i32) -> bool;
 type SteamMatchmakingFn = unsafe extern "C" fn() -> *mut c_void;
 type SteamGetHSteamPipe = unsafe extern "C" fn() -> i32;
 type ManualDispatchInit = unsafe extern "C" fn();
@@ -1064,6 +1066,50 @@ pub(crate) fn set_start_failure(message: &str) {
 pub(crate) fn clear_start_failure() {
     if let Ok(mut slot) = CONNECT_START_FAILURE.lock() {
         *slot = None;
+    }
+}
+
+// 参考 connecttool-qt 的 steam_vpn_networking_manager.cpp. 保留用户的 ICE 隐私设置.
+fn tune_network(mut set: impl FnMut(i32, i32) -> bool) {
+    // Steamworks ESteamNetworkingConfigValue, 速率单位为字节每秒.
+    const SEND_BUFFER_SIZE: i32 = 9;
+    const SEND_RATE_MIN: i32 = 10;
+    const SEND_RATE_MAX: i32 = 11;
+    const RECV_BUFFER_SIZE: i32 = 47;
+    const RECV_BUFFER_MESSAGES: i32 = 48;
+    const MIB: i32 = 1024 * 1024;
+
+    // 只提高上限时 SDK 仍按下限发送. 给区块突发留出带宽, 不再扩大缓冲.
+    if set(SEND_RATE_MAX, 2 * MIB) && set(SEND_RATE_MIN, 2 * MIB) {
+        set(SEND_BUFFER_SIZE, 2 * MIB);
+    }
+    set(RECV_BUFFER_SIZE, 2 * MIB);
+    set(RECV_BUFFER_MESSAGES, 2048);
+}
+
+// 全局参数只在独立助手中设置, 在首个房间建立会话前生效.
+pub(crate) fn tune_helper_network() {
+    let Ok(guard) = CONNECT_RUNTIME.lock() else {
+        return;
+    };
+    let Some(rt) = guard.as_ref() else {
+        return;
+    };
+    let lib = &rt.api._lib;
+    // # Safety
+    // 运行时锁保证 SDK 已初始化且不会卸载, 使用 Steamworks flat API 的固定签名.
+    unsafe {
+        let (Some(accessor), Some(setter)) = (
+            lib.symbol("SteamAPI_SteamNetworkingUtils_SteamAPI_v004"),
+            lib.symbol("SteamAPI_ISteamNetworkingUtils_SetGlobalConfigValueInt32"),
+        ) else {
+            return;
+        };
+        let utils = std::mem::transmute::<*const c_void, SteamNetworkingUtilsFn>(accessor)();
+        if !utils.is_null() {
+            let set = std::mem::transmute::<*const c_void, SetGlobalConfigInt32>(setter);
+            tune_network(|key, value| set(utils, key, value));
+        }
     }
 }
 
@@ -2721,6 +2767,39 @@ fn stop_connect() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_sets_rate_before_increasing_queue_capacity() {
+        let mut values = Vec::new();
+        tune_network(|key, value| {
+            values.push((key, value));
+            true
+        });
+        assert_eq!(
+            values,
+            [
+                (11, 2_097_152),
+                (10, 2_097_152),
+                (9, 2_097_152),
+                (47, 2_097_152),
+                (48, 2048),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejected_rate_does_not_expand_send_queue() {
+        for rejected in [11, 10] {
+            let mut keys = Vec::new();
+            tune_network(|key, _| {
+                keys.push(key);
+                key != rejected
+            });
+            assert!(!keys.contains(&9));
+            assert_eq!(keys.contains(&10), rejected != 11);
+            assert!(keys.ends_with(&[47, 48]));
+        }
+    }
 
     #[test]
     fn polling_reuses_unchanged_lists_even_when_other_fields_change() {

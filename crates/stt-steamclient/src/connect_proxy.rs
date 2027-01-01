@@ -22,6 +22,7 @@ use crate::connect::{
 
 const STATE_INTERVAL: Duration = Duration::from_millis(25);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const ROOM_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -824,6 +825,7 @@ fn handle_helper_cmd(
             Ok(None)
         }
         HelperCmd::Start { .. } => crate::connect::connect_start().map(|probe| {
+            crate::connect::tune_helper_network();
             *started = true;
             *last_state = None;
             Some(ProxyProbe::from_probe(&probe))
@@ -1006,7 +1008,12 @@ pub fn run_connect_helper() -> i32 {
                 }
             }
         }
-        std::thread::sleep(POLL_INTERVAL);
+        let interval = if started && crate::connect::connect_lobby_id() != 0 {
+            ROOM_POLL_INTERVAL
+        } else {
+            POLL_INTERVAL
+        };
+        std::thread::sleep(interval);
     }
     if started {
         crate::connect::connect_shutdown();
