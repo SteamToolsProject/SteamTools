@@ -10,6 +10,8 @@ use std::time::SystemTime;
 
 use stt_core::AppId;
 
+pub(crate) mod display;
+
 const MAX_SCHEMA_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DEPTH: usize = 24;
 const MAX_NAME_BYTES: usize = 4096;
@@ -177,6 +179,7 @@ pub(crate) struct SchemaAchievement {
     pub stat_name: String,
     pub bit_index: u32,
     pub internal_name: String,
+    pub restricted: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -204,18 +207,28 @@ fn is_achievement_stat(stat: &KvNode) -> bool {
     )
 }
 
-fn collect_schema_achievements(root: &[KvNode], app_id: AppId) -> AchievementSchema {
+fn restricted(node: &KvNode) -> bool {
+    node.children.iter().any(|flag| {
+        (flag.name.eq_ignore_ascii_case("permission") || flag.name.eq_ignore_ascii_case("archived"))
+            && flag.int32_value() != Some(0)
+    })
+}
+
+fn visit_achievements(
+    root: &[KvNode],
+    app_id: AppId,
+    mut visit: impl FnMut(&KvNode, &KvNode, &str),
+) {
     let app_name = app_id.to_string();
     let Some(app_node) = root
         .iter()
         .find(|node| node.name.eq_ignore_ascii_case(&app_name))
     else {
-        return AchievementSchema::default();
+        return;
     };
     let Some(stats) = app_node.find("stats") else {
-        return AchievementSchema::default();
+        return;
     };
-    let mut schema = AchievementSchema::default();
     for stat in &stats.children {
         if !is_achievement_stat(stat) {
             continue;
@@ -224,19 +237,25 @@ fn collect_schema_achievements(root: &[KvNode], app_id: AppId) -> AchievementSch
             continue;
         };
         for bit in &bits.children {
-            let bit_index = bit.name.trim().parse::<u32>().unwrap_or(0);
             let internal_name = bit
                 .find("name")
                 .and_then(KvNode::string_value)
-                .unwrap_or_default()
-                .to_owned();
-            schema.achievements.push(SchemaAchievement {
-                stat_name: stat.name.clone(),
-                bit_index,
-                internal_name,
-            });
+                .unwrap_or_default();
+            visit(stat, bit, internal_name);
         }
     }
+}
+
+fn collect_schema_achievements(root: &[KvNode], app_id: AppId) -> AchievementSchema {
+    let mut schema = AchievementSchema::default();
+    visit_achievements(root, app_id, |stat, bit, id| {
+        schema.achievements.push(SchemaAchievement {
+            stat_name: stat.name.clone(),
+            bit_index: bit.name.trim().parse::<u32>().unwrap_or(0),
+            internal_name: id.to_owned(),
+            restricted: restricted(stat) || restricted(bit),
+        });
+    });
     schema
 }
 
@@ -445,6 +464,7 @@ mod tests {
                         });
                         kv_group(out, "1", |out| {
                             kv_string(out, "name", "ACH_TWO");
+                            kv_string(out, "permission", "2");
                         });
                     });
                 });
@@ -469,6 +489,74 @@ mod tests {
         assert_eq!(schema.achievements[0].internal_name, "ACH_ONE");
         assert_eq!(schema.achievements[1].bit_index, 1);
         assert_eq!(schema.achievements[1].internal_name, "ACH_TWO");
+        assert!(!schema.achievements[0].restricted);
+        assert!(schema.achievements[1].restricted);
+    }
+
+    #[test]
+    fn matches_each_field_and_preserves_permissions_and_steam_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = schema_path(dir.path(), 42);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        kv_group(&mut bytes, "42", |out| {
+            kv_group(out, "stats", |out| {
+                kv_group(out, "0", |out| {
+                    kv_string(out, "type", "ACHIEVEMENTS");
+                    kv_int(out, "permission", 2);
+                    kv_group(out, "bits", |out| {
+                        kv_group(out, "1", |out| {
+                            kv_string(out, "name", "TEST");
+                            kv_group(out, "display", |out| {
+                                kv_group(out, "name", |out| {
+                                    kv_string(out, "english", "Start");
+                                    kv_string(out, "SChinese", "启程");
+                                    kv_string(out, "tchinese", "啟程");
+                                });
+                                kv_group(out, "desc", |out| {
+                                    kv_string(out, "schinese", " ");
+                                    kv_string(out, "token", "unused");
+                                    kv_string(out, "english", "First step");
+                                });
+                            });
+                        });
+                    });
+                });
+            });
+        });
+        bytes.push(8);
+        std::fs::write(&path, bytes).unwrap();
+        for (tag, title) in [("zh-CN", "启程"), ("zh-HK", "啟程"), ("en-US", "Start")] {
+            let entries = display::load(dir.path(), 42, tag);
+            let row = &entries["TEST"];
+            assert!(row.restricted);
+            assert_eq!(row.name.resolve(|| unreachable!()), title);
+            if tag != "en-US" {
+                assert_eq!(row.description.resolve(|| "Départ".into()), "Départ");
+            }
+            assert_eq!(row.description.resolve(String::new), "First step");
+        }
+        let entries = display::load(dir.path(), 42, "fr-CA");
+        assert_eq!(entries["TEST"].name.resolve(|| "Début".into()), "Début");
+        assert!(display::load(dir.path(), 7, "zh-CN").is_empty());
+    }
+
+    #[test]
+    fn archived_or_malformed_permissions_are_read_only() {
+        let mut bytes = Vec::new();
+        kv_group(&mut bytes, "0", |out| kv_int(out, "archived", 1));
+        kv_group(&mut bytes, "1", |out| {
+            kv_string(out, "permission", "invalid")
+        });
+        kv_group(&mut bytes, "2", |out| {
+            kv_string(out, "permission", "0");
+            kv_int(out, "archived", 0);
+        });
+        bytes.push(8);
+        let nodes = parse_kv(&bytes).unwrap();
+        assert!(restricted(&nodes[0]));
+        assert!(restricted(&nodes[1]));
+        assert!(!restricted(&nodes[2]));
     }
 
     #[test]

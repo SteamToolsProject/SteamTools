@@ -78,3 +78,23 @@ fn connect_helper_reports_disabled_start_and_failed_leave_over_stdio() {
         }
     }
 }
+
+#[test]
+fn achievement_helper_rejects_mismatched_app_before_loading_steam() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stt-connect-helper"))
+        .arg("--achievements")
+        .env("SteamAppId", "42")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(
+        child.stdin.take().unwrap(),
+        &stt_steamclient::AchievementRequest::read(11),
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["Err"], "成就请求与游戏不匹配");
+}

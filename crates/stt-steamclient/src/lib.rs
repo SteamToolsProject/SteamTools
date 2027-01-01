@@ -41,6 +41,7 @@ mod verified;
 mod wire;
 
 pub use cloud::{configure_cloud, is_cloud_active, set_cloud_account_id, sync_cloud_apps};
+pub use connect::achievements::{run_achievement_helper, AchievementRequest, AchievementSnapshot};
 pub use connect::{
     clear_connect_start_failure, configure_connect, connect_create_lobby,
     connect_helper_configured, connect_is_ready, connect_join_lobby, connect_last_error,

@@ -18,6 +18,7 @@ use stt_platform::{DynamicLibrary, TunDevice, TunError};
 
 use crate::connect_proxy as proxy;
 
+pub(crate) mod achievements;
 mod link;
 mod requests;
 use requests::{LobbyRequests, PendingCreate, PendingRoom, ReplyKind, TimedCall};
@@ -574,7 +575,10 @@ fn load_steam_library() -> Result<DynamicLibrary, &'static str> {
 
 impl SteamApi {
     fn load() -> Result<Self, &'static str> {
-        let lib = load_steam_library()?;
+        Self::from_library(load_steam_library()?)
+    }
+
+    fn from_library(lib: DynamicLibrary) -> Result<Self, &'static str> {
         // # Safety
         // 符号名与签名由 Steamworks SDK 固定, 调用约定与 SDK 一致.
         unsafe {
