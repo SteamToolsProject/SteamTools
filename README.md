@@ -117,6 +117,16 @@
 
 ### 成就与统计 `[stats]`
 
+**编辑成就**
+
+- 在 Steam 库里右键游戏，选择「编辑成就」。可搜索名称、描述或 ID，按已解锁、未解锁、待保存筛选。勾选解锁，取消勾选重新锁定。「全选结果」只影响当前筛选下可编辑的成就。
+- 先退出游戏，再点「保存修改」。在系统窗口核对游戏、AppID 和修改数量后确认。重新锁定会丢失原解锁时间。保存后会等待 Steam 回执并重新读取，若提示失败或超时，请先点「重新读取」核对，部分修改可能已生效。
+- 编辑使用当前登录账号的 [Steamworks 成就接口](https://partner.steamgames.com/doc/api/ISteamUserStats)，需要 Steam 在线且游戏许可可用。已识别的受保护和归档项显示为只读。读取和保存时会短暂启动随包助手，可能显示为正在运行该游戏，无需开启联机组网。
+
+**统计展示**
+
+下方的 `setStat` 和外部 API 只影响统计展示。编辑器不会将它们作为写入目标，也不会直接改写 Steam 缓存文件。
+
 - 解析 Lua `setStat(appid, "steamid")` 写入的 SteamID，优先级 `setStat` > 外部 stats API 后台预取 > 预设回退；`[stats] enable_api = false` 可关闭外部 API 解析
 - 本地缓存并解析 Steam 二进制 KeyValues 成就 schema（也可通过拖放导入 `UserGameStatsSchema_*.bin`）
 - 改写 `GetUserStats` / `GetAchievementsProgress` / `GetGameAchievements` / `GetUserAchievements`（151/147）与 818/819 统计包，返回成就定义、解锁状态与进度
@@ -209,6 +219,14 @@ max_dlc = 64              # 单应用自动补全 DLC 上限
 url = "manifestdex"       # manifest request code 源: 20770407 / manifestdex / opensteamtool / steamrun / wudrm
 failover = true           # 首选源失败时按顺位换源, 失败源冷却 60 秒
 
+[pattern]
+update_enabled = true     # 后台更新 pattern 缓存, 关闭后仍可离线加载内置基线和已有缓存
+update_interval_hours = 24
+mirrors = [
+  "https://gh-proxy.com/https://raw.githubusercontent.com/SteamToolsProject/SteamTools-Patterns/main",
+  "https://ghproxy.net/https://raw.githubusercontent.com/SteamToolsProject/SteamTools-Patterns/main",
+]
+
 [log]
 level = "debug"           # trace / debug / info / warn / error
 
@@ -263,7 +281,11 @@ Lua 常用指令：
 ## Steam 版本兼容
 
 - 不内置硬编码偏移：每次启动按 `steamclient64.dll` / `steamui.dll` 的 **SHA-256** 匹配外置 pattern
-- 优先从 `SteamTools-Patterns` 拉取（按本机 DLL SHA 原子缓存到 `steamtools/pattern/{component}/{sha}.toml`）；远端不可用或不匹配时回退内置兼容 pattern 与 `opensteamtool/pattern` 路径
+- 发布构建通过 `tools/prepare-pattern-bundle.ps1` 从 `SteamTools-Patterns` 读取当前稳定清单, 并取每个组件最近 4 份特征; 源码仓库不保存固定特征表或 DLL 哈希
+- 构建脚本把所选文件生成进 `stbase.dll`, 并在 `target/pattern-bundle/bundle.json` 记录源提交与文件摘要; 本机 DLL 命中时无需联网即可写入缓存并加载
+- 在线更新先试源仓库直连和 jsDelivr，再按 `[pattern].mirrors` 顺序回退；成功后供下次启动使用，失败保留缓存和内置资源
+- `[pattern].mirrors = []` 可关闭第三方镜像；默认每 24 小时检查一次，也可用 `update_enabled = false` 完全关闭联网更新
+- 未命中内置版本且在线下载失败时，继续尝试 `opensteamtool/pattern` 旧缓存；没有可用特征只禁用对应能力
 - pattern 缺失只禁用对应能力（UI 贡献 / hook），其余工具照常运行；host.log 与工具中心会写明降级原因
 - pattern 符号在挂载 detour 前先做入口签名校验；签名不匹配（如新版 Steam 下的旧 pattern）会被拒绝并记录日志，不会改错地址
 
@@ -277,7 +299,9 @@ Lua 常用指令：
 | `dwmapi.dll` | `target\release\dwmapi.dll`（`stt-loader-dwmapi`） |
 | `xinput1_4.dll` | `target\release\xinput1_4.dll`（`stt-loader-xinput`） |
 
-`tools/build-product.ps1` 用 `connect` 配置编译助手，用默认 `release` 编译两个加载器。宿主单独使用 `host-release` 配置优化体积，解压和哈希校验仍按速度优化。脚本将三个 DLL 统一放入 `target/release`。请用此入口构建发布版，直接构建发布宿主缺少 `STT_CONNECT_HELPER` 时会中止。普通 debug 构建仍可使用外置助手。
+`tools/build-product.ps1` 用 `connect` 配置编译助手，用默认 `release` 编译两个加载器。宿主单独使用 `host-release` 配置优化体积，解压和哈希校验仍按速度优化。脚本将三个 DLL 统一放入 `target/release`。请用此入口构建发布版，直接构建发布宿主缺少 `STT_CONNECT_HELPER` 或 `STT_PATTERN_SOURCE` 时会中止。普通 debug 构建不要求这两项资源，仍可使用外置助手并按现有回退链加载特征。
+
+构建入口默认从特征库 `main` 取每组件 4 份，也可用 `-PatternRef` 固定分支或标签、用 `-PatternCount` 调整数量。离线复现时，先把可信特征快照准备到 `target` 下，再设置绝对路径环境变量 `STT_PATTERN_SOURCE` 调用构建入口。特征文件只进入构建目录和最终 DLL，不进入源码 Git 历史。
 
 `-Verify` 会离线检查内嵌内容、解压结果和助手启动。运行 `pwsh tools/package-product.ps1` 生成 `dist/SteamTools-local-win64.zip`。支持 `SmallestSize` 的 .NET 运行时使用最高压缩级别，旧版回退到 `Optimal`。
 
@@ -334,9 +358,10 @@ dwmapi.dll / xinput1_4.dll        # 纯 Rust 加载器 → LoadLibrary(stbase.dl
 本项目在设计与实现中借鉴了多个开源项目，并遵循它们的许可证进行实现；外来内容均保持在原许可证允许的范围内：
 
 - [OpenSteamTool](https://github.com/OpenSteam001/OpenSteamTool) 与 [huanyuejue/OpenSteamTool](https://github.com/huanyuejue/OpenSteamTool)（GPL-3.0）— 能力划分与 Lua 配置生态参考，元数据、Cloud 重定向、注入、ticket、成就统计、好友播报 / 家庭共享、Legacy CD Key 等模块的协议与行为对照；本项目同采用 GPL-3.0-or-later，与上游许可证兼容，相关实现以 Rust 重写
+- [Watt Toolkit](https://github.com/BeyondDimension/SteamTools)（GPL-3.0）提供了成就勾选、变更确认和保存流程的交互参考。
 - [Steamcommunity 302](https://www.dogfight360.com/blog/18682/) — 商店及社区解锁思路
 - [CloudRedirect](https://github.com/huanyuejue/CloudRedirect)（MIT）— Steam 760 云存档改写的协议行为对照（760 命名空间、请求与响应改写），以 Rust 重写
-- [connecttool-qt](https://github.com/moeleak/connecttool-qt)（MIT）— 联机组网的协议与行为参考，以 Rust 重写；发行包附带 Valve Steamworks SDK redistributable 的 `steam_api64.dll`（仅用于公开测试 AppID 480 初始化）与 WireGuard 官方预编译的 `wintun.dll` 0.14.1（SHA-256 `E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE`，未修改，按其 prebuilt binaries 许可随软件分发）
+- [connecttool-qt](https://github.com/moeleak/connecttool-qt)（MIT）— 联机组网的协议与行为参考，以 Rust 重写；发行包附带 Valve Steamworks SDK redistributable 的 `steam_api64.dll`（联机使用公开测试 AppID 480，成就编辑使用所选游戏的 AppID）与 WireGuard 官方预编译的 `wintun.dll` 0.14.1（SHA-256 `E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE`，未修改，按其 prebuilt binaries 许可随软件分发）
 - [Feather Icons](https://feathericons.com/)（MIT）— logo 入库图标基础
 - 社区清单数据源（ManifestAutoUpdate、ManifestHub 等）— 仅作为公开数据源 URL 使用，未复制其代码
 - OpenList（AGPL-3.0）— 云存档同步仅参考其公开驱动流程，未复制其源码
