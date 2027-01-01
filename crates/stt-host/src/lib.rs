@@ -3,6 +3,7 @@
 // crate 名由产物 DLL 决定, 只能用 allow, expect 会报 unfulfilled.
 #![allow(non_snake_case)]
 
+mod achievements;
 mod connect_bundle;
 mod host_log;
 #[cfg(feature = "download-request-code")]
@@ -2581,6 +2582,16 @@ impl HostPanel {
 }
 
 impl stt_steamui::PanelBridge for HostPanel {
+    fn achievement_session(
+        &mut self,
+        app_id: u32,
+    ) -> Option<Box<dyn stt_steamui::AchievementSession>> {
+        Some(Box::new(achievements::Session::new(
+            &self.steam_root,
+            app_id,
+        )))
+    }
+
     fn enabled(&mut self) -> bool {
         self.state.tools().is_enabled(ToolId::ConfigUi)
     }
