@@ -120,7 +120,7 @@ pub fn write_state(steam_root: &Path, state: &AppliedState) -> Result<(), Update
     })
 }
 
-fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
+pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
     use std::io::Write;
 
     let mut file = std::fs::File::create(path).map_err(|source| UpdateError::Io {
