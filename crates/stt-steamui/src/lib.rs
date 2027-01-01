@@ -1,5 +1,6 @@
 //! steamui 侧状态报告, 缺 pattern 时只降级本层.
 
+mod achievements;
 mod cdp_bridge;
 mod cdp_pipe;
 mod cef_debug;
@@ -12,6 +13,7 @@ mod store_inject;
 mod ui_kit;
 mod ui_notice;
 
+pub use achievements::{achievement_text, AchievementSession};
 pub use library_detour::{
     is_attached as library_detour_attached, library_addition_stats, library_detour_stats,
     register_license_validator, register_ux, try_install_library_detours,

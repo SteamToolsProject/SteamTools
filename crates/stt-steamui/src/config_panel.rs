@@ -3,6 +3,7 @@
 use serde_json::Value;
 use stt_config::{ConfigIntent, ConfigSnapshot};
 
+use crate::achievements::{AchievementSession, Editor};
 use crate::ui_kit::UiInfobar;
 use crate::ui_notice::UiNotice;
 
@@ -91,6 +92,7 @@ pub fn library_menu_inject_js(
         ""
     };
     let unlock = library_menu_dlc_item(managed, dlc_only, missing_dlc);
+    let achievements = serde_json::json!(crate::achievement_text("title"));
     format!(
         r##"(function(){{
   var d=document,b=d.body,out={{s:"skip",w:window.innerWidth,h:window.innerHeight}},point={point};
@@ -178,7 +180,8 @@ pub fn library_menu_inject_js(
   if(sep.removeAttribute)sep.removeAttribute("id");
   sep.setAttribute("data-stt-menu-group","1");
   parent.appendChild(sep);
-  {refresh}{unlock}{remove}add("导出清单包","export_package");
+  {refresh}{unlock}{remove}add({achievements},"edit_achievements");
+  add("导出清单包","export_package");
   fitPopup(popupRoot(parent));
   out.s="injected";out.app_id={app_id};out.native_items=items.length;
   return out;
@@ -213,6 +216,7 @@ pub fn dlc_only_apps_js(ids: &[u32]) -> String {
 pub const LIBRARY_MENU_TEARDOWN_JS: &str = r##"
 (function(){
   var h=window.__SteamToolsMenuHandler;
+  window.__sttAchievements?.close();
   if(h)document.removeEventListener("contextmenu",h,true);
   window.__SteamToolsMenuHandler=null;
   window.__SteamToolsMenuContext=null;
@@ -305,6 +309,9 @@ pub trait PanelBridge {
     fn on_intents(&mut self, intents: &[ConfigIntent]);
     /// 认不出导航行时的候选样本, 供勘察.
     fn on_recon(&mut self, sample: &str);
+    fn achievement_session(&mut self, _app_id: u32) -> Option<Box<dyn AchievementSession>> {
+        None
+    }
     /// 待显示的 Steam 内 UI 提示.
     fn pending_notice(&mut self) -> Option<UiNotice> {
         None
@@ -336,7 +343,8 @@ pub struct PanelState {
     /// 最近一次受管 App 右键. 只在少数轮次内匹配新出现的菜单 target.
     pending_menu: Option<PendingLibraryMenu>,
     /// 已追加过操作的菜单 target, 继续从里面取回兜底动作.
-    active_menu: Option<(String, u32)>,
+    active_menu: Option<(String, PendingLibraryMenu)>,
+    editor: Option<Editor>,
 }
 
 #[derive(Debug, Clone)]
@@ -376,6 +384,13 @@ impl PanelState {
                 .retain(|id, _| self.views.iter().any(|v| &v.key == id));
             self.last_managed
                 .retain(|id, _| self.views.iter().any(|v| &v.key == id));
+            if self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| !self.views.iter().any(|v| v.shell && v.key == editor.key))
+            {
+                self.editor = None;
+            }
         }
         self.pending.clear();
         if let Some(menu) = self.pending_menu.as_mut() {
@@ -434,14 +449,17 @@ impl PanelState {
     }
 
     pub(crate) fn activate_menu(&mut self, key: &str, app_id: u32) {
-        self.pending_menu = None;
-        self.active_menu = Some((key.to_owned(), app_id));
+        self.active_menu = self
+            .pending_menu
+            .take()
+            .filter(|menu| menu.app_id == app_id)
+            .map(|menu| (key.to_owned(), menu));
     }
 
     pub(crate) fn active_menu(&self) -> Option<(&str, u32)> {
         self.active_menu
             .as_ref()
-            .map(|(key, app_id)| (key.as_str(), *app_id))
+            .map(|(key, menu)| (key.as_str(), menu.app_id))
     }
 
     pub(crate) fn clear_active_menu(&mut self) {
@@ -469,6 +487,7 @@ impl PanelState {
         if !enabled {
             self.pending_menu = None;
             self.active_menu = None;
+            self.editor = None;
             self.pending_page = None;
             self.open = false;
         }
@@ -565,7 +584,7 @@ pub(crate) fn panel_step(
     if tick.fresh {
         state.forget(key);
     }
-    if let Some(app_id) = tick.menu_app_id {
+    if let Some(app_id) = tick.menu_app_id.filter(|_| role.hosts_entry) {
         state.note_menu_context(key, app_id, tick.menu_point);
     }
     if !tick.intents.is_empty() {
@@ -583,6 +602,11 @@ pub(crate) fn panel_step(
         bridge.on_recon(sample);
     }
     state.note_view(key, role.hosts_entry, tick.showing);
+    if let Some(editor) = state.editor.as_mut().filter(|editor| editor.key == key) {
+        if !role.hosts_entry || !editor.step(target)? {
+            state.editor = None;
+        }
+    }
     // 提示只在当前可见的视图弹一次, 不在每个窗口各画一份.
     if tick.showing && state.owner() == Some(key) {
         for bar in bridge.take_infobars() {
@@ -923,6 +947,7 @@ fn parse_one(item: &Value) -> Option<ConfigIntent> {
 /// 从菜单 popup 的本地兜底队列取回白名单动作.
 pub(crate) struct LibraryMenuDrain {
     pub intents: Vec<ConfigIntent>,
+    pub edit_achievements: bool,
     pub open_tools: bool,
     pub alive: bool,
     pub dropped: usize,
@@ -933,6 +958,7 @@ pub(crate) fn parse_library_menu_drain(value: &Value, app_id: u32) -> LibraryMen
     let Some(actions) = value.get("q").and_then(Value::as_array) else {
         return LibraryMenuDrain {
             intents: Vec::new(),
+            edit_achievements: false,
             open_tools: false,
             alive,
             dropped: 0,
@@ -940,6 +966,7 @@ pub(crate) fn parse_library_menu_drain(value: &Value, app_id: u32) -> LibraryMen
     };
     let mut intents = Vec::new();
     let mut open_tools = false;
+    let mut edit_achievements = false;
     let mut dropped = actions.len().saturating_sub(MAX_INTENTS);
     for action in actions.iter().take(MAX_INTENTS) {
         match action.get("kind").and_then(Value::as_str) {
@@ -963,12 +990,14 @@ pub(crate) fn parse_library_menu_drain(value: &Value, app_id: u32) -> LibraryMen
                     intents.push(intent);
                 }
             }
+            Some("edit_achievements") => edit_achievements = true,
             Some("open_tools") => open_tools = true,
             _ => dropped += 1,
         }
     }
     LibraryMenuDrain {
         intents,
+        edit_achievements,
         open_tools,
         alive,
         dropped,
@@ -982,6 +1011,15 @@ pub(crate) fn apply_library_menu_drain(
     state: &mut PanelState,
 ) -> (bool, usize) {
     let drain = parse_library_menu_drain(value, app_id);
+    if drain.edit_achievements && state.editor.is_none() {
+        if let Some((_, menu)) = &state.active_menu {
+            if app_id != 0 && menu.app_id == app_id {
+                if let Some(session) = bridge.achievement_session(app_id) {
+                    state.editor = Some(Editor::new(menu.source_key.clone(), app_id, session));
+                }
+            }
+        }
+    }
     if !drain.intents.is_empty() {
         bridge.on_intents(&drain.intents);
     }
@@ -1507,6 +1545,20 @@ mod tests {
     }
 
     impl PanelBridge for FakeHost {
+        fn achievement_session(&mut self, app_id: u32) -> Option<Box<dyn AchievementSession>> {
+            struct TestSession;
+            impl AchievementSession for TestSession {
+                fn start(&mut self, _: Option<&[usize]>) -> Result<(), String> {
+                    Ok(())
+                }
+                fn poll(&mut self) -> Option<Result<Value, String>> {
+                    None
+                }
+            }
+            assert_eq!(app_id, 42);
+            Some(Box::new(TestSession))
+        }
+
         fn enabled(&mut self) -> bool {
             true
         }
@@ -1769,6 +1821,7 @@ mod tests {
         assert!(!LIBRARY_MENU_DRAIN_JS.contains("KeyboardEvent"));
         assert!(LIBRARY_MENU_DRAIN_JS.contains("return {q:q,alive:alive}"));
         assert!(js.contains("刷新清单"));
+        assert!(js.contains(crate::achievement_text("title")));
         assert!(js.contains("导出清单包"));
         assert!(js.contains("移除入库"));
         assert!(js.contains("补全 DLC"));
@@ -1776,6 +1829,7 @@ mod tests {
 
         let export_only = library_menu_inject_js(42, false, false, None, None);
         assert!(export_only.contains("导出清单包"));
+        assert!(export_only.contains(crate::achievement_text("title")));
         assert!(!export_only.contains("刷新清单"));
         assert!(!export_only.contains("移除入库"));
         // 未受管 (真拥有) 也能解锁 DLC.
@@ -1820,11 +1874,37 @@ mod tests {
     }
 
     #[test]
+    fn achievement_editor_belongs_to_the_library_not_the_popup_or_store() {
+        let mut host = FakeHost::default();
+        let mut state = PanelState::default();
+        let mut store = FakePage::new(json!({"s":"already","menu_app":999}));
+        panel_step(
+            "store",
+            &mut store,
+            &mut host,
+            &mut state,
+            role(true, false),
+        )
+        .unwrap();
+        assert_eq!(state.pending_menu(), None);
+        state.note_menu_context("library", 42, None);
+        state.activate_menu("popup", 42);
+        let action = json!({"q":[{"kind":"edit_achievements","app_id":999}]});
+        apply_library_menu_drain(&action, 42, &mut host, &mut state);
+        state.clear_active_menu();
+        assert_eq!(state.editor.as_ref().unwrap().key, "library");
+        assert!(host.got.is_empty());
+        state.should_run(false);
+        assert!(state.editor.is_none());
+    }
+
+    #[test]
     fn popup_actions_are_bound_to_the_captured_app() {
         let value = json!({
             "alive": true,
             "q": [
                 {"kind": "refresh_app", "app_id": 999},
+                {"kind": "edit_achievements", "app_id": 999},
                 {"kind": "export_package"},
                 {"kind": "complete_dlc"},
                 {"kind": "remove_app"},
@@ -1845,6 +1925,7 @@ mod tests {
             ]
         );
         assert!(drain.open_tools);
+        assert!(drain.edit_achievements);
         assert!(drain.alive);
         assert_eq!(drain.dropped, 1);
     }
