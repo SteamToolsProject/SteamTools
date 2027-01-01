@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ComponentChildren, JSX } from "preact";
-import { ConfigSnapshot, ConnectSnapshot, emitIntent, saveRoomSetting, settingValue, type PendingSetting, type RoomSetting } from "../bridge";
+import { ConfigSnapshot, ConnectSnapshot, emitIntent, saveRoomSetting, settingValue, type ConnectLinkView, type PendingSetting, type RoomSetting } from "../bridge";
 import { Button, Icon, Segmented, Toggle } from "../components/ui";
 import { chatError, portError, roomNameError, validRoomId } from "./connect-form";
+import { linkLabels } from "./connect-link";
 
 export const TUN_PERMISSION = "「SteamTools 联机组网」需要管理员权限来配置 TUN 虚拟网卡。";
 const MODES: Record<string, string> = { tcp: "TCP 转发", tun: "TUN 组网" };
@@ -330,12 +331,32 @@ function CopyValue({ title, value, label, fallback = "正在分配…" }: { titl
   );
 }
 
+function MemberLink({ link }: { link?: ConnectLinkView }) {
+  const labels = linkLabels(link);
+  return (
+    <details className="stt-ct-session">
+      <summary title="查看 Steam 连接质量与本机拒发次数">
+        <span className={link?.relayed == null ? "" : "stt-ct-route"}>{labels.route}</span>
+        <span>往返 {labels.ping}</span>
+        <span>排队 {labels.queue}</span>
+        {!!link?.limit_exceeded && <span className="stt-ct-refused">拒发 {labels.refused}</span>}
+      </summary>
+      <div className="stt-ct-metrics">
+        <div className="stt-ct-line">本机接收质量<span>{labels.local}</span></div>
+        <div className="stt-ct-line">对端接收质量<span>{labels.remote}</span></div>
+        <div className="stt-ct-line">本机限额拒发<span>{labels.refused}</span></div>
+        <p>往返由 Steam 测量，排队是本机预计发送等待时间。质量表示按序送达的比例，丢包和乱序都会影响它。拒发次数从本次进房开始累计。</p>
+      </div>
+    </details>
+  );
+}
+
 function Members({ c }: { c: ConnectSnapshot }) {
   const tun = modeOf(c) === "tun";
   const routes = new Map(c.routes.map(route => [route.steam_id, route.ip]));
   const ids = new Set(c.members.map(member => member.steam_id));
   const extra = tun ? c.routes.filter(route => !route.is_local && !ids.has(route.steam_id)) : [];
-  const members = [...c.members, ...extra];
+  const members: ConnectSnapshot["members"] = [...c.members, ...extra];
   return (
     <section className="stt-ct-col stt-ct-side">
       <h2>房间成员<small>{members.length}</small></h2>
@@ -347,14 +368,17 @@ function Members({ c }: { c: ConnectSnapshot }) {
           const name = member.name || "成员";
           return (
             <div key={member.steam_id} className="stt-ct-member">
-              <span className={`stt-ct-avatar${host ? " stt-ct-host" : ""}`} aria-hidden="true">{Array.from(name.trim())[0]?.toUpperCase()}</span>
-              <div className="stt-ct-person">
-                <span title={name}>{name}</span>
-                {(host || self) && <small>{host ? (self ? "房主（我）" : "房主") : "我"}</small>}
+              <div className="stt-ct-member-head">
+                <span className={`stt-ct-avatar${host ? " stt-ct-host" : ""}`} aria-hidden="true">{Array.from(name.trim())[0]?.toUpperCase()}</span>
+                <div className="stt-ct-person">
+                  <span title={name}>{name}</span>
+                  {(host || self) && <small>{host ? (self ? "房主（我）" : "房主") : "我"}</small>}
+                </div>
+                {tun && (ip
+                  ? <button type="button" className="stt-ct-link stt-ct-num" aria-label={`复制${name}的虚拟 IP ${ip}`} title="复制虚拟 IP" onClick={() => copy(ip, "虚拟 IP")}>{ip}<Icon path={COPY} /></button>
+                  : <small>分配中</small>)}
               </div>
-              {tun && (ip
-                ? <button type="button" className="stt-ct-link stt-ct-num" aria-label={`复制${name}的虚拟 IP ${ip}`} title="复制虚拟 IP" onClick={() => copy(ip, "虚拟 IP")}>{ip}<Icon path={COPY} /></button>
-                : <small>分配中</small>)}
+              {!self && <MemberLink link={member.link} />}
             </div>
           );
         })}

@@ -270,7 +270,40 @@
 #stt-panel .stt-ct-value + .stt-ct-value .stt-ct-num { color: #aadaf8; }
 #stt-panel .stt-ct-value .stt-ct-link { width: 28px; border-radius: 3px; }
 #stt-panel .stt-ct-value .stt-ct-link:hover { background: #ffffff14; }
-#stt-panel .stt-ct-member { display: flex; gap: 10px; align-items: center; min-height: 54px; padding: 8px 0; }
+#stt-panel .stt-ct-member { min-height: 54px; padding: 8px 0; }
+#stt-panel .stt-ct-member-head { display: flex; gap: 10px; align-items: center; }
+#stt-panel .stt-ct-session {
+  margin-top: 5px;
+  color: var(--ct-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+#stt-panel .stt-ct-session summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 10px;
+  cursor: pointer;
+  list-style: none;
+}
+#stt-panel .stt-ct-session summary::-webkit-details-marker { display: none; }
+#stt-panel .stt-ct-session summary::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid;
+  border-bottom: 1.5px solid;
+  transform: rotate(-45deg);
+  margin-left: 3px;
+}
+#stt-panel .stt-ct-session[open] summary::before { transform: rotate(45deg); }
+#stt-panel .stt-ct-session summary:hover { color: var(--ct-text); }
+#stt-panel .stt-ct-session summary:focus-visible { outline: 1px solid var(--ct-link); outline-offset: -1px; }
+#stt-panel .stt-ct-route { color: var(--ct-link); }
+#stt-panel .stt-ct-refused { color: #ffca85; }
+#stt-panel .stt-ct-metrics { margin-top: 6px; padding: 8px 10px; border-radius: 3px; background: #0002; }
+#stt-panel .stt-ct-metrics span { margin-left: auto; color: var(--ct-text); }
+#stt-panel .stt-ct-metrics p { font-size: 12px; line-height: 18px; }
 #stt-panel .stt-ct-avatar {
   display: grid;
   place-items: center;
@@ -357,7 +390,7 @@
   #stt-panel .stt-ct-lobby { grid-template-columns: 1fr auto auto; }
   #stt-panel .stt-ct-lobby .stt-ct-person { grid-column: 1 / -1; }
   #stt-panel .stt-ct-ports { gap: 6px; }
-  #stt-panel .stt-ct-member { flex-wrap: wrap; }
+  #stt-panel .stt-ct-member-head { flex-wrap: wrap; }
 }
 @media (max-width: 390px) {
   #stt-panel .stt-header-connect { gap: 6px; padding-inline: 10px; }

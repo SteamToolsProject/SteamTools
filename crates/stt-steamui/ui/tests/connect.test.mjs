@@ -2,6 +2,22 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { emitIntent, saveRoomSetting } from "../src/bridge.ts";
 import { chatError, portError, roomNameError, validRoomId } from "../src/pages/connect-form.ts";
+import { linkLabels } from "../src/pages/connect-link.ts";
+
+test("成员区分 Steam 往返、本机排队与双向接收质量", () => {
+  assert.deepEqual(linkLabels({
+    relayed: true, ping_ms: 21, queue_ms: 1301, quality_local: 998, quality_remote: 910, limit_exceeded: 169,
+  }), { route: "中继", ping: "21 ms", queue: "1301 ms", local: "99.8%", remote: "91%", refused: "169 次" });
+});
+
+test("旧助手和失效会话不伪造零延迟、直连或满质量", () => {
+  assert.deepEqual(linkLabels(), {
+    route: "线路未知", ping: "未知", queue: "未知", local: "未知", remote: "未知", refused: "未知",
+  });
+  assert.deepEqual(linkLabels({
+    relayed: false, ping_ms: 0, queue_ms: 0, quality_local: 0, quality_remote: null, limit_exceeded: 0,
+  }), { route: "直连", ping: "0 ms", queue: "0 ms", local: "0%", remote: "未知", refused: "0 次" });
+});
 
 test("房间号按无符号 64 位整数校验", () => {
   assert.ok(validRoomId("18446744073709551615"));

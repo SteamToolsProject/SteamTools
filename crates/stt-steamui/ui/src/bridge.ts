@@ -6,9 +6,19 @@ export interface ToolView {
   detail: string;
 }
 
+export interface ConnectLinkView {
+  relayed: boolean | null;
+  ping_ms: number | null;
+  queue_ms: number | null;
+  quality_local: number | null;
+  quality_remote: number | null;
+  limit_exceeded: number;
+}
+
 export interface ConnectMemberView {
   steam_id: string;
   name: string;
+  link?: ConnectLinkView;
 }
 
 export interface ConnectLobbyView {

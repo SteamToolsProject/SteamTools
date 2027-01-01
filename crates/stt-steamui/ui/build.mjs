@@ -33,7 +33,10 @@ await build({
           const source = await readFile(args.path, "utf8");
           const { code } = await transform(source, { loader: "css", minify: true, legalComments: "none", target: ["chrome100"] });
           const compact = code.replace(/\n/g, "");
-          return { contents: `export default ${JSON.stringify(compact)};`, loader: "js" };
+          // 面板选择器共用同一前缀. 打包时只存一份, 加载时原样还原 CSS.
+          const prefix = "#stt-panel .stt-";
+          const parts = JSON.stringify(compact.split(prefix));
+          return { contents: `export default ${parts}.join(${JSON.stringify(prefix)});`, loader: "js" };
         });
       }
     }
