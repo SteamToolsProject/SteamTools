@@ -1920,6 +1920,7 @@ struct HostPanel {
     /// 只解锁了 DLC 的已拥有主游戏.
     dlc_only: Vec<u32>,
     managed_names: Arc<std::collections::BTreeMap<u32, String>>,
+    managed_original_names: Arc<std::collections::BTreeMap<u32, String>>,
     managed_capsules: Arc<std::collections::BTreeMap<u32, String>>,
     managed_revision: Option<u64>,
     dlc_audits: Arc<Mutex<DlcAuditState>>,
@@ -1968,7 +1969,9 @@ impl HostPanel {
         if self.managed_revision != Some(revision) {
             (self.managed, self.dlc_only) =
                 stt_config::managed_app_lists(&self.state, &self.steam_root);
-            self.managed_names = Arc::new(stt_config::app_names(&self.steam_root, &self.managed));
+            let names = stt_config::managed_app_names(&self.steam_root, &self.managed);
+            self.managed_names = Arc::new(names.display);
+            self.managed_original_names = Arc::new(names.originals);
             self.managed_capsules = Arc::new(stt_config::app_capsule_data_uris(
                 &self.steam_root,
                 &self.managed,
@@ -2594,6 +2597,7 @@ impl stt_steamui::PanelBridge for HostPanel {
             update_status: update_status(),
             managed,
             managed_names: self.managed_names.clone(),
+            managed_original_names: self.managed_original_names.clone(),
             managed_capsules: self.managed_capsules.clone(),
             managed_missing_dlc: missing_dlc,
             connect_runtime: connect_runtime_facts(&self.state),
@@ -2771,6 +2775,7 @@ fn spawn_store_cdp_bridge(
                 managed: Vec::new(),
                 dlc_only: Vec::new(),
                 managed_names: Arc::default(),
+                managed_original_names: Arc::default(),
                 managed_capsules: Arc::default(),
                 managed_revision: None,
                 dlc_audits,
@@ -5363,6 +5368,7 @@ mod tests {
             managed: Vec::new(),
             dlc_only: Vec::new(),
             managed_names: Arc::default(),
+            managed_original_names: Arc::default(),
             managed_capsules: Arc::default(),
             managed_revision: None,
             dlc_audits: Arc::new(Mutex::new(DlcAuditState::default())),

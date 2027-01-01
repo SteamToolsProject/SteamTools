@@ -8,6 +8,7 @@ mod host_toml;
 #[cfg(feature = "lua")]
 mod import_local;
 mod intent;
+mod language;
 mod local_ticket;
 #[cfg(feature = "lua")]
 mod package;
@@ -28,7 +29,10 @@ mod lua_manifest_code;
 #[cfg(feature = "lua")]
 mod lua_vm;
 
-pub use appinfo::{app_capsule_data_uris, app_capsule_path, app_capsule_paths, app_names};
+pub use appinfo::{
+    app_capsule_data_uris, app_capsule_path, app_capsule_paths, app_names, managed_app_names,
+    ManagedAppNames,
+};
 #[cfg(feature = "lua")]
 pub use catalog_add::remove_from_library;
 pub use catalog_add::{
@@ -58,6 +62,7 @@ pub use intent::{
     CONNECT_MODES, IPC_FORGE_MODES, LOG_LEVELS, MANIFEST_SOURCES, MAX_CONNECT_CHAT_BYTES,
     MAX_CONNECT_ROOM_NAME, MAX_PACKAGE_BYTES, MAX_PACKAGE_CHUNKS, MAX_PACKAGE_CHUNK_BYTES,
 };
+pub use language::steam_languages;
 pub use local_ticket::{
     active_account_id, backfill_local_tickets, hkcu_app_ticket, local_ticket_candidates,
     local_ticket_map, parse_localconfig_apptickets, registry_ticket_map, BackfillReport,

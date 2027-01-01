@@ -141,6 +141,7 @@ pub struct HostFacts {
     pub managed: Vec<u32>,
     /// 找不到显示名时页面回退到 AppId.
     pub managed_names: Arc<BTreeMap<u32, String>>,
+    pub managed_original_names: Arc<BTreeMap<u32, String>>,
     /// data URI 跨快照共享, 序列化格式仍为普通对象.
     pub managed_capsules: Arc<BTreeMap<u32, String>>,
     /// 没有条目表示还没审过.
@@ -202,6 +203,7 @@ pub struct ConfigSnapshot {
     pub managed: Vec<u32>,
     /// 只来自本机 appinfo 缓存.
     pub managed_names: Arc<BTreeMap<u32, String>>,
+    pub managed_original_names: Arc<BTreeMap<u32, String>>,
     pub managed_capsules: Arc<BTreeMap<u32, String>>,
     /// 只含已审过且确实缺 DLC 的, 页面据此显示补全入口.
     pub managed_missing_dlc: BTreeMap<u32, u32>,
@@ -213,8 +215,10 @@ impl ConfigSnapshot {
     /// 不带宿主补给的快照, 测试用.
     pub fn from_state(state: &ConfigState, steam_root: &Path, channel: &str, note: &str) -> Self {
         let managed = managed_apps(state, steam_root);
+        let names = crate::managed_app_names(steam_root, &managed);
         let facts = HostFacts {
-            managed_names: Arc::new(crate::app_names(steam_root, &managed)),
+            managed_names: Arc::new(names.display),
+            managed_original_names: Arc::new(names.originals),
             managed_capsules: Arc::new(crate::app_capsule_data_uris(steam_root, &managed)),
             managed,
             ..HostFacts::default()
@@ -276,6 +280,7 @@ impl ConfigSnapshot {
             about: ABOUT,
             managed: facts.managed.clone(),
             managed_names: facts.managed_names.clone(),
+            managed_original_names: facts.managed_original_names.clone(),
             managed_capsules: facts.managed_capsules.clone(),
             managed_missing_dlc: facts.managed_missing_dlc.clone(),
             connect: ConnectSnapshot {
@@ -385,12 +390,17 @@ mod tests {
     fn snapshot_shares_cached_art_and_names() {
         let facts = HostFacts {
             managed_names: Arc::new(BTreeMap::from([(1, "sample".into())])),
+            managed_original_names: Arc::new(BTreeMap::from([(1, "original".into())])),
             managed_capsules: Arc::new(BTreeMap::from([(1, "a".repeat(65_536))])),
             ..HostFacts::default()
         };
         let snap = ConfigSnapshot::new(&ConfigState::new(), "pipe", "", &facts);
         assert!(Arc::ptr_eq(&snap.managed_capsules, &facts.managed_capsules));
         assert!(Arc::ptr_eq(&snap.managed_names, &facts.managed_names));
+        assert!(Arc::ptr_eq(
+            &snap.managed_original_names,
+            &facts.managed_original_names
+        ));
     }
 
     #[cfg(feature = "lua")]
