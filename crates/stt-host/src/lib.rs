@@ -1919,9 +1919,9 @@ struct HostPanel {
     managed: Vec<u32>,
     /// 只解锁了 DLC 的已拥有主游戏.
     dlc_only: Vec<u32>,
-    managed_names: std::collections::BTreeMap<u32, String>,
-    managed_capsules: std::collections::BTreeMap<u32, String>,
-    managed_epoch: Option<u64>,
+    managed_names: Arc<std::collections::BTreeMap<u32, String>>,
+    managed_capsules: Arc<std::collections::BTreeMap<u32, String>>,
+    managed_revision: Option<u64>,
     dlc_audits: Arc<Mutex<DlcAuditState>>,
     dlc_audit_tx: Sender<DlcAuditRequest>,
     /// 面板正在分块上传的清单包.
@@ -1964,14 +1964,16 @@ fn is_dlc_only_managed(state: &ConfigState, steam_root: &Path, app_id: AppId) ->
 impl HostPanel {
     /// 受管列表; rules 没变就用上一次的.
     fn managed_cached(&mut self) -> &[u32] {
-        let epoch = self.state.rules_epoch();
-        if self.managed_epoch != Some(epoch) {
-            self.managed = stt_config::managed_apps(&self.state, &self.steam_root);
-            self.dlc_only = stt_config::dlc_only_apps(&self.state, &self.steam_root);
-            self.managed_names = stt_config::app_names(&self.steam_root, &self.managed);
-            self.managed_capsules =
-                stt_config::app_capsule_data_uris(&self.steam_root, &self.managed);
-            self.managed_epoch = Some(epoch);
+        let revision = self.state.rules_revision();
+        if self.managed_revision != Some(revision) {
+            (self.managed, self.dlc_only) =
+                stt_config::managed_app_lists(&self.state, &self.steam_root);
+            self.managed_names = Arc::new(stt_config::app_names(&self.steam_root, &self.managed));
+            self.managed_capsules = Arc::new(stt_config::app_capsule_data_uris(
+                &self.steam_root,
+                &self.managed,
+            ));
+            self.managed_revision = Some(revision);
         }
         &self.managed
     }
@@ -2768,9 +2770,9 @@ fn spawn_store_cdp_bridge(
                 catalog_jobs: catalog_jobs.clone(),
                 managed: Vec::new(),
                 dlc_only: Vec::new(),
-                managed_names: std::collections::BTreeMap::new(),
-                managed_capsules: std::collections::BTreeMap::new(),
-                managed_epoch: None,
+                managed_names: Arc::default(),
+                managed_capsules: Arc::default(),
+                managed_revision: None,
                 dlc_audits,
                 dlc_audit_tx,
                 pending_package: None,
@@ -2780,10 +2782,8 @@ fn spawn_store_cdp_bridge(
             };
             // 短脚本: 大脚本在 CEF evaluate 上易挂起. 关掉工具就摘按钮.
             let mut make_js = || {
-                // 直接扫盘拿 managed, 不借 panel.
-                let managed = stt_config::managed_apps(&state, &root);
-                let dlc_only = stt_config::dlc_only_apps(&state, &root);
                 let mut script = if state.tools().is_enabled(ToolId::CatalogAdd) {
+                    let (managed, dlc_only) = stt_config::managed_app_lists(&state, &root);
                     let mut s = String::from(stt_steamui::ui_kit_js());
                     s.push_str(";\n");
                     s.push_str(&stt_steamui::managed_apps_js(&managed));
@@ -2799,7 +2799,7 @@ fn spawn_store_cdp_bridge(
                     script.push_str(";\n");
                     script.push_str(&feedback);
                 }
-                                script
+                script
             };
             // 点击只入有界队列; HTTP/落盘由 catalog worker 执行.
             // select_dlc/list 在回调里同步拉列表并回写 picker.
@@ -3916,7 +3916,6 @@ fn tool_details(context: ToolDetailsContext<'_>) -> stt_config::ToolDetails {
             "已启用: 在「脚本目录」页拖入 .lua 文件".to_owned()
         },
     );
-    d.insert(ToolId::Connect.as_str(), connect_detail(state));
     d
 }
 
@@ -5363,9 +5362,9 @@ mod tests {
             catalog_jobs,
             managed: Vec::new(),
             dlc_only: Vec::new(),
-            managed_names: std::collections::BTreeMap::new(),
-            managed_capsules: std::collections::BTreeMap::new(),
-            managed_epoch: None,
+            managed_names: Arc::default(),
+            managed_capsules: Arc::default(),
+            managed_revision: None,
             dlc_audits: Arc::new(Mutex::new(DlcAuditState::default())),
             dlc_audit_tx,
             pending_package: None,
@@ -5374,6 +5373,32 @@ mod tests {
             export_paths: Arc::new(Mutex::new(HashMap::new())),
         };
         (panel, jobs_rx, audit_rx)
+    }
+
+    #[test]
+    fn managed_cache_refreshes_on_rename_even_when_epoch_is_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = ConfigState::default_lua_dir(root.path());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("101.lua"), "addappid(101)\n").unwrap();
+        let (mut panel, _, _) = test_panel(root.path());
+        panel.state.reload_lua_dirs(root.path());
+        let epoch = panel.state.rules_epoch();
+        assert_eq!(panel.managed_cached(), [101]);
+        let names = panel.managed_names.clone();
+        panel.managed_cached();
+        assert!(Arc::ptr_eq(&panel.managed_names, &names));
+
+        fs::rename(dir.join("101.lua"), dir.join("custom.lua")).unwrap();
+        panel.state.reload_lua_dirs(root.path());
+        assert_eq!(panel.state.rules_epoch(), epoch);
+        assert!(panel.managed_cached().is_empty());
+
+        fs::rename(dir.join("custom.lua"), dir.join("202.lua")).unwrap();
+        fs::write(dir.join("202.lua"), "addappid(202)\n").unwrap();
+        panel.state.reload_lua_dirs(root.path());
+        assert_eq!(panel.state.rules_epoch(), epoch);
+        assert_eq!(panel.managed_cached(), [202]);
     }
 
     #[test]
@@ -5925,7 +5950,7 @@ mod tests {
         let (mut panel, _jobs_rx, audit_rx) = test_panel(&root);
         let epoch = panel.state.rules_epoch();
         panel.managed = vec![730];
-        panel.managed_epoch = Some(epoch);
+        panel.managed_revision = Some(panel.state.rules_revision());
         {
             let mut g = panel.dlc_audits.lock().unwrap();
             let fingerprint = panel.state.with_rules(rules_fingerprint);

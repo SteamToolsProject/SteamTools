@@ -74,11 +74,6 @@ impl ToolId {
             ToolId::Connect => "联机组网",
         }
     }
-
-    /// 未实现的工具, 页面要标出来.
-    pub fn is_placeholder(self) -> bool {
-        false
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -320,7 +320,7 @@ pub trait PanelBridge {
 /// 跨轮次记住的东西: 同一份快照不重复推.
 #[derive(Debug, Default)]
 pub struct PanelState {
-    last_json: std::collections::HashMap<String, String>,
+    last_snapshot: std::collections::HashMap<String, ConfigSnapshot>,
     /// 上一轮工具是开着的.
     armed: bool,
     /// 面板是否显示, 全会话一份.
@@ -372,7 +372,7 @@ impl PanelState {
     pub fn begin_round(&mut self) {
         if !self.pending.is_empty() {
             self.views = std::mem::take(&mut self.pending);
-            self.last_json
+            self.last_snapshot
                 .retain(|id, _| self.views.iter().any(|v| &v.key == id));
             self.last_managed
                 .retain(|id, _| self.views.iter().any(|v| &v.key == id));
@@ -459,7 +459,7 @@ impl PanelState {
 
 impl PanelState {
     fn forget(&mut self, key: &str) {
-        self.last_json.remove(key);
+        self.last_snapshot.remove(key);
     }
 
     /// 这轮要不要碰页面: 开着就碰; 刚关掉还得再碰一次把入口摘干净.
@@ -694,12 +694,13 @@ pub(crate) fn panel_step(
         }
         state.pending_page = None;
     }
-    if let Some(json) = bridge.snapshot().as_ref().and_then(snapshot_json) {
-        // 面板刚开或者内容真的变了才推, 否则 600ms 一轮白跑.
-        if opened || state.last_json.get(key) != Some(&json) {
+    if let Some(snapshot) = bridge.snapshot() {
+        // 先比较共享快照, 避免每次轮询都序列化封面.
+        if opened || state.last_snapshot.get(key) != Some(&snapshot) {
+            let json = snapshot_json(&snapshot).ok_or("面板快照序列化失败")?;
             let result = target.eval("panel_snapshot_update", &panel_update_js(&json))?;
             if result.as_str() == Some("ok") {
-                state.last_json.insert(key.to_owned(), json);
+                state.last_snapshot.insert(key.to_owned(), snapshot);
             }
         }
     }

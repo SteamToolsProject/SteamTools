@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +18,7 @@ pub struct ToolView {
     pub id: &'static str,
     pub name: &'static str,
     pub enabled: bool,
-    /// 未实现的工具, 页面要标出来.
+    /// 兼容旧面板的快照字段.
     pub placeholder: bool,
     /// 开着不等于跑起来了, 缺 pattern 时会降级.
     pub detail: String,
@@ -136,12 +137,12 @@ pub struct ConnectSnapshot {
 pub struct HostFacts {
     pub tool_details: ToolDetails,
     pub update_status: String,
-    /// 我们入库的 app, 宿主按 epoch 缓存.
+    /// 宿主按规则修订号缓存列表和本地图片.
     pub managed: Vec<u32>,
     /// 找不到显示名时页面回退到 AppId.
-    pub managed_names: BTreeMap<u32, String>,
-    /// 本地已下载封面的绝对路径, 页面优先复用, 没有就不给条目.
-    pub managed_capsules: BTreeMap<u32, String>,
+    pub managed_names: Arc<BTreeMap<u32, String>>,
+    /// data URI 跨快照共享, 序列化格式仍为普通对象.
+    pub managed_capsules: Arc<BTreeMap<u32, String>>,
     /// 没有条目表示还没审过.
     pub managed_missing_dlc: BTreeMap<u32, u32>,
     /// 联机运行态.
@@ -200,9 +201,8 @@ pub struct ConfigSnapshot {
     /// 我们入库的 app, 升序, 库右键菜单靠它判断归属.
     pub managed: Vec<u32>,
     /// 只来自本机 appinfo 缓存.
-    pub managed_names: BTreeMap<u32, String>,
-    /// 本地已下载封面的绝对路径, 页面优先复用, 没有就不给条目.
-    pub managed_capsules: BTreeMap<u32, String>,
+    pub managed_names: Arc<BTreeMap<u32, String>>,
+    pub managed_capsules: Arc<BTreeMap<u32, String>>,
     /// 只含已审过且确实缺 DLC 的, 页面据此显示补全入口.
     pub managed_missing_dlc: BTreeMap<u32, u32>,
     /// 联机页.
@@ -212,13 +212,13 @@ pub struct ConfigSnapshot {
 impl ConfigSnapshot {
     /// 不带宿主补给的快照, 测试用.
     pub fn from_state(state: &ConfigState, steam_root: &Path, channel: &str, note: &str) -> Self {
+        let managed = managed_apps(state, steam_root);
         let facts = HostFacts {
-            managed: managed_apps(state, steam_root),
+            managed_names: Arc::new(crate::app_names(steam_root, &managed)),
+            managed_capsules: Arc::new(crate::app_capsule_data_uris(steam_root, &managed)),
+            managed,
             ..HostFacts::default()
         };
-        let mut facts = facts;
-        facts.managed_names = crate::app_names(steam_root, &facts.managed);
-        facts.managed_capsules = crate::app_capsule_data_uris(steam_root, &facts.managed);
         Self::new(state, channel, note, &facts)
     }
 
@@ -233,7 +233,7 @@ impl ConfigSnapshot {
                     id: id.as_str(),
                     name: id.display_name(),
                     enabled: tools.is_enabled(*id),
-                    placeholder: id.is_placeholder(),
+                    placeholder: false,
                     detail: facts
                         .tool_details
                         .get(id.as_str())
@@ -320,50 +320,42 @@ impl ConfigSnapshot {
     }
 }
 
-/// 我们入库的 app, 按文件名认, 不按合并后的 owned.
-/// 扫目录较贵, 调用方按 epoch 缓存.
-pub fn managed_apps(state: &ConfigState, steam_root: &Path) -> Vec<u32> {
+/// 一次扫描得到全部受管应用和其中只含 DLC 的应用, 调用方按 rules_revision 缓存.
+pub fn managed_app_lists(state: &ConfigState, steam_root: &Path) -> (Vec<u32>, Vec<u32>) {
     let dir = ConfigState::default_lua_dir(steam_root);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
+    let mut managed = Vec::new();
+    let mut dlc_only = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (managed, dlc_only);
     };
-    let mut ids: Vec<u32> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name();
-            let name = name.to_str()?;
-            let id = managed_app_id_from_filename(name)?;
-            // 文件在但没进规则, 说明 lua 没加载成功; 只写 DLC 的 lua 主游戏本就不在规则里.
-            let owned = state.with_rules(|r| r.is_owned(id));
-            (owned || crate::catalog_add::is_dlc_only_lua_file(&e.path())).then_some(id)
-        })
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(managed_app_id_from_filename) else {
+            continue;
+        };
+        if !state.with_rules(|r| r.is_owned(id)) {
+            // 仅含 DLC 时主游戏不在规则里. 其他未加载的文件不计入列表.
+            if !crate::catalog_add::is_dlc_only_lua_file(&entry.path()) {
+                continue;
+            }
+            dlc_only.push(id);
+        }
+        managed.push(id);
+    }
+    for ids in [&mut managed, &mut dlc_only] {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    (managed, dlc_only)
+}
+
+pub fn managed_apps(state: &ConfigState, steam_root: &Path) -> Vec<u32> {
+    managed_app_lists(state, steam_root).0
 }
 
 /// 只解锁了 DLC 的已拥有主游戏 (主游戏本身不在规则里).
 pub fn dlc_only_apps(state: &ConfigState, steam_root: &Path) -> Vec<u32> {
-    let dir = ConfigState::default_lua_dir(steam_root);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut ids: Vec<u32> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name();
-            let name = name.to_str()?;
-            let id = managed_app_id_from_filename(name)?;
-            if state.with_rules(|r| r.is_owned(id)) {
-                return None;
-            }
-            crate::catalog_add::is_dlc_only_lua_file(&e.path()).then_some(id)
-        })
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+    managed_app_lists(state, steam_root).1
 }
 
 /// 从 `730.lua` / `import_730.lua` / 旧版 `stt_730.lua` 这类文件名里取 730.
@@ -388,6 +380,18 @@ fn managed_app_id_from_filename(name: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::host_toml::HostConfig;
+
+    #[test]
+    fn snapshot_shares_cached_art_and_names() {
+        let facts = HostFacts {
+            managed_names: Arc::new(BTreeMap::from([(1, "sample".into())])),
+            managed_capsules: Arc::new(BTreeMap::from([(1, "a".repeat(65_536))])),
+            ..HostFacts::default()
+        };
+        let snap = ConfigSnapshot::new(&ConfigState::new(), "pipe", "", &facts);
+        assert!(Arc::ptr_eq(&snap.managed_capsules, &facts.managed_capsules));
+        assert!(Arc::ptr_eq(&snap.managed_names, &facts.managed_names));
+    }
 
     #[cfg(feature = "lua")]
     #[test]

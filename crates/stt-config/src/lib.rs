@@ -66,9 +66,9 @@ pub use local_ticket::{
 #[cfg(feature = "lua")]
 pub use package::{export_app_package, ExportPackageOutcome, ExportSource};
 pub use snapshot::{
-    dlc_only_apps, managed_apps, ConfigSnapshot, ConnectChatView, ConnectLinkView,
-    ConnectLobbyView, ConnectMemberView, ConnectRuntimeFacts, ConnectSnapshot, ConnectTunRouteView,
-    HostFacts, ToolDetails, ToolView,
+    dlc_only_apps, managed_app_lists, managed_apps, ConfigSnapshot, ConnectChatView,
+    ConnectLinkView, ConnectLobbyView, ConnectMemberView, ConnectRuntimeFacts, ConnectSnapshot,
+    ConnectTunRouteView, HostFacts, ToolDetails, ToolView,
 };
 pub use tools::{builtin_manifests, ToolId, ToolManifest, ToolRegistry};
 pub use watch::DebouncedWatcher;
@@ -109,6 +109,7 @@ struct ConfigStateInner {
     host: HostConfig,
     tools: ToolRegistry,
     rules: AppRules,
+    revision: u64,
     listeners: Vec<EpochListener>,
 }
 
@@ -119,6 +120,7 @@ impl ConfigState {
                 host: HostConfig::default(),
                 tools: ToolRegistry::with_defaults(),
                 rules: AppRules::new(),
+                revision: 0,
                 listeners: Vec::new(),
             })),
         }
@@ -161,6 +163,11 @@ impl ConfigState {
         self.lock().rules.epoch()
     }
 
+    /// 整表重载可能产生相同的 epoch, 面板缓存另按本进程的修订号失效.
+    pub fn rules_revision(&self) -> u64 {
+        self.lock().revision
+    }
+
     pub fn owned_count(&self) -> usize {
         self.lock().rules.owned_count()
     }
@@ -177,6 +184,7 @@ impl ConfigState {
             let out = f(&mut g.rules);
             let after = g.rules.epoch();
             if after != before {
+                g.revision = g.revision.wrapping_add(1);
                 (out, Some(after), g.listeners.clone())
             } else {
                 (out, None, Vec::new())
@@ -192,21 +200,15 @@ impl ConfigState {
     pub fn replace_rules(&self, rules: AppRules) {
         let (epoch, listeners) = {
             let mut g = self.lock();
-            let before = g.rules.epoch();
             let after = rules.epoch();
             g.rules = rules;
-            if after != before {
-                (Some(after), g.listeners.clone())
-            } else {
-                (None, Vec::new())
-            }
+            g.revision = g.revision.wrapping_add(1);
+            (after, g.listeners.clone())
         };
-        if let Some(e) = epoch {
-            Self::notify_epoch(&listeners, e);
-        }
+        Self::notify_epoch(&listeners, epoch);
     }
 
-    /// 订阅 AppRules 的 epoch 变化; 回调里尽量不要再进 ConfigState.
+    /// 订阅规则变化或整表替换, 回调里尽量不要再进 ConfigState.
     pub fn subscribe_epoch(&self, listener: impl Fn(u64) + Send + Sync + 'static) {
         self.lock().listeners.push(Arc::new(listener));
     }
@@ -249,6 +251,25 @@ pub fn lua_files_watcher(steam_root: &Path, debounce: Duration) -> DebouncedWatc
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn replacement_invalidates_cache_even_with_the_same_epoch() {
+        let state = ConfigState::new();
+        let calls = Arc::new(AtomicU64::new(0));
+        let observed = calls.clone();
+        state.subscribe_epoch(move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        });
+        for id in [1, 2] {
+            let mut rules = AppRules::new();
+            rules.add_app(id);
+            let previous = state.rules_revision();
+            state.replace_rules(rules);
+            assert_eq!(state.rules_epoch(), 1);
+            assert_ne!(state.rules_revision(), previous);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn epoch_subscription_fires_on_rules_change() {
