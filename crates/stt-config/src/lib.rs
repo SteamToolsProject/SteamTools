@@ -10,6 +10,7 @@ mod import_local;
 mod intent;
 mod language;
 mod local_ticket;
+mod lua_ownership;
 #[cfg(feature = "lua")]
 mod package;
 mod snapshot;

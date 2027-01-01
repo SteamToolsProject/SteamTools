@@ -11,7 +11,6 @@ use zip::ZipArchive;
 use crate::catalog_add::write_manifest_blobs;
 use crate::default_lua_dir;
 use crate::error::{ConfigError, Result};
-use crate::intent::write_atomic;
 use crate::lua_dsl::eval_lua_to_bundle;
 use crate::tools::ToolId;
 use crate::ConfigState;
@@ -552,8 +551,10 @@ fn import_one_lua_text(lua_dir: &Path, src: &Path, text: &str) -> Result<(PathBu
 
     let primary = primary_app_id(src, &bundle.apps);
     let dest = allocate_dest_path(lua_dir, src, primary)?;
-    // 保留用户原文, 不重写成 catalog 格式.
-    write_atomic(&dest, text)?;
+    // 同路径导入只读取现有文件, 不把用户脚本登记为本工具所有.
+    if !same_file(&dest, src) {
+        crate::lua_ownership::write(&dest, text, false)?;
+    }
     let mut apps = bundle.apps;
     apps.sort_unstable();
     apps.dedup();
@@ -624,7 +625,7 @@ fn allocate_dest_path(lua_dir: &Path, src: &Path, primary: Option<AppId>) -> Res
     // 旧版 stt_<id>.lua 导入时直接落到 <id>.lua.
     let original = legacy_appid_target(&original).unwrap_or(original);
     let original_dest = lua_dir.join(&original);
-    // 同源覆盖 (同一路径) 允许; 不同源占坑则换名.
+    // 同一路径只读, 不同源占用则换名.
     if !original_dest.exists() {
         return Ok(original_dest);
     }
@@ -870,7 +871,7 @@ fn write_atomic_bin(path: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
-/// 默认目录里属于某个 app 的受管文件 ({id} / import_ / 旧版 stt_).
+/// 按命名约定列出候选文件, 移除前仍须逐个核对写入记录.
 pub fn managed_lua_paths_for_app(steam_root: &Path, app_id: AppId) -> Vec<PathBuf> {
     let dir = default_lua_dir(steam_root);
     let mut out = Vec::new();
@@ -1064,6 +1065,22 @@ mod tests {
     }
 
     #[test]
+    fn importing_in_place_does_not_claim_existing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let state = ConfigState::new();
+        enable_lua_drop(&state);
+        let dir = default_lua_dir(root.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("730.lua");
+        let text = "addappid(730)\n";
+        std::fs::write(&path, text).unwrap();
+        import_local_paths(&state, root.path(), std::slice::from_ref(&path)).unwrap();
+        let out = crate::remove_from_library(&state, root.path(), 730).unwrap();
+        assert_eq!((out.removed_count, out.preserved_count), (0, 1));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
+
+    #[test]
     fn collision_uses_import_name() {
         let root = tempfile::tempdir().unwrap();
         let state = ConfigState::new();
@@ -1080,6 +1097,13 @@ mod tests {
         assert_eq!(report.lua_written.len(), 1);
         let name = report.lua_written[0].file_name().unwrap().to_str().unwrap();
         assert_eq!(name, "import_730.lua");
+        let out = crate::remove_from_library(&state, root.path(), 730).unwrap();
+        assert_eq!((out.removed_count, out.preserved_count), (1, 1));
+        assert!(!lua_dir.join("import_730.lua").exists());
+        assert_eq!(
+            std::fs::read(lua_dir.join("730.lua")).unwrap(),
+            b"addappid(730)\n"
+        );
     }
 
     #[test]

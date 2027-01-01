@@ -528,15 +528,21 @@ pub fn apply_intent(
     Ok(note)
 }
 
-/// 宿主 toml 的落盘路径: 有旧文件就改旧的, 否则用新名字.
+/// 旧配置仅用于兼容读取, 保存时始终使用自己的文件.
 pub fn host_toml_write_path(steam_root: &Path) -> PathBuf {
-    HostConfig::resolve_path(steam_root).unwrap_or_else(|| steam_root.join(HOST_TOML_NAME))
+    steam_root.join(HOST_TOML_NAME)
 }
 
 /// 定点改一个键并原子替换文件.
 pub fn save_host_change(steam_root: &Path, intent: &ConfigIntent) -> Result<PathBuf> {
     let path = host_toml_write_path(steam_root);
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = match HostConfig::resolve_path(steam_root) {
+        Some(input) => std::fs::read_to_string(&input).map_err(|source| ConfigError::Io {
+            path: input,
+            source,
+        })?,
+        None => String::new(),
+    };
     let mut doc: DocumentMut = text
         .parse()
         .map_err(|e| ConfigError::Invalid(format!("{} 解析失败: {e}", path.display())))?;
@@ -712,9 +718,9 @@ mod tests {
         assert!(!state.host().manifest.failover);
     }
 
-    /// 旧 opensteamtool.toml 里的 fork 键与未知段落在定点保存后仍保留.
+    /// 第一次保存沿用旧配置, 此后两边互不影响.
     #[test]
-    fn legacy_fork_config_keeps_unknown_sections() {
+    fn saving_legacy_config_leaves_original_untouched() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(LEGACY_TOML_NAME);
         std::fs::write(
@@ -725,6 +731,7 @@ mod tests {
         let state = ConfigState::new();
         state.load_host_from_steam_root(root.path()).unwrap();
         assert_eq!(state.host().manifest.url, "20770407");
+        let original = std::fs::read(&path).unwrap();
 
         apply_intent(
             &state,
@@ -733,11 +740,28 @@ mod tests {
         )
         .unwrap();
 
-        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let text = std::fs::read_to_string(root.path().join(HOST_TOML_NAME)).unwrap();
         assert!(text.contains("[family_share]"), "{text}");
         assert!(text.contains("[presence]"), "{text}");
         assert!(text.contains("failover = true"), "{text}");
-        assert!(!root.path().join(HOST_TOML_NAME).exists());
+        std::fs::write(&path, b"[broken").unwrap();
+        save_host_change(root.path(), &ConfigIntent::set_manifest_failover(false)).unwrap();
+        let fresh = HostConfig::load_from_steam_root(root.path()).unwrap();
+        assert_eq!(fresh.manifest.url, "20770407");
+        assert!(!fresh.manifest.failover);
+        assert_eq!(std::fs::read(&path).unwrap(), b"[broken");
+    }
+
+    #[test]
+    fn invalid_legacy_config_does_not_create_empty_primary() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join(LEGACY_TOML_NAME);
+        std::fs::write(&old, [0xff]).unwrap();
+        let change = ConfigIntent::set_manifest_failover(true);
+        assert!(save_host_change(root.path(), &change).is_err());
+        assert!(!host_toml_write_path(root.path()).exists());
+        assert_eq!(std::fs::read(old).unwrap(), [0xff]);
     }
 
     #[test]

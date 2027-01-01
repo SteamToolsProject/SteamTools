@@ -45,6 +45,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw '加载器构建失败.' }
     cargo build --locked --profile host-release -p stt-host -p stt-store-accel
     if ($LASTEXITCODE -ne 0) { throw '宿主构建失败.' }
+    cargo build --locked --release -p stt-update --bin stt-maintenance
+    if ($LASTEXITCODE -ne 0) { throw '安装维护程序构建失败.' }
 
     # 保留发布目录约定. 替换目录项, 避免写穿 Cargo 已有的硬链接.
     $hostDll = Join-Path $repo 'target\release\stbase.dll'
@@ -57,6 +59,9 @@ try {
     }
 
     if ($Verify) {
+        if (-not (Test-Path -LiteralPath (Join-Path $repo 'target\release\stt-maintenance.exe') -PathType Leaf)) {
+            throw '缺少安装维护程序.'
+        }
         cargo test --locked --profile host-release -p stt-host --lib connect_bundle::tests -- --test-threads=1 --nocapture
         if ($LASTEXITCODE -ne 0) { throw '联机组件解压验证失败.' }
         cargo test --locked --profile host-release -p stt-host --lib bundled_patterns_parse_when_present -- --test-threads=1 --nocapture

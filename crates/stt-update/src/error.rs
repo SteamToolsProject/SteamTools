@@ -32,6 +32,10 @@ pub enum UpdateError {
     Busy,
     #[error("{0} 未通过重启校验, 已保留当前文件与 .old 备份, 请核对后再更新")]
     UnconfirmedBackup(String),
+    #[error("SteamTools 已暂停或文件尚未恢复, 请重新打开安装器检查")]
+    Paused,
+    #[error("文件归属无法确认, 已暂停自动更新: {0}")]
+    Ownership(&'static str),
     #[error("io error on {path}: {source}")]
     Io {
         path: PathBuf,

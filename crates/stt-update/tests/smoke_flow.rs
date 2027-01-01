@@ -1,5 +1,7 @@
 //! 本地 mock 服务器走完整更新链路, 不依赖外网.
 
+use std::path::Path;
+
 use stt_test_support::{HttpServer, Reply};
 use stt_update::worker::{run, UpdateOutcome};
 use stt_update::Fetcher;
@@ -44,6 +46,24 @@ fn checksums_for(body: &[u8]) -> String {
     format!("{}  stbase.dll\n", stt_platform::sha256_bytes(body))
 }
 
+fn fake_root() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+fn write_receipt(root: &Path, host: Option<&[u8]>, backup: Option<&[u8]>) {
+    let data = stt_platform::data_dir(root);
+    std::fs::create_dir_all(&data).unwrap();
+    let missing = "0".repeat(64);
+    let primary = host
+        .map(stt_platform::sha256_bytes)
+        .unwrap_or_else(|| missing.clone());
+    let old = backup
+        .map(stt_platform::sha256_bytes)
+        .unwrap_or_else(|| "-".to_owned());
+    let text = format!("{primary}\n{missing}\n{missing}\n{old}\n-\n-\n");
+    std::fs::write(data.join("installed.sha256"), text).unwrap();
+}
+
 /// 最小合法 x64 DLL 头, 满足宿主 PE 预检.
 fn minimal_host_pe() -> Vec<u8> {
     let mut data = vec![0u8; 0x200];
@@ -57,17 +77,18 @@ fn minimal_host_pe() -> Vec<u8> {
     data
 }
 
-fn install_old_host() -> tempfile::TempDir {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("stbase.dll"), b"old-host-bytes").unwrap();
-    root
+fn install_old_host(root: &Path) {
+    let old = b"old-host-bytes";
+    std::fs::write(root.join("stbase.dll"), old).unwrap();
+    write_receipt(root, Some(old), None);
 }
 
 #[test]
 fn full_flow_applies_then_latest_and_cleanup() {
     let new_host = minimal_host_pe();
     let fetcher = spawn_mock(&new_host, checksums_for(&new_host), "v9.9.9");
-    let root = install_old_host();
+    let root = fake_root();
+    install_old_host(root.path());
     assert_eq!(
         run(root.path(), &fetcher),
         UpdateOutcome::Applied {
@@ -102,6 +123,7 @@ fn legacy_applied_tag_is_cleaned_on_startup() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("stbase.dll"), &new_host).unwrap();
     std::fs::write(root.path().join("stbase.dll.old"), b"old").unwrap();
+    write_receipt(root.path(), Some(&new_host), Some(b"old"));
     let update_dir = root.path().join("steamtools").join("update");
     std::fs::create_dir_all(&update_dir).unwrap();
     std::fs::write(update_dir.join("applied_tag.txt"), &current_tag).unwrap();
@@ -121,7 +143,8 @@ fn legacy_applied_tag_is_cleaned_on_startup() {
 fn bad_checksum_keeps_old_host_and_aborts() {
     // 只让校验和不匹配, 排除无效 PE 和网络故障.
     let fetcher = spawn_mock(&minimal_host_pe(), checksums_for(b"other-bytes"), "v9.9.9");
-    let root = install_old_host();
+    let root = fake_root();
+    install_old_host(root.path());
     let outcome = run(root.path(), &fetcher);
     assert!(
         matches!(&outcome, UpdateOutcome::Failed(reason) if reason.contains("checksum mismatch for stbase.dll")),
@@ -142,6 +165,7 @@ fn broken_swap_recovers_from_old() {
     let fetcher = spawn_mock(&new_host, checksums_for(&new_host), "v9.9.9");
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("stbase.dll.old"), b"old-host-bytes").unwrap();
+    write_receipt(root.path(), None, Some(b"old-host-bytes"));
 
     assert_eq!(
         run(root.path(), &fetcher),

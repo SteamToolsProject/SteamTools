@@ -1,6 +1,6 @@
 //! 编排一次更新检查 (后台线程调用, 不阻塞启动).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::SystemTime;
 
 use crate::checksums::Checksums;
@@ -8,6 +8,7 @@ use crate::component::{ComponentKind, ComponentSpec, COMPONENTS};
 use crate::discover::latest_tag_from_redirect;
 use crate::error::UpdateError;
 use crate::fetch::{fetch_following_redirects_retry, get_with_retry};
+use crate::ownership::Ownership;
 use crate::stage::stage_component;
 use crate::state::{self, AppliedState};
 use crate::swap::{self, current_version, hash_if_exists};
@@ -54,17 +55,21 @@ impl UpdateOutcome {
     }
 }
 
-struct UpdateLock {
-    path: PathBuf,
+pub(crate) struct UpdateLock {
+    #[cfg(windows)]
+    _file: std::fs::File,
+    #[cfg(not(windows))]
+    path: std::path::PathBuf,
 }
 
+#[cfg(not(windows))]
 impl Drop for UpdateLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-fn acquire_lock(steam_root: &Path) -> Result<UpdateLock, UpdateError> {
+pub(crate) fn acquire_lock(steam_root: &Path) -> Result<UpdateLock, UpdateError> {
     let dir = stt_platform::data_dir(steam_root);
     std::fs::create_dir_all(&dir).map_err(|source| UpdateError::Io {
         path: dir.clone(),
@@ -73,7 +78,7 @@ fn acquire_lock(steam_root: &Path) -> Result<UpdateLock, UpdateError> {
     let path = lock_file(steam_root);
     match open_lock(&path) {
         Ok(lock) => Ok(lock),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists || path.exists() => {
             let stale = std::fs::metadata(&path)
                 .ok()
                 .and_then(|meta| meta.modified().ok())
@@ -93,12 +98,23 @@ fn acquire_lock(steam_root: &Path) -> Result<UpdateLock, UpdateError> {
 fn open_lock(path: &Path) -> std::io::Result<UpdateLock> {
     use std::io::Write;
 
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // 独占到句柄关闭. 超时清理不能抢走仍在使用的锁.
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x04000000;
+        options
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+    }
+    let mut file = options.open(path)?;
     let _ = writeln!(file, "pid={}", std::process::id());
     Ok(UpdateLock {
+        #[cfg(windows)]
+        _file: file,
+        #[cfg(not(windows))]
         path: path.to_path_buf(),
     })
 }
@@ -113,7 +129,10 @@ pub fn run(steam_root: &Path, fetcher: &dyn Fetcher) -> UpdateOutcome {
 
 fn run_inner(steam_root: &Path, fetcher: &dyn Fetcher) -> Result<UpdateOutcome, UpdateError> {
     let _lock = acquire_lock(steam_root)?;
-    let _recovery = swap::recover(steam_root)?;
+    crate::maintenance::check_active(steam_root)?;
+    let mut ownership = Ownership::read(steam_root)?;
+    let recovery = swap::recover(steam_root)?;
+    ownership.recovered(steam_root, &recovery.restored)?;
 
     let current = current_version();
     let tag = discover_latest(fetcher)?;
@@ -173,6 +192,8 @@ fn run_inner(steam_root: &Path, fetcher: &dyn Fetcher) -> Result<UpdateOutcome, 
     let mut files = Vec::new();
     let mut last_error = None;
     for (spec, expected, staged_path) in staged {
+        // 下载期间可能有其他安装器替换了同名文件.
+        ownership.check(steam_root)?;
         state.upsert(spec.name, &expected);
         if let Err(error) = state::write_state(steam_root, &state) {
             state.remove(spec.name);
@@ -180,10 +201,14 @@ fn run_inner(steam_root: &Path, fetcher: &dyn Fetcher) -> Result<UpdateOutcome, 
             last_error = Some(error.to_string());
             continue;
         }
+        ownership.prepare_swap(steam_root, spec.name, expected.clone())?;
         match swap::apply_staged(steam_root, spec, &staged_path, &expected) {
-            Ok(()) => files.push(spec.name.to_owned()),
+            Ok(()) => {
+                files.push(spec.name.to_owned());
+            }
             Err(error) => {
-                // 替换或回滚未完成时, 保留恢复所需的期望值.
+                ownership = Ownership::read(steam_root)?;
+                // 仍有 .old 时保留恢复所需的期望值, 归属记录会覆盖实际落盘状态.
                 let backup = crate::backup_path(steam_root, spec.name);
                 if matches!(backup.try_exists(), Ok(false)) {
                     state.remove(spec.name);
@@ -281,6 +306,7 @@ mod tests {
         std::fs::write(root.path().join(HOST_FILE_NAME), b"old-host").unwrap();
         std::fs::write(root.path().join(DWMAPI_FILE_NAME), b"old-dwmapi").unwrap();
         std::fs::write(root.path().join(XINPUT_FILE_NAME), b"old-xinput").unwrap();
+        Ownership::fixture(root.path());
         let fetcher = FakeFetcher::new(remote_responses(
             "v9.9.9",
             &[
@@ -321,6 +347,7 @@ mod tests {
             b"old-host"
         );
         assert!(crate::state_file(root.path()).is_file());
+        Ownership::read(root.path()).unwrap();
     }
 
     #[test]
@@ -328,6 +355,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let host = host_pe();
         std::fs::write(root.path().join(HOST_FILE_NAME), b"old-host").unwrap();
+        Ownership::fixture(root.path());
         let checksums = checksums_for(&[(HOST_FILE_NAME, &host)]);
         let checksums_cdn = "https://release-assets.githubusercontent.com/checksums";
         let host_cdn = "https://objects.githubusercontent.com/stbase";
@@ -361,6 +389,7 @@ mod tests {
         let dwmapi = loader_pe(&COMPONENTS[1]);
         std::fs::write(root.path().join(HOST_FILE_NAME), &host).unwrap();
         std::fs::write(root.path().join(DWMAPI_FILE_NAME), b"old-dwmapi").unwrap();
+        Ownership::fixture(root.path());
         let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
         let fetcher = FakeFetcher::new(remote_responses(
             &current_tag,
@@ -393,6 +422,7 @@ mod tests {
         let dwmapi = loader_pe(&COMPONENTS[1]);
         std::fs::write(root.path().join(HOST_FILE_NAME), b"dev-host").unwrap();
         std::fs::write(root.path().join(DWMAPI_FILE_NAME), b"old-dwmapi").unwrap();
+        Ownership::fixture(root.path());
         let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
         let fetcher = FakeFetcher::new(remote_responses(
             &current_tag,
@@ -413,8 +443,34 @@ mod tests {
     #[test]
     fn older_remote_is_latest() {
         let root = tempfile::tempdir().unwrap();
+        Ownership::fixture(root.path());
         let fetcher = FakeFetcher::new([(latest_release_url(), tag_redirect("v0.0.1"))]);
         assert_eq!(run(root.path(), &fetcher), UpdateOutcome::Latest);
+    }
+
+    #[test]
+    fn bad_checksum_keeps_old_host() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(HOST_FILE_NAME), b"old-host").unwrap();
+        Ownership::fixture(root.path());
+        let new_host = host_pe();
+        let mut responses = remote_responses("v9.9.9", &[(HOST_FILE_NAME, &new_host)]);
+        responses.insert(
+            asset_url("v9.9.9", CHECKSUMS_FILE_NAME),
+            ok(format!("{}  {HOST_FILE_NAME}\n", "a".repeat(64)).as_bytes()),
+        );
+        let fetcher = FakeFetcher::new(responses);
+
+        let outcome = run(root.path(), &fetcher);
+        assert!(
+            matches!(&outcome, UpdateOutcome::Failed(reason) if reason.contains("checksum mismatch")),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join(HOST_FILE_NAME)).unwrap(),
+            b"old-host"
+        );
+        assert!(!backup_path(root.path(), HOST_FILE_NAME).exists());
     }
 
     #[test]
@@ -424,6 +480,7 @@ mod tests {
         let dwmapi = loader_pe(&COMPONENTS[1]);
         std::fs::write(root.path().join(HOST_FILE_NAME), b"old-host").unwrap();
         std::fs::write(root.path().join(DWMAPI_FILE_NAME), b"old-dwmapi").unwrap();
+        Ownership::fixture(root.path());
         let mut responses = remote_responses(
             "v9.9.9",
             &[(HOST_FILE_NAME, &host), (DWMAPI_FILE_NAME, &dwmapi)],
@@ -454,16 +511,192 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn unwritable_receipt_stops_before_replace_and_allows_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(HOST_FILE_NAME);
+        std::fs::write(&path, b"original").unwrap();
+        Ownership::fixture(root.path());
+        let receipt = stt_platform::data_dir(root.path()).join("installed.sha256");
+        let original = std::fs::read(&receipt).unwrap();
+        let permissions = receipt.metadata().unwrap().permissions();
+        let mut locked = permissions.clone();
+        locked.set_readonly(true);
+        std::fs::set_permissions(&receipt, locked).unwrap();
+        let fetcher = FakeFetcher::new(remote_responses(
+            "v9.9.9",
+            &[(HOST_FILE_NAME, &host_pe())],
+        ));
+        let result = run(root.path(), &fetcher);
+        std::fs::set_permissions(&receipt, permissions).unwrap();
+        assert!(matches!(result, UpdateOutcome::Failed(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(&receipt).unwrap(), original);
+        assert!(!receipt.with_extension("sha256.tmp").exists());
+        assert!(!backup_path(root.path(), HOST_FILE_NAME).exists());
+        assert!(!lock_file(root.path()).exists());
+        let result = run(root.path(), &fetcher);
+        assert!(matches!(result, UpdateOutcome::Applied { .. }));
+        assert_eq!(std::fs::read(&path).unwrap(), host_pe());
+        Ownership::read(root.path()).unwrap();
+    }
+
+    #[test]
+    fn paused_files_block_recovery_even_with_a_missing_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let old = backup_path(root.path(), HOST_FILE_NAME);
+        std::fs::write(&old, b"before").unwrap();
+        let fetcher = FakeFetcher::new(HashMap::new());
+        for name in [DWMAPI_FILE_NAME, XINPUT_FILE_NAME] {
+            let saved = root.path().join(format!("{name}.stt-paused"));
+            std::fs::write(&saved, b"keep").unwrap();
+            assert!(matches!(
+                run_inner(root.path(), &fetcher),
+                Err(UpdateError::Paused)
+            ));
+            assert_eq!(std::fs::read(&old).unwrap(), b"before");
+            assert_eq!(std::fs::read(&saved).unwrap(), b"keep");
+            assert!(!lock_file(root.path()).exists());
+            std::fs::remove_file(saved).unwrap();
+        }
+    }
+
+    #[test]
+    fn changed_component_blocks_recovery_before_network() {
+        let root = tempfile::tempdir().unwrap();
+        let component = root.path().join(DWMAPI_FILE_NAME);
+        std::fs::write(&component, b"own").unwrap();
+        Ownership::fixture(root.path());
+        std::fs::write(&component, b"ost").unwrap();
+        let backup = backup_path(root.path(), XINPUT_FILE_NAME);
+        std::fs::write(&backup, b"foreign").unwrap();
+        let result = run(root.path(), &FakeFetcher::new(HashMap::new()));
+        assert!(matches!(result, UpdateOutcome::Failed(ref s) if s.contains(DWMAPI_FILE_NAME)));
+        assert_eq!(std::fs::read(component).unwrap(), b"ost");
+        assert_eq!(std::fs::read(backup).unwrap(), b"foreign");
+    }
+
+    #[test]
+    fn recorded_backup_restores_ownership_after_interruption() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(DWMAPI_FILE_NAME);
+        std::fs::write(&file, b"before").unwrap();
+        Ownership::fixture(root.path());
+        let mut receipt = Ownership::read(root.path()).unwrap();
+        receipt
+            .prepare_swap(
+                root.path(),
+                DWMAPI_FILE_NAME,
+                stt_platform::sha256_bytes(b"after"),
+            )
+            .unwrap();
+        std::fs::rename(&file, backup_path(root.path(), DWMAPI_FILE_NAME)).unwrap();
+        let fetcher = FakeFetcher::new(HashMap::new());
+        let _ = run(root.path(), &fetcher);
+        assert_eq!(std::fs::read(&file).unwrap(), b"before");
+        Ownership::read(root.path()).unwrap();
+    }
+
+    #[test]
+    fn check_catches_a_same_size_change_after_preflight() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(XINPUT_FILE_NAME);
+        std::fs::write(&file, b"own").unwrap();
+        Ownership::fixture(root.path());
+        let receipt = Ownership::read(root.path()).unwrap();
+        std::fs::write(&file, b"ost").unwrap();
+        assert!(matches!(
+            receipt.check(root.path()),
+            Err(UpdateError::Ownership(XINPUT_FILE_NAME))
+        ));
+    }
+
+    #[test]
+    fn unknown_backup_or_unmanaged_loader_stops_auto_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let loader = root.path().join(XINPUT_FILE_NAME);
+        std::fs::write(&loader, b"untracked").unwrap();
+        assert!(Ownership::read(root.path()).is_err());
+        Ownership::fixture(root.path());
+        let backup = backup_path(root.path(), XINPUT_FILE_NAME);
+        std::fs::write(&backup, b"foreign").unwrap();
+        assert!(Ownership::read(root.path()).is_err());
+    }
+
+    #[test]
     fn recovery_restores_host_before_network_check() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(backup_path(root.path(), HOST_FILE_NAME), b"old-host").unwrap();
-        let outcome = run(root.path(), &FakeFetcher::default());
+        Ownership::fixture(root.path());
+        let fetcher = FakeFetcher::new(HashMap::new());
+        let outcome = run(root.path(), &fetcher);
 
         assert!(matches!(outcome, UpdateOutcome::Failed(_)), "{outcome:?}");
         assert_eq!(
             std::fs::read(root.path().join(HOST_FILE_NAME)).unwrap(),
             b"old-host"
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn process_exit_after_swap_releases_lock_and_recovers() {
+        const CHILD: &str = "STT_TEST_EXIT_AFTER_SWAP";
+        if std::env::var_os(CHILD).is_some() {
+            let root = Path::new(".");
+            assert!(root.join("fixture.txt").exists());
+            let _guard = acquire_lock(root).unwrap();
+            let mut record = Ownership::read(root).unwrap();
+            let expected = stt_platform::sha256_bytes(b"new");
+            let mut state = AppliedState::new("v9.9.9");
+            state.upsert(HOST_FILE_NAME, &expected);
+            state::write_state(root, &state).unwrap();
+            record.prepare_swap(root, HOST_FILE_NAME, expected).unwrap();
+            std::fs::rename(HOST_FILE_NAME, backup_path(root, HOST_FILE_NAME)).unwrap();
+            std::fs::write(HOST_FILE_NAME, b"new").unwrap();
+            // 模拟替换后突然退出, 不执行析构和更新收尾逻辑.
+            std::process::exit(42);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("fixture.txt"), b"fixture").unwrap();
+        std::fs::write(root.join(HOST_FILE_NAME), b"old").unwrap();
+        Ownership::fixture(root);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worker::tests::process_exit_after_swap_releases_lock_and_recovers",
+            ])
+            .current_dir(root)
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42));
+        assert!(!lock_file(root).exists());
+        assert!(backup_path(root, HOST_FILE_NAME).is_file());
+        let fetcher = FakeFetcher::new([(latest_release_url(), tag_redirect("v0.0.1"))]);
+        assert_eq!(run(root, &fetcher), UpdateOutcome::Latest);
+        assert_eq!(std::fs::read(root.join(HOST_FILE_NAME)).unwrap(), b"new");
+        assert!(!backup_path(root, HOST_FILE_NAME).exists());
+        assert!(!crate::state_file(root).exists());
+        Ownership::read(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn live_lock_outlasts_stale_threshold_and_releases_on_close() {
+        let root = tempfile::tempdir().unwrap();
+        let guard = acquire_lock(root.path()).unwrap();
+        guard
+            ._file
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(matches!(acquire_lock(root.path()), Err(UpdateError::Busy)));
+        assert!(crate::lock_file(root.path()).is_file());
+        drop(guard);
+        assert!(!crate::lock_file(root.path()).exists());
+        acquire_lock(root.path()).unwrap();
     }
 
     #[test]

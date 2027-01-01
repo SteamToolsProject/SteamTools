@@ -100,6 +100,9 @@ try {
         }
     }
     if ($iscc) {
+        Invoke-Step "cargo build installer maintenance --release" {
+            cargo build -p stt-update --bin stt-maintenance --release
+        }
         Invoke-Step "iscc installer" {
             # 官方 Inno 不带简体中文语言包, 从官方仓库补一份, 否则编译报缺文件.
             # ISCC.exe 在 <安装目录>\ISCC.exe; Languages 在 <安装目录>\Languages.
