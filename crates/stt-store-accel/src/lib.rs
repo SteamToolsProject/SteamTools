@@ -2002,206 +2002,74 @@ mod tests {
         response
     }
 
-    #[test]
-    fn dns_parser_accepts_valid_response_for_queried_host() {
-        let response = fake_dns_response(
-            0x1234,
-            0x8180,
-            "store.steampowered.com",
-            1,
-            &[(
-                encode_name("store.steampowered.com"),
-                1,
-                vec![104, 85, 0, 101],
-            )],
-        );
-        let answer = parse_dns_response(
-            0x1234,
-            "store.steampowered.com",
-            DnsRecordType::A,
-            &response,
-        )
-        .unwrap();
-        assert_eq!(
-            answer.addresses,
-            vec![IpAddr::V4(Ipv4Addr::new(104, 85, 0, 101))]
-        );
-        assert_eq!(answer.ttl, Duration::from_secs(60));
+    const DNS_HOST: &str = "store.steampowered.com";
+
+    fn a_record(owner: &str) -> (Vec<u8>, u16, Vec<u8>) {
+        (encode_name(owner), 1, vec![104, 85, 0, 101])
     }
 
     #[test]
-    fn dns_parser_tolerates_case_and_trailing_dot() {
-        let response = fake_dns_response(
-            0x1234,
-            0x8180,
-            "Store.SteamPowered.Com.",
-            1,
-            &[(
-                encode_name("store.steampowered.com"),
-                1,
-                vec![104, 85, 0, 101],
-            )],
-        );
-        let answer = parse_dns_response(
-            0x1234,
-            "STORE.steampowered.com.",
-            DnsRecordType::A,
-            &response,
-        )
-        .unwrap();
-        assert_eq!(
-            answer.addresses,
-            vec![IpAddr::V4(Ipv4Addr::new(104, 85, 0, 101))]
-        );
+    fn dns_parser_accepts_matching_names_ignoring_case_and_trailing_dot() {
+        for (question, host) in [
+            (DNS_HOST, DNS_HOST),
+            ("Store.SteamPowered.Com.", "STORE.steampowered.com."),
+        ] {
+            let response = fake_dns_response(0x1234, 0x8180, question, 1, &[a_record(DNS_HOST)]);
+            let answer = parse_dns_response(0x1234, host, DnsRecordType::A, &response)
+                .unwrap_or_else(|error| panic!("{host}: {error}"));
+            assert_eq!(
+                answer.addresses,
+                [IpAddr::from([104, 85, 0, 101])],
+                "{host}"
+            );
+            assert_eq!(answer.ttl, Duration::from_secs(60), "{host}");
+        }
     }
 
     #[test]
-    fn dns_parser_rejects_wrong_question_name() {
-        let response = fake_dns_response(
-            0x1234,
-            0x8180,
-            "evil.example.com",
-            1,
-            &[(
-                encode_name("store.steampowered.com"),
-                1,
-                vec![104, 85, 0, 101],
-            )],
-        );
-        let error = parse_dns_response(
-            0x1234,
-            "store.steampowered.com",
-            DnsRecordType::A,
-            &response,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("question 域名"));
-    }
-
-    #[test]
-    fn dns_parser_rejects_wrong_question_type() {
-        let response = fake_dns_response(
-            0x1234,
-            0x8180,
-            "store.steampowered.com",
-            28,
-            &[(
-                encode_name("store.steampowered.com"),
-                1,
-                vec![104, 85, 0, 101],
-            )],
-        );
-        let error = parse_dns_response(
-            0x1234,
-            "store.steampowered.com",
-            DnsRecordType::A,
-            &response,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("记录类型"));
-    }
-
-    #[test]
-    fn dns_parser_rejects_truncated_flag() {
-        let response = fake_dns_response(
-            0x1234,
-            0x8380,
-            "store.steampowered.com",
-            1,
-            &[(
-                encode_name("store.steampowered.com"),
-                1,
-                vec![104, 85, 0, 101],
-            )],
-        );
-        let error = parse_dns_response(
-            0x1234,
-            "store.steampowered.com",
-            DnsRecordType::A,
-            &response,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("TC"));
-    }
-
-    #[test]
-    fn dns_parser_rejects_foreign_answer_owner() {
-        let response = fake_dns_response(
-            0x1234,
-            0x8180,
-            "store.steampowered.com",
-            1,
-            &[(encode_name("evil.example.com"), 1, vec![104, 85, 0, 101])],
-        );
-        let error = parse_dns_response(
-            0x1234,
-            "store.steampowered.com",
-            DnsRecordType::A,
-            &response,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("所有者"));
+    fn dns_parser_rejects_mismatched_or_truncated_responses() {
+        for (flags, question, qtype, owner, reason) in [
+            (0x8180, "evil.example.com", 1, DNS_HOST, "question 域名"),
+            (0x8180, DNS_HOST, 28, DNS_HOST, "记录类型"),
+            (0x8380, DNS_HOST, 1, DNS_HOST, "TC"),
+            (0x8180, DNS_HOST, 1, "evil.example.com", "所有者"),
+        ] {
+            let response = fake_dns_response(0x1234, flags, question, qtype, &[a_record(owner)]);
+            let result = parse_dns_response(0x1234, DNS_HOST, DnsRecordType::A, &response);
+            assert!(
+                matches!(&result, Err(StoreAccelError::Dns(msg)) if msg.contains(reason)),
+                "{reason}: {result:?}"
+            );
+        }
     }
 
     #[test]
     fn dns_parser_rejects_multiple_questions() {
-        let mut response = fake_dns_response(0x1234, 0x8180, "store.steampowered.com", 1, &[]);
+        let mut response = fake_dns_response(0x1234, 0x8180, DNS_HOST, 1, &[a_record(DNS_HOST)]);
         response[5] = 2;
-        assert!(parse_dns_response(
-            0x1234,
-            "store.steampowered.com",
-            DnsRecordType::A,
-            &response
-        )
-        .is_err());
+        assert!(matches!(
+            parse_dns_response(0x1234, DNS_HOST, DnsRecordType::A, &response),
+            Err(StoreAccelError::Dns(msg)) if msg.contains("question 段数量")
+        ));
     }
 
     #[test]
-    fn dns_parser_accepts_cname_chain_to_query_host() {
-        let target = encode_name("cdn.steampowered.com");
-        let response = fake_dns_response(
-            0x1234,
-            0x8180,
-            "store.steampowered.com",
-            1,
-            &[
-                (encode_name("store.steampowered.com"), 5, target.clone()),
-                (target, 1, vec![104, 85, 0, 101]),
-            ],
-        );
-        let answer = parse_dns_response(
-            0x1234,
-            "store.steampowered.com",
-            DnsRecordType::A,
-            &response,
-        )
-        .unwrap();
-        assert_eq!(
-            answer.addresses,
-            vec![IpAddr::V4(Ipv4Addr::new(104, 85, 0, 101))]
-        );
-    }
+    fn dns_parser_requires_cname_before_target_address() {
+        let target = "cdn.steampowered.com";
+        let mut records = [
+            (encode_name(DNS_HOST), 5, encode_name(target)),
+            a_record(target),
+        ];
+        let response = fake_dns_response(0x1234, 0x8180, DNS_HOST, 1, &records);
+        let answer = parse_dns_response(0x1234, DNS_HOST, DnsRecordType::A, &response).unwrap();
+        assert_eq!(answer.addresses, [IpAddr::from([104, 85, 0, 101])]);
 
-    #[test]
-    fn dns_parser_rejects_answer_before_its_cname() {
-        let target = encode_name("cdn.steampowered.com");
-        let response = fake_dns_response(
-            0x1234,
-            0x8180,
-            "store.steampowered.com",
-            1,
-            &[
-                (target.clone(), 1, vec![104, 85, 0, 101]),
-                (encode_name("store.steampowered.com"), 5, target),
-            ],
-        );
-        assert!(parse_dns_response(
-            0x1234,
-            "store.steampowered.com",
-            DnsRecordType::A,
-            &response
-        )
-        .is_err());
+        records.reverse();
+        let reversed = fake_dns_response(0x1234, 0x8180, DNS_HOST, 1, &records);
+        assert!(matches!(
+            parse_dns_response(0x1234, DNS_HOST, DnsRecordType::A, &reversed),
+            Err(StoreAccelError::Dns(msg)) if msg.contains("所有者")
+        ));
     }
 
     #[test]
