@@ -83,8 +83,7 @@ pub use lua_http::{
 };
 #[cfg(feature = "lua")]
 pub use lua_load::{
-    default_lua_dir, list_lua_files, load_lua_directories, migrate_legacy_lua_names, LuaLoadReport,
-    LuaRenameReport,
+    list_lua_files, load_lua_directories, migrate_legacy_lua_names, LuaLoadReport, LuaRenameReport,
 };
 #[cfg(feature = "lua")]
 pub use lua_manifest_code::{
@@ -226,8 +225,12 @@ impl ConfigState {
     }
 
     pub fn default_lua_dir(steam_root: &Path) -> PathBuf {
-        steam_root.join("config").join("lua")
+        default_lua_dir(steam_root)
     }
+}
+
+pub fn default_lua_dir(steam_root: &Path) -> PathBuf {
+    steam_root.join("config").join("lua")
 }
 
 /// 为已解析到的宿主 toml 建监视器 (没有文件则 None).

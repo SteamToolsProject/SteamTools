@@ -9,10 +9,10 @@ use stt_core::AppId;
 use zip::ZipArchive;
 
 use crate::catalog_add::write_manifest_blobs;
+use crate::default_lua_dir;
 use crate::error::{ConfigError, Result};
 use crate::intent::write_atomic;
 use crate::lua_dsl::eval_lua_to_bundle;
-use crate::lua_load::default_lua_dir;
 use crate::tools::ToolId;
 use crate::ConfigState;
 

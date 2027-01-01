@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use stt_core::AppRules;
 
+use crate::default_lua_dir;
 use crate::error::{ConfigError, Result};
 use crate::lua_dsl::apply_lua_chunk;
 
@@ -13,10 +14,6 @@ pub struct LuaLoadReport {
     pub files_ok: usize,
     pub files_err: usize,
     pub errors: Vec<String>,
-}
-
-pub fn default_lua_dir(steam_root: &Path) -> PathBuf {
-    steam_root.join("config").join("lua")
 }
 
 /// 只看一层, 不递归, 结果排序.
