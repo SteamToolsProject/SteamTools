@@ -43,6 +43,8 @@ pub struct ConnectLinkView {
 pub struct ConnectMemberView {
     pub steam_id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<ConnectLinkView>,
 }
 
 /// 大厅列表条目.
@@ -628,10 +630,24 @@ mod tests {
                     name: "Qiao".into(),
                     is_local: true,
                 }],
-                members: vec![ConnectMemberView {
-                    steam_id: "7656119".into(),
-                    name: "Qiao".into(),
-                }],
+                members: vec![
+                    ConnectMemberView {
+                        steam_id: "7656119".into(),
+                        name: "Qiao".into(),
+                        link: None,
+                    },
+                    ConnectMemberView {
+                        steam_id: "2".into(),
+                        name: "Lin".into(),
+                        link: Some(ConnectLinkView {
+                            relayed: Some(false),
+                            ping_ms: Some(21),
+                            queue_ms: Some(0),
+                            limit_exceeded: 3,
+                            ..Default::default()
+                        }),
+                    },
+                ],
                 ..ConnectRuntimeFacts::default()
             },
             ..HostFacts::default()
@@ -648,8 +664,13 @@ mod tests {
         assert_eq!(snap.connect.phase, "joined");
         assert_eq!(snap.connect.effective_mode, "tcp");
         assert_eq!(snap.connect.lobby_id, "109775");
-        assert_eq!(snap.connect.members.len(), 1);
+        assert_eq!(snap.connect.members.len(), 2);
         assert_eq!(snap.connect.members[0].name, "Qiao");
+        assert!(snap.connect.members[0].link.is_none());
+        let link = snap.connect.members[1].link.unwrap();
+        assert_eq!(link.ping_ms, Some(21));
+        assert_eq!(link.queue_ms, Some(0));
+        assert_eq!(link.limit_exceeded, 3);
         assert_eq!(snap.connect.tun_ip, "10.0.0.7");
         assert_eq!(snap.connect.routes.len(), 1);
         assert!(snap.connect.routes[0].is_local);

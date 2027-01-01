@@ -3977,6 +3977,7 @@ fn connect_runtime_facts(state: &ConfigState) -> stt_config::ConnectRuntimeFacts
             .map(|m| stt_config::ConnectMemberView {
                 steam_id: m.steam_id.to_string(),
                 name: m.name.clone(),
+                link: m.link,
             })
             .collect(),
         lobbies: view
