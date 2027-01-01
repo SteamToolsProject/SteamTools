@@ -546,17 +546,13 @@ mod tests {
 
     #[test]
     fn replaces_existing_snapshot_file() {
-        let directory =
-            std::env::temp_dir().join(format!("steamtools-snapshot-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join(DEPOT_KEYS_FILE);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(DEPOT_KEYS_FILE);
         std::fs::write(&path, b"old").unwrap();
 
         write_atomic(&path, b"new").unwrap();
 
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert!(!path.with_file_name("depotkeys.json.next").exists());
-        let _ = std::fs::remove_dir_all(directory);
     }
 }

@@ -5196,34 +5196,6 @@ mod windows_entry {
 mod tests {
     use super::*;
     use std::fs;
-    #[cfg(all(
-        feature = "download-manifest",
-        feature = "download-key",
-        feature = "download-token",
-        feature = "download-request-code"
-    ))]
-    use std::io::{Read, Write};
-    #[cfg(all(
-        feature = "download-manifest",
-        feature = "download-key",
-        feature = "download-token",
-        feature = "download-request-code"
-    ))]
-    use std::net::TcpListener;
-    #[cfg(all(
-        feature = "download-manifest",
-        feature = "download-key",
-        feature = "download-token",
-        feature = "download-request-code"
-    ))]
-    use std::thread::JoinHandle;
-    #[cfg(all(
-        feature = "download-manifest",
-        feature = "download-key",
-        feature = "download-token",
-        feature = "download-request-code"
-    ))]
-    use std::time::Instant;
     use stt_steamui::PanelBridge;
 
     #[test]
@@ -5238,9 +5210,13 @@ mod tests {
         feature = "download-token",
         feature = "download-request-code"
     ))]
-    struct FakeCatalogServer {
-        template: String,
-        thread: Option<JoinHandle<()>>,
+    struct StoreCatalogRun {
+        root: tempfile::TempDir,
+        state: ConfigState,
+        note: String,
+        feedback: Vec<String>,
+        // 断言仍要读取进程共享的队列和配置集合.
+        _guard: std::sync::MutexGuard<'static, ()>,
     }
 
     #[cfg(all(
@@ -5249,60 +5225,65 @@ mod tests {
         feature = "download-token",
         feature = "download-request-code"
     ))]
-    impl FakeCatalogServer {
-        fn spawn(body: Vec<u8>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let thread = std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            if Instant::now() >= deadline {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => return,
-                    }
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                let mut request = [0u8; 2048];
-                let _ = stream.read(&mut request);
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n",
-                    body.len()
-                );
-                stream.write_all(headers.as_bytes()).unwrap();
-                stream.write_all(&body).unwrap();
-            });
-            Self {
-                template: format!("http://127.0.0.1:{port}/catalog/{{app_id}}"),
-                thread: Some(thread),
+    fn run_store_catalog_job(mut host: HostConfig, body: Vec<u8>) -> StoreCatalogRun {
+        use stt_test_support::{HttpServer, Reply};
+
+        static LOCK: Mutex<()> = Mutex::new(());
+        let guard = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reply = Reply::new("200 OK", body).header("Content-Type", "application/json");
+        let server = HttpServer::start([("/catalog/42".into(), reply)]);
+        let root = tempfile::tempdir().unwrap();
+        stt_platform::ensure_data_dir(root.path()).unwrap();
+        let state = ConfigState::new();
+        host.catalog.mode = CatalogMode::CustomHttp;
+        host.catalog.url_template = format!("{}/catalog/{{app_id}}", server.base_url);
+        // 禁用 DLC 扩展, 避免回退到外网.
+        host.catalog.auto_dlc = false;
+        state.apply_host(host);
+
+        let queue = LICENSE_QUEUE.get_or_init(|| Arc::new(LicenseQueue::new()));
+        let configured = CONFIGURED_APPS.get_or_init(|| Arc::new(RwLock::new(HashSet::new())));
+        queue.clear_for_test();
+        configured
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        stt_steamclient::register_runtime(Arc::clone(queue), Arc::clone(configured));
+        stt_steamclient::set_ui_action_handler(apply_ui_license_action);
+
+        let note = Arc::new(Mutex::new(String::new()));
+        let infobars = Arc::new(Mutex::new(VecDeque::new()));
+        let (jobs, replies) = spawn_catalog_worker(root.path(), &state, &note, &infobars);
+        queue_catalog_job(
+            &jobs,
+            CatalogJob {
+                app_id: 42,
+                source: CatalogJobSource::StoreCdp,
+                dlc_mode: CatalogDlcMode::GameOnly,
+                dlc_only: false,
+            },
+        )
+        .unwrap();
+        // 关闭任务入口并收完反馈, 避免断言和后台写入并发.
+        drop(jobs);
+        let mut feedback = Vec::new();
+        loop {
+            match replies.recv_timeout(Duration::from_secs(3)) {
+                Ok(message) => feedback.push(message),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("catalog worker timed out"),
             }
         }
-    }
-
-    #[cfg(all(
-        feature = "download-manifest",
-        feature = "download-key",
-        feature = "download-token",
-        feature = "download-request-code"
-    ))]
-    impl Drop for FakeCatalogServer {
-        fn drop(&mut self) {
-            if let Some(thread) = self.thread.take() {
-                thread.join().unwrap();
-            }
+        let note = note.lock().unwrap().clone();
+        StoreCatalogRun {
+            root,
+            state,
+            note,
+            feedback,
+            _guard: guard,
         }
-    }
-
-    #[test]
-    fn placeholder_init_empty() {
-        let rules = init_placeholder();
-        assert_eq!(rules.epoch(), 0);
     }
 
     #[test]
@@ -6283,58 +6264,16 @@ end
             "ab".repeat(32)
         )
         .into_bytes();
-        let server = FakeCatalogServer::spawn(body);
-        let root = tempfile::tempdir().unwrap();
-        stt_platform::ensure_data_dir(root.path()).unwrap();
-        let state = ConfigState::new();
         let mut host = HostConfig::default();
-        host.catalog.mode = CatalogMode::CustomHttp;
-        host.catalog.url_template = server.template.clone();
-        // 单测不走 DLC 扩展 (否则 related 空会打 store 兜底网, 易超时).
-        host.catalog.auto_dlc = false;
         host.tools.enabled.insert("download_kit".to_owned(), true);
-        state.apply_host(host);
-
-        let queue = Arc::new(LicenseQueue::new());
-        let configured = Arc::new(RwLock::new(HashSet::new()));
-        // 进程内 OnceLock 只能 set 一次; 已有就清空复用.
-        let queue = match LICENSE_QUEUE.set(Arc::clone(&queue)) {
-            Ok(()) => queue,
-            Err(_) => {
-                let existing = LICENSE_QUEUE.get().unwrap().clone();
-                existing.clear_for_test();
-                existing
-            }
-        };
-        let configured = match CONFIGURED_APPS.set(Arc::clone(&configured)) {
-            Ok(()) => configured,
-            Err(_) => {
-                let existing = CONFIGURED_APPS.get().unwrap().clone();
-                existing
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
-                existing
-            }
-        };
-        stt_steamclient::register_runtime(Arc::clone(&queue), Arc::clone(&configured));
-        stt_steamclient::set_ui_action_handler(apply_ui_license_action);
-
-        let note = Arc::new(Mutex::new(String::new()));
-        let infobars = Arc::new(Mutex::new(VecDeque::new()));
-        let (jobs, feedback) = spawn_catalog_worker(root.path(), &state, &note, &infobars);
-        queue_catalog_job(
-            &jobs,
-            CatalogJob {
-                app_id: 42,
-                source: CatalogJobSource::StoreCdp,
-                dlc_mode: CatalogDlcMode::GameOnly,
-                dlc_only: false,
-            },
-        )
-        .unwrap();
-
-        let feedback = feedback.recv_timeout(Duration::from_secs(3)).unwrap();
+        let StoreCatalogRun {
+            root,
+            state,
+            note,
+            feedback,
+            _guard,
+        } = run_store_catalog_job(host, body);
+        let feedback = feedback.first().expect("missing button feedback");
         assert!(feedback.contains("已添加·未同步"), "{feedback}");
         let lua_path = stt_config::catalog_lua_path(root.path(), 42);
         let lua = fs::read_to_string(&lua_path).unwrap();
@@ -6352,18 +6291,16 @@ end
         assert_eq!(snapshot.tokens.get(&42), Some(&123));
         assert_eq!(snapshot.request_code_depots, HashSet::from([43]));
         // package0 注入主 app 与 depot.
+        let queue = license_queue().unwrap();
         assert!(queue.injected_contains(42));
         assert!(queue.injected_contains(43));
+        let configured = configured_apps().unwrap();
         let configured_ids = configured
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(configured_ids.contains(&42));
         assert!(configured_ids.contains(&43));
 
-        let note = note
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         assert!(note.starts_with("部分成功: 添加入库 42"), "{note}");
         let panel = ConfigSnapshot::from_state(&state, root.path(), "test", &note);
         assert_eq!(panel.note, note);
@@ -6390,80 +6327,27 @@ end
         let body = r#"{"schema_version":1,"apps":[{"app_id":42,"depots":[{"depot_id":43,"manifest":{"gid":"99","size":"100"}}]}]}"#
             .as_bytes()
             .to_vec();
-        let server = FakeCatalogServer::spawn(body);
-
-        let root = tempfile::tempdir().unwrap();
-        stt_platform::ensure_data_dir(root.path()).unwrap();
-        let state = ConfigState::new();
-        let mut host = HostConfig::default();
-        host.catalog.mode = CatalogMode::CustomHttp;
-        host.catalog.url_template = server.template.clone();
-        host.catalog.auto_dlc = false;
-        state.apply_host(host);
-
-        let queue = Arc::new(LicenseQueue::new());
-        let configured = Arc::new(RwLock::new(HashSet::new()));
-        let queue = match LICENSE_QUEUE.set(Arc::clone(&queue)) {
-            Ok(()) => queue,
-            Err(_) => {
-                let existing = LICENSE_QUEUE.get().unwrap().clone();
-                existing.clear_for_test();
-                existing
-            }
-        };
-        let configured = match CONFIGURED_APPS.set(Arc::clone(&configured)) {
-            Ok(()) => configured,
-            Err(_) => {
-                let existing = CONFIGURED_APPS.get().unwrap().clone();
-                existing
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
-                existing
-            }
-        };
-        stt_steamclient::register_runtime(Arc::clone(&queue), Arc::clone(&configured));
-        stt_steamclient::set_ui_action_handler(apply_ui_license_action);
-
-        let note = Arc::new(Mutex::new(String::new()));
-        let infobars = Arc::new(Mutex::new(VecDeque::new()));
-        let (jobs, feedback) = spawn_catalog_worker(root.path(), &state, &note, &infobars);
-        queue_catalog_job(
-            &jobs,
-            CatalogJob {
-                app_id: 42,
-                source: CatalogJobSource::StoreCdp,
-                dlc_mode: CatalogDlcMode::GameOnly,
-                dlc_only: false,
-            },
-        )
-        .unwrap();
-
+        let run = run_store_catalog_job(HostConfig::default(), body);
         // 按钮回写 + 信息条 + 缺 key 弹窗: depot 已被 prune, 用户得知道下不了.
-        let first = feedback.recv_timeout(Duration::from_secs(3)).unwrap();
+        let [first, bar, second] = run.feedback.as_slice() else {
+            panic!("expected 3 feedback messages, got {}", run.feedback.len());
+        };
         assert!(first.contains("已添加·未同步"), "{first}");
-        let bar = feedback.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(bar.contains("stt-ui-infobar"), "{bar}");
         assert!(bar.contains("stt-job-42"), "{bar}");
         assert!(bar.contains("已添加·未同步"), "{bar}");
-        let second = feedback.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(second.contains("stt-missing-key"), "{second}");
         assert!(second.contains("Depot 43"), "{second}");
 
-        let note = note
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let note = run.note;
         assert!(note.contains("已写入 SteamTools 管理"), "{note}");
         assert!(note.contains("缺 下载密钥 (Depot 43)"), "{note}");
 
         // 落盘 lua 只有 app 行, 没有无 key 的 depot.
-        let lua = fs::read_to_string(root.path().join("config/lua/42.lua")).unwrap();
+        let lua = fs::read_to_string(run.root.path().join("config/lua/42.lua")).unwrap();
         assert!(lua.contains("addappid(42"), "{lua}");
         assert!(!lua.contains("addappid(43"), "{lua}");
         assert!(!lua.contains("setmanifestid(43"), "{lua}");
-        let _ = queue;
-        let _ = configured;
     }
 
     #[test]

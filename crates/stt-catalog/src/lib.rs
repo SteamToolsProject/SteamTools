@@ -12,6 +12,8 @@ mod keys_parse;
 mod manifest_verify;
 mod mock;
 mod snapshot;
+#[cfg(test)]
+mod test_http;
 mod validate;
 mod wire;
 
@@ -34,13 +36,6 @@ pub use wire::{
 };
 
 use stt_core::{AppId, CatalogBundle};
-
-#[cfg(test)]
-pub(crate) fn http_test_guard() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 /// 原始 manifest 字节, 按 (depot, gid) 写到 depotcache.
 #[derive(Debug, Clone, PartialEq, Eq)]

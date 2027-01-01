@@ -17,5 +17,9 @@ zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2
 # AES-256 block decrypt for depot manifest filename verification (manifest_verify).
 aes = "0.8"
 
+[dev-dependencies]
+stt-test-support = { workspace = true }
+tempfile = "3"
+
 [lints]
 workspace = true

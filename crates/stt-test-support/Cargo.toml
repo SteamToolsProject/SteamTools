@@ -1,0 +1,10 @@
+[package]
+name = "stt-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Loopback HTTP fixtures for workspace tests"
+
+[lints]
+workspace = true

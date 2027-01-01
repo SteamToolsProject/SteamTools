@@ -11,6 +11,7 @@ stt-platform = { workspace = true }
 thiserror = "2"
 
 [dev-dependencies]
+stt-test-support = { workspace = true }
 tempfile = "3"
 
 [lints]

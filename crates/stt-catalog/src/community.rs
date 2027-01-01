@@ -458,38 +458,6 @@ impl CommunityCatalogProvider {
         bundle.access_tokens.insert(app_id, token);
         Ok(true)
     }
-
-    #[cfg(test)]
-    fn with_test_sources(
-        cache_dir: PathBuf,
-        options: WinHttpGetOptions,
-        metadata_sources: Vec<HttpMetadataSource>,
-        archive_sources: Vec<ArchiveSource>,
-        max_snapshot_bytes: usize,
-        max_archive_bytes: usize,
-    ) -> Self {
-        Self {
-            cache_dir,
-            options,
-            metadata_sources,
-            archive_sources,
-            enrichers: Vec::new(),
-            max_snapshot_bytes,
-            max_archive_bytes,
-        }
-    }
-
-    #[cfg(test)]
-    fn with_caigamer(mut self, caigamer: CaigamerCatalogProvider) -> Self {
-        self.enrichers.push(Box::new(caigamer));
-        self
-    }
-
-    #[cfg(test)]
-    fn with_catmisteam(mut self, catmisteam: CatmisteamCatalogProvider) -> Self {
-        self.enrichers.push(Box::new(catmisteam));
-        self
-    }
 }
 
 impl CatalogProvider for CommunityCatalogProvider {
@@ -1258,158 +1226,73 @@ fn hit_trace(provider: &str) -> CatalogTraceEntry {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-    use std::net::{Shutdown, TcpListener};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::thread::JoinHandle;
-    use std::time::{Duration, Instant};
+    use std::io::Write;
 
-    use stt_platform::WinHttpTimeouts;
+    use tempfile::{tempdir, TempDir};
     use zip::write::SimpleFileOptions;
 
     use super::*;
+    use crate::test_http::{options, CatalogServer, LUA};
 
-    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    const INFO: &str = "/info/{app_id}";
+    const APPINFO: &str = "/GetAppinfo/{app_id}";
 
-    struct TestDir(PathBuf);
+    fn empty_snapshots() -> TempDir {
+        let dir = tempdir().unwrap();
+        for file in [DEPOT_KEYS_FILE, APP_TOKENS_FILE] {
+            std::fs::write(dir.path().join(file), "{}").unwrap();
+        }
+        dir
+    }
 
-    impl TestDir {
-        fn new() -> Self {
-            let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "steamtools-community-test-{}-{sequence}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
+    fn test_provider(dir: &TempDir, sources: Vec<HttpMetadataSource>) -> CommunityCatalogProvider {
+        CommunityCatalogProvider {
+            cache_dir: dir.path().to_owned(),
+            options: options(1024),
+            metadata_sources: sources,
+            archive_sources: Vec::new(),
+            enrichers: Vec::new(),
+            max_snapshot_bytes: 1024,
+            max_archive_bytes: 1024,
         }
     }
 
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+    impl CommunityCatalogProvider {
+        fn with_enricher(mut self, enricher: impl CatalogEnricher + 'static) -> Self {
+            self.enrichers.push(Box::new(enricher));
+            self
         }
     }
 
-    struct FakeHttpServer {
-        template: &'static str,
-        thread: Option<JoinHandle<()>>,
-    }
-
-    impl FakeHttpServer {
-        fn spawn(body: Vec<u8>) -> Self {
-            Self::spawn_with(&[("info", body)])
-        }
-
-        /// 按路径段分发响应的假服务器.
-        fn spawn_with(routes: &[(&str, Vec<u8>)]) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let template =
-                Box::leak(format!("http://127.0.0.1:{port}/info/{{app_id}}").into_boxed_str());
-            let routes: Vec<(String, Vec<u8>)> = routes
-                .iter()
-                .map(|(path, body)| (path.to_string(), body.clone()))
-                .collect();
-            let thread = std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let mut served = 0;
-                while served < routes.len() && Instant::now() < deadline {
-                    let mut stream = match listener.accept() {
-                        Ok((stream, _)) => stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(5));
-                            continue;
-                        }
-                        Err(_) => return,
-                    };
-                    let mut request = [0u8; 4096];
-                    let Ok(read) = stream.read(&mut request) else {
-                        continue;
-                    };
-                    let request = String::from_utf8_lossy(&request[..read]);
-                    // 取路径第一段匹配路由.
-                    let path = request
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap_or("/")
-                        .trim_start_matches('/')
-                        .split('/')
-                        .next()
-                        .unwrap_or("");
-                    let body = routes
-                        .iter()
-                        .find(|(name, _)| name == path)
-                        .map(|(_, body)| body.clone())
-                        .unwrap_or_else(|| b"not found".to_vec());
-                    let headers = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    if stream.write_all(headers.as_bytes()).is_ok()
-                        && stream.write_all(&body).is_ok()
-                    {
-                        let _ = stream.shutdown(Shutdown::Both);
-                        served += 1;
-                    }
-                }
-            });
-            Self {
-                template,
-                thread: Some(thread),
-            }
-        }
-
+    impl CatalogServer {
         fn source(&self) -> HttpMetadataSource {
             HttpMetadataSource {
                 id: "community:test",
-                url_template: self.template,
+                url_template: self.template(INFO),
                 headers: Vec::new(),
                 timeout_cap_ms: None,
             }
         }
 
-        fn archive_source(&self) -> ArchiveSource {
-            ArchiveSource {
-                id: "community:test_archive",
-                url_template: self.template,
+        fn archive_provider(&self, dir: &TempDir) -> CommunityCatalogProvider {
+            CommunityCatalogProvider {
+                archive_sources: vec![ArchiveSource {
+                    id: "community:test_archive",
+                    url_template: self.template(INFO),
+                }],
+                max_archive_bytes: 1024 * 1024,
+                ..test_provider(dir, Vec::new())
             }
         }
 
         fn caigamer_source(&self) -> CaigamerCatalogProvider {
-            // 用 /GetAppinfo/ 路径让假服务器返回 caigamer 的响应.
-            let url = self
-                .template
-                .replace("/info/{app_id}", "/GetAppinfo/{app_id}");
-            let url: &'static str = Box::leak(url.into_boxed_str());
-            CaigamerCatalogProvider::with_url(options(1024), url)
-        }
-    }
-
-    impl Drop for FakeHttpServer {
-        fn drop(&mut self) {
-            if let Some(thread) = self.thread.take() {
-                thread.join().unwrap();
-            }
+            CaigamerCatalogProvider::with_url(options(1024), self.template(APPINFO))
         }
     }
 
     fn valid_body() -> Vec<u8> {
         br#"{"status":"success","data":{"42":{"depots":{"43":{"manifests":{"public":{"gid":"99","download":"100"}}}}}}}"#
             .to_vec()
-    }
-
-    fn options(max_body_bytes: usize) -> WinHttpGetOptions {
-        WinHttpGetOptions {
-            timeouts: WinHttpTimeouts {
-                resolve_ms: 1_000,
-                connect_ms: 1_000,
-                send_ms: 1_000,
-                receive_ms: 1_000,
-            },
-            max_body_bytes,
-        }
     }
 
     fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1614,8 +1497,8 @@ mod tests {
 
     #[test]
     fn selected_snapshot_reader_ignores_unrequested_bad_values() {
-        let dir = TestDir::new();
-        let path = dir.0.join(DEPOT_KEYS_FILE);
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(DEPOT_KEYS_FILE);
         std::fs::write(&path, br#"{"43":"abab","44":{"bad":true}}"#).unwrap();
 
         let selected =
@@ -1626,8 +1509,8 @@ mod tests {
 
     #[test]
     fn selected_snapshot_reader_rejects_oversized_file() {
-        let dir = TestDir::new();
-        let path = dir.0.join(DEPOT_KEYS_FILE);
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(DEPOT_KEYS_FILE);
         std::fs::write(&path, br#"{"43":"abab"}"#).unwrap();
 
         let error =
@@ -1641,16 +1524,9 @@ mod tests {
 
     #[test]
     fn zero_token_is_treated_as_missing() {
-        let dir = TestDir::new();
-        std::fs::write(dir.0.join(APP_TOKENS_FILE), r#"{"42":"0"}"#).unwrap();
-        let provider = CommunityCatalogProvider::with_test_sources(
-            dir.0.clone(),
-            options(1024),
-            Vec::new(),
-            Vec::new(),
-            1024,
-            1024,
-        );
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join(APP_TOKENS_FILE), r#"{"42":"0"}"#).unwrap();
+        let provider = test_provider(&dir, Vec::new());
         let mut bundle = CatalogBundle::default();
 
         let found = provider.enrich_access_token(42, &mut bundle).unwrap();
@@ -1661,23 +1537,16 @@ mod tests {
 
     #[test]
     fn community_fetch_merges_metadata_key_and_token_snapshots() {
-        let _guard = crate::http_test_guard();
-        let dir = TestDir::new();
+        let _guard = crate::test_http::guard();
+        let dir = tempdir().unwrap();
         std::fs::write(
-            dir.0.join(DEPOT_KEYS_FILE),
+            dir.path().join(DEPOT_KEYS_FILE),
             format!(r#"{{"43":"{}"}}"#, "ab".repeat(32)),
         )
         .unwrap();
-        std::fs::write(dir.0.join(APP_TOKENS_FILE), r#"{"42":"123"}"#).unwrap();
-        let server = FakeHttpServer::spawn(valid_body());
-        let provider = CommunityCatalogProvider::with_test_sources(
-            dir.0.clone(),
-            options(1024),
-            vec![server.source()],
-            Vec::new(),
-            1024,
-            1024,
-        );
+        std::fs::write(dir.path().join(APP_TOKENS_FILE), r#"{"42":"123"}"#).unwrap();
+        let server = CatalogServer::start([(INFO, valid_body())]);
+        let provider = test_provider(&dir, vec![server.source()]);
 
         let outcome = provider.fetch_with_trace(42).unwrap();
 
@@ -1688,19 +1557,10 @@ mod tests {
 
     #[test]
     fn community_fetch_returns_manifest_when_required_key_is_missing() {
-        let _guard = crate::http_test_guard();
-        let dir = TestDir::new();
-        std::fs::write(dir.0.join(DEPOT_KEYS_FILE), "{}").unwrap();
-        std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
-        let server = FakeHttpServer::spawn(valid_body());
-        let provider = CommunityCatalogProvider::with_test_sources(
-            dir.0.clone(),
-            options(1024),
-            vec![server.source()],
-            Vec::new(),
-            1024,
-            1024,
-        );
+        let _guard = crate::test_http::guard();
+        let dir = empty_snapshots();
+        let server = CatalogServer::start([(INFO, valid_body())]);
+        let provider = test_provider(&dir, vec![server.source()]);
 
         let outcome = provider.fetch_with_trace(42).unwrap();
 
@@ -1710,25 +1570,16 @@ mod tests {
 
     #[test]
     fn community_fetch_uses_archive_when_metadata_sources_miss() {
-        let _guard = crate::http_test_guard();
-        let dir = TestDir::new();
-        std::fs::write(dir.0.join(DEPOT_KEYS_FILE), "{}").unwrap();
-        std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
+        let _guard = crate::test_http::guard();
+        let dir = empty_snapshots();
         let key = "ef".repeat(32);
         let vdf = format!("\"depots\"\n{{\n\"43\"\n{{\n\"DecryptionKey\" \"{key}\"\n}}\n}}");
         let archive = zip_bytes(&[
             ("config.vdf", vdf.as_bytes()),
             ("43_99.manifest", b"manifest"),
         ]);
-        let server = FakeHttpServer::spawn(archive);
-        let provider = CommunityCatalogProvider::with_test_sources(
-            dir.0.clone(),
-            options(1024),
-            Vec::new(),
-            vec![server.archive_source()],
-            1024,
-            1024 * 1024,
-        );
+        let server = CatalogServer::start([(INFO, archive)]);
+        let provider = server.archive_provider(&dir);
 
         let outcome = provider.fetch_with_trace(42).unwrap();
 
@@ -1739,20 +1590,11 @@ mod tests {
 
     #[test]
     fn community_fetch_consensus_when_sources_agree() {
-        let _guard = crate::http_test_guard();
-        let dir = TestDir::new();
-        std::fs::write(dir.0.join(DEPOT_KEYS_FILE), "{}").unwrap();
-        std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
-        let first = FakeHttpServer::spawn(valid_body());
-        let second = FakeHttpServer::spawn(valid_body());
-        let provider = CommunityCatalogProvider::with_test_sources(
-            dir.0.clone(),
-            options(1024),
-            vec![first.source(), second.source()],
-            Vec::new(),
-            1024,
-            1024,
-        );
+        let _guard = crate::test_http::guard();
+        let dir = empty_snapshots();
+        let first = CatalogServer::start([(INFO, valid_body())]);
+        let second = CatalogServer::start([(INFO, valid_body())]);
+        let provider = test_provider(&dir, vec![first.source(), second.source()]);
 
         let outcome = provider.fetch_with_trace(42).unwrap();
 
@@ -1763,21 +1605,12 @@ mod tests {
 
     #[test]
     fn community_fetch_conflict_when_sources_disagree() {
-        let _guard = crate::http_test_guard();
-        let dir = TestDir::new();
-        std::fs::write(dir.0.join(DEPOT_KEYS_FILE), "{}").unwrap();
-        std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
-        let first = FakeHttpServer::spawn(valid_body());
+        let _guard = crate::test_http::guard();
+        let dir = empty_snapshots();
+        let first = CatalogServer::start([(INFO, valid_body())]);
         let other_body: Vec<u8> = br#"{"status":"success","data":{"42":{"depots":{"43":{"manifests":{"public":{"gid":"100","download":"200"}}}}}}}"#.to_vec();
-        let second = FakeHttpServer::spawn(other_body);
-        let provider = CommunityCatalogProvider::with_test_sources(
-            dir.0.clone(),
-            options(1024),
-            vec![first.source(), second.source()],
-            Vec::new(),
-            1024,
-            1024,
-        );
+        let second = CatalogServer::start([(INFO, other_body)]);
+        let provider = test_provider(&dir, vec![first.source(), second.source()]);
 
         let outcome = provider.fetch_with_trace(42).unwrap();
 
@@ -1789,24 +1622,15 @@ mod tests {
 
     #[test]
     fn community_fetch_verifies_key_against_archive_blob() {
-        let _guard = crate::http_test_guard();
-        let dir = TestDir::new();
-        std::fs::write(dir.0.join(DEPOT_KEYS_FILE), "{}").unwrap();
-        std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
+        let _guard = crate::test_http::guard();
+        let dir = empty_snapshots();
         let key_bytes = [0x2au8; 32];
         let key_hex: String = key_bytes.iter().map(|b| format!("{b:02x}")).collect();
         let blob = crate::manifest_verify::tests::build_manifest(&key_bytes, 43, 99, true);
         let vdf = format!("\"depots\"\n{{\n\"43\"\n{{\n\"DecryptionKey\" \"{key_hex}\"\n}}\n}}");
         let archive = zip_bytes(&[("config.vdf", vdf.as_bytes()), ("43_99.manifest", &blob)]);
-        let server = FakeHttpServer::spawn(archive);
-        let provider = CommunityCatalogProvider::with_test_sources(
-            dir.0.clone(),
-            options(1024),
-            Vec::new(),
-            vec![server.archive_source()],
-            1024,
-            1024 * 1024,
-        );
+        let server = CatalogServer::start([(INFO, archive)]);
+        let provider = server.archive_provider(&dir);
 
         let outcome = provider.fetch_with_trace(42).unwrap();
 
@@ -1819,15 +1643,15 @@ mod tests {
     /// 快照缺 token 时从 caigamer 补.
     #[test]
     fn community_fills_missing_token_from_caigamer() {
-        let _guard = crate::http_test_guard();
-        let dir = TestDir::new();
+        let _guard = crate::test_http::guard();
+        let dir = tempdir().unwrap();
         // 只写 key 快照, token 快照为空.
         std::fs::write(
-            dir.0.join(DEPOT_KEYS_FILE),
+            dir.path().join(DEPOT_KEYS_FILE),
             format!(r#"{{"43":"{}"}}"#, "ab".repeat(32)),
         )
         .unwrap();
-        std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
+        std::fs::write(dir.path().join(APP_TOKENS_FILE), "{}").unwrap();
 
         // /info/ 返回元数据, /GetAppinfo/ 返回 caigamer 数据. Key 是 VDF 不是裸 hex.
         let appinfo_vdf = r#""appinfo" { "depots" { "43" { "manifests" { "public" { "gid" "99" "size" "100" } } } } }"#;
@@ -1840,18 +1664,10 @@ mod tests {
             key_vdf, appinfo_vdf
         );
         let encrypted = crate::caigamer::rc4(crate::caigamer::RC4_KEY, plain.as_bytes());
-        let server =
-            FakeHttpServer::spawn_with(&[("info", valid_body()), ("GetAppinfo", encrypted)]);
+        let server = CatalogServer::start([(INFO, valid_body()), (APPINFO, encrypted)]);
 
-        let provider = CommunityCatalogProvider::with_test_sources(
-            dir.0.clone(),
-            options(1024),
-            vec![server.source()],
-            Vec::new(),
-            1024,
-            1024,
-        )
-        .with_caigamer(server.caigamer_source());
+        let provider =
+            test_provider(&dir, vec![server.source()]).with_enricher(server.caigamer_source());
 
         let outcome = provider.fetch_with_trace(42).unwrap();
 
@@ -1869,14 +1685,14 @@ mod tests {
     /// 没有 token 时不阻塞, trace 记 NotFound.
     #[test]
     fn community_keeps_going_when_caigamer_has_no_token() {
-        let _guard = crate::http_test_guard();
-        let dir = TestDir::new();
+        let _guard = crate::test_http::guard();
+        let dir = tempdir().unwrap();
         std::fs::write(
-            dir.0.join(DEPOT_KEYS_FILE),
+            dir.path().join(DEPOT_KEYS_FILE),
             format!(r#"{{"43":"{}"}}"#, "ab".repeat(32)),
         )
         .unwrap();
-        std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
+        std::fs::write(dir.path().join(APP_TOKENS_FILE), "{}").unwrap();
 
         // config 里故意不放 app_token.
         let appinfo_vdf = r#""appinfo" { "depots" { "43" { "manifests" { "public" { "gid" "99" "size" "100" } } } } }"#;
@@ -1889,18 +1705,10 @@ mod tests {
             key_vdf, appinfo_vdf
         );
         let encrypted = crate::caigamer::rc4(crate::caigamer::RC4_KEY, plain.as_bytes());
-        let server =
-            FakeHttpServer::spawn_with(&[("info", valid_body()), ("GetAppinfo", encrypted)]);
+        let server = CatalogServer::start([(INFO, valid_body()), (APPINFO, encrypted)]);
 
-        let provider = CommunityCatalogProvider::with_test_sources(
-            dir.0.clone(),
-            options(1024),
-            vec![server.source()],
-            Vec::new(),
-            1024,
-            1024,
-        )
-        .with_caigamer(server.caigamer_source());
+        let provider =
+            test_provider(&dir, vec![server.source()]).with_enricher(server.caigamer_source());
 
         let outcome = provider.fetch_with_trace(42).unwrap();
 
@@ -1919,15 +1727,15 @@ mod tests {
     /// 快照缺 key 时从 CatMisteam 的 lua 补.
     #[test]
     fn community_fills_missing_depot_key_from_catmisteam() {
-        let _guard = crate::http_test_guard();
-        let dir = TestDir::new();
+        let _guard = crate::test_http::guard();
+        let dir = tempdir().unwrap();
         let body = br#"{"status":"success","data":{"42":{"depots":{"43":{"manifests":{"public":{"gid":"99","download":"100"}}},"44":{"manifests":{"public":{"gid":"88","download":"90"}}}}}}}"#;
         std::fs::write(
-            dir.0.join(DEPOT_KEYS_FILE),
+            dir.path().join(DEPOT_KEYS_FILE),
             format!(r#"{{"43":"{}"}}"#, "ab".repeat(32)),
         )
         .unwrap();
-        std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
+        std::fs::write(dir.path().join(APP_TOKENS_FILE), "{}").unwrap();
 
         let key44 = "ef".repeat(32);
         let lua = format!(
@@ -1935,25 +1743,11 @@ mod tests {
             "cd".repeat(32)
         );
         // /info/ 返回元数据, /lua/ 返回 lua.
-        let server =
-            FakeHttpServer::spawn_with(&[("info", body.to_vec()), ("lua", lua.into_bytes())]);
-        let catmisteam_url = server
-            .template
-            .replace("/info/{app_id}", "/lua/{app_id}.lua");
-        let catmisteam_url: &'static str = Box::leak(catmisteam_url.into_boxed_str());
+        let server = CatalogServer::start([(INFO, body.to_vec()), (LUA, lua.into_bytes())]);
 
-        let provider = CommunityCatalogProvider::with_test_sources(
-            dir.0.clone(),
-            options(1024),
-            vec![server.source()],
-            Vec::new(),
-            1024,
-            1024,
-        )
-        .with_catmisteam(CatmisteamCatalogProvider::with_url(
-            options(1024),
-            catmisteam_url,
-        ));
+        let provider = test_provider(&dir, vec![server.source()]).with_enricher(
+            CatmisteamCatalogProvider::with_url(options(1024), server.template(LUA)),
+        );
 
         let outcome = provider.fetch_with_trace(42).unwrap();
 
@@ -1972,16 +1766,16 @@ mod tests {
     /// 快照缺 key 时从 caigamer 补, 不覆盖已有.
     #[test]
     fn community_fills_missing_depot_key_from_caigamer() {
-        let _guard = crate::http_test_guard();
-        let dir = TestDir::new();
+        let _guard = crate::test_http::guard();
+        let dir = tempdir().unwrap();
         // 元数据声明了 43 和 44, 快照只有 43 的 key.
         let body = br#"{"status":"success","data":{"42":{"depots":{"43":{"manifests":{"public":{"gid":"99","download":"100"}}},"44":{"manifests":{"public":{"gid":"88","download":"90"}}}}}}}"#;
         std::fs::write(
-            dir.0.join(DEPOT_KEYS_FILE),
+            dir.path().join(DEPOT_KEYS_FILE),
             format!(r#"{{"43":"{}"}}"#, "ab".repeat(32)),
         )
         .unwrap();
-        std::fs::write(dir.0.join(APP_TOKENS_FILE), "{}").unwrap();
+        std::fs::write(dir.path().join(APP_TOKENS_FILE), "{}").unwrap();
 
         // caigamer 里两个 key 都有, 43 是旧值不应覆盖.
         let appinfo_vdf = r#""appinfo" { "depots" { "43" { "manifests" { "public" { "gid" "99" "size" "100" } } } "44" { "manifests" { "public" { "gid" "88" "size" "90" } } } } }"#;
@@ -1995,18 +1789,10 @@ mod tests {
             key_vdf, appinfo_vdf
         );
         let encrypted = crate::caigamer::rc4(crate::caigamer::RC4_KEY, plain.as_bytes());
-        let server =
-            FakeHttpServer::spawn_with(&[("info", body.to_vec()), ("GetAppinfo", encrypted)]);
+        let server = CatalogServer::start([(INFO, body.to_vec()), (APPINFO, encrypted)]);
 
-        let provider = CommunityCatalogProvider::with_test_sources(
-            dir.0.clone(),
-            options(1024),
-            vec![server.source()],
-            Vec::new(),
-            1024,
-            1024,
-        )
-        .with_caigamer(server.caigamer_source());
+        let provider =
+            test_provider(&dir, vec![server.source()]).with_enricher(server.caigamer_source());
 
         let outcome = provider.fetch_with_trace(42).unwrap();
 

@@ -15,6 +15,7 @@ members = [
     "crates/stt-host",
     "crates/stt-loader-dwmapi",
     "crates/stt-loader-xinput",
+    "crates/stt-test-support",
 ]
 default-members = [
     "crates/stt-core",
@@ -49,6 +50,7 @@ stt-steamclient = { path = "crates/stt-steamclient", default-features = false }
 stt-store-accel = { path = "crates/stt-store-accel" }
 stt-connect = { path = "crates/stt-connect" }
 stt-update = { path = "crates/stt-update" }
+stt-test-support = { path = "crates/stt-test-support" }
 
 [workspace.lints.rust]
 nonstandard_style = { level = "deny", priority = -2 }

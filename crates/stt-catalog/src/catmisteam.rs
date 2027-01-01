@@ -324,6 +324,7 @@ fn provider_error(detail: impl Into<String>, kind: ProviderErrorKind) -> Catalog
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::{options, CatalogServer, LUA};
 
     #[test]
     fn url_template_points_at_catmisteam_lua() {
@@ -383,11 +384,10 @@ addappid(44,0,"abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
     #[test]
     fn provider_fetches_lua_over_http() {
-        let _guard = crate::http_test_guard();
+        let _guard = crate::test_http::guard();
         let key = "ab".repeat(32);
         let lua = format!("addappid(42)\naddappid(43,0,\"{key}\")\n");
-        let server = FakeLuaServer::spawn(lua.into_bytes());
-        let provider = CatmisteamCatalogProvider::with_url(test_options(), server.template);
+        let (_server, provider) = lua_provider(lua);
         let outcome = provider.fetch_with_trace(42).unwrap();
         assert_eq!(outcome.source, PROVIDER);
         assert_eq!(outcome.bundle.depot_keys[&43], key);
@@ -396,7 +396,7 @@ addappid(44,0,"abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
     #[test]
     fn enricher_fills_missing_keys_only_over_http() {
-        let _guard = crate::http_test_guard();
+        let _guard = crate::test_http::guard();
         let key_existing = "ab".repeat(32);
         let key_new = "ef".repeat(32);
         // 43 已有值不覆盖, 44 缺失才补.
@@ -404,8 +404,7 @@ addappid(44,0,"abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             "addappid(42)\naddappid(43,0,\"{}\")\naddappid(44,0,\"{key_new}\")\n",
             "cd".repeat(32)
         );
-        let server = FakeLuaServer::spawn(lua.into_bytes());
-        let provider = CatmisteamCatalogProvider::with_url(test_options(), server.template);
+        let (_server, provider) = lua_provider(lua);
 
         let mut bundle = CatalogBundle {
             apps: vec![42],
@@ -436,10 +435,9 @@ addappid(44,0,"abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
     #[test]
     fn enricher_records_not_found_when_lua_missing_depot() {
-        let _guard = crate::http_test_guard();
+        let _guard = crate::test_http::guard();
         let lua = format!("addappid(42)\naddappid(99,0,\"{}\")\n", "ab".repeat(32));
-        let server = FakeLuaServer::spawn(lua.into_bytes());
-        let provider = CatmisteamCatalogProvider::with_url(test_options(), server.template);
+        let (_server, provider) = lua_provider(lua);
 
         let mut bundle = CatalogBundle {
             apps: vec![42],
@@ -466,73 +464,11 @@ addappid(44,0,"abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         );
     }
 
-    fn test_options() -> WinHttpGetOptions {
-        WinHttpGetOptions {
-            timeouts: stt_platform::WinHttpTimeouts {
-                resolve_ms: 1_000,
-                connect_ms: 1_000,
-                send_ms: 1_000,
-                receive_ms: 1_000,
-            },
-            max_body_bytes: 64 * 1024,
-        }
-    }
-
-    /// 单连接假 HTTP 服务器, 返回固定 body.
-    struct FakeLuaServer {
-        template: &'static str,
-        thread: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl FakeLuaServer {
-        fn spawn(body: Vec<u8>) -> Self {
-            use std::io::{Read, Write};
-            use std::net::{Shutdown, TcpListener};
-            use std::time::{Duration, Instant};
-
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let template =
-                Box::leak(format!("http://127.0.0.1:{port}/lua/{{app_id}}.lua").into_boxed_str());
-            let thread = std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while Instant::now() < deadline {
-                    let mut stream = match listener.accept() {
-                        Ok((stream, _)) => stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(5));
-                            continue;
-                        }
-                        Err(_) => return,
-                    };
-                    let mut request = [0u8; 4096];
-                    let _ = stream.read(&mut request);
-                    let headers = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    if stream.write_all(headers.as_bytes()).is_ok()
-                        && stream.write_all(&body).is_ok()
-                    {
-                        let _ = stream.shutdown(Shutdown::Both);
-                        return;
-                    }
-                }
-            });
-            Self {
-                template,
-                thread: Some(thread),
-            }
-        }
-    }
-
-    impl Drop for FakeLuaServer {
-        fn drop(&mut self) {
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-        }
+    fn lua_provider(lua: String) -> (CatalogServer, CatmisteamCatalogProvider) {
+        let server = CatalogServer::start([(LUA, lua.into_bytes())]);
+        let provider =
+            CatmisteamCatalogProvider::with_url(options(64 * 1024), server.template(LUA));
+        (server, provider)
     }
 
     #[test]

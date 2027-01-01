@@ -41,6 +41,9 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 sha2 = "0.10"
 tempfile = "3"
 
+[dev-dependencies]
+stt-test-support = { workspace = true }
+
 [build-dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 sha2 = "0.10"

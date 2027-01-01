@@ -641,6 +641,8 @@ dependencies = [
  "serde_json",
  "stt-core",
  "stt-platform",
+ "stt-test-support",
+ "tempfile",
  "thiserror",
  "zip",
 ]
@@ -697,6 +699,7 @@ dependencies = [
  "stt-steamclient",
  "stt-steamui",
  "stt-store-accel",
+ "stt-test-support",
  "stt-update",
  "tempfile",
  "thiserror",
@@ -775,10 +778,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "stt-test-support"
+version = "0.4.0"
+
+[[package]]
 name = "stt-update"
 version = "0.4.0"
 dependencies = [
  "stt-platform",
+ "stt-test-support",
  "tempfile",
  "thiserror",
 ]
