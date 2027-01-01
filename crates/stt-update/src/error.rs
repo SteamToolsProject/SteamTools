@@ -30,6 +30,8 @@ pub enum UpdateError {
     InvalidPe { name: String, reason: String },
     #[error("another update is already in progress")]
     Busy,
+    #[error("{0} 未通过重启校验, 已保留当前文件与 .old 备份, 请核对后再更新")]
+    UnconfirmedBackup(String),
     #[error("io error on {path}: {source}")]
     Io {
         path: PathBuf,

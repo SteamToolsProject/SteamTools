@@ -127,34 +127,26 @@ fn run_inner(steam_root: &Path, fetcher: &dyn Fetcher) -> Result<UpdateOutcome, 
         return Err(UpdateError::NoChecksums);
     }
 
-    let host_spec = &COMPONENTS[0];
-    let host_expected = checksums
-        .get(host_spec.name)
-        .ok_or_else(|| UpdateError::MissingEntry(host_spec.name.to_owned()))?;
-    let host_hash = hash_if_exists(&component_path(steam_root, host_spec.name))?;
-    let host_is_official = host_hash.as_deref() == Some(host_expected);
-    if remote == current && !host_is_official {
-        return Ok(UpdateOutcome::Latest);
-    }
-
     let mut planned: Vec<(&'static ComponentSpec, String)> = Vec::new();
-    if !host_is_official {
-        planned.push((host_spec, host_expected.to_owned()));
-    }
     for spec in &COMPONENTS {
-        if spec.kind != ComponentKind::Loader {
-            continue;
-        }
-        let path = component_path(steam_root, spec.name);
-        if !path.is_file() {
-            continue;
-        }
         let Some(expected) = checksums.get(spec.name) else {
+            if spec.required {
+                return Err(UpdateError::MissingEntry(spec.name.to_owned()));
+            }
             continue;
         };
-        if hash_if_exists(&path)?.as_deref() != Some(expected) {
-            planned.push((spec, expected.to_owned()));
+        let path = component_path(steam_root, spec.name);
+        if spec.kind == ComponentKind::Loader && !path.is_file() {
+            continue;
         }
+        if hash_if_exists(&path)?.as_deref() == Some(expected) {
+            continue;
+        }
+        // 同版本的本地开发宿主沿用现有组件.
+        if spec.kind == ComponentKind::Host && remote == current {
+            return Ok(UpdateOutcome::Latest);
+        }
+        planned.push((spec, expected.to_owned()));
     }
     if planned.is_empty() {
         return Ok(UpdateOutcome::Latest);
@@ -191,8 +183,12 @@ fn run_inner(steam_root: &Path, fetcher: &dyn Fetcher) -> Result<UpdateOutcome, 
         match swap::apply_staged(steam_root, spec, &staged_path, &expected) {
             Ok(()) => files.push(spec.name.to_owned()),
             Err(error) => {
-                state.remove(spec.name);
-                let _ = state::write_state(steam_root, &state);
+                // 替换或回滚未完成时, 保留恢复所需的期望值.
+                let backup = crate::backup_path(steam_root, spec.name);
+                if matches!(backup.try_exists(), Ok(false)) {
+                    state.remove(spec.name);
+                    state::write_state(steam_root, &state)?;
+                }
                 skipped.push(format!("{}:{error}", spec.name));
                 last_error = Some(error.to_string());
             }
@@ -200,7 +196,9 @@ fn run_inner(steam_root: &Path, fetcher: &dyn Fetcher) -> Result<UpdateOutcome, 
     }
 
     if files.is_empty() {
-        let _ = state::remove_state(steam_root);
+        if state.files.is_empty() {
+            state::remove_state(steam_root)?;
+        }
         swap::clear_staging(steam_root);
         swap::cleanup_update_dir(steam_root);
         let reason = last_error.unwrap_or_else(|| skipped.join("; "));

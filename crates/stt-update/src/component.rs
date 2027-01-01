@@ -10,6 +10,7 @@ pub enum ComponentKind {
 pub struct ComponentSpec {
     pub name: &'static str,
     pub kind: ComponentKind,
+    /// 发布清单必须列出该组件.
     pub required: bool,
     pub max_bytes: usize,
     pub required_exports: &'static [&'static str],

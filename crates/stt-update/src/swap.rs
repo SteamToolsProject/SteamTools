@@ -27,51 +27,46 @@ pub fn recover(steam_root: &Path) -> Result<RecoveryReport, UpdateError> {
         let _ = std::fs::remove_file(&legacy);
     }
 
-    let parsed = state::read_state(steam_root)?;
-    if let Some(state) = parsed {
-        for file in &state.files {
-            let Some(spec) = COMPONENTS.iter().find(|spec| spec.name == file.name) else {
-                continue;
-            };
-            let target = component_path(steam_root, spec.name);
-            let backup = backup_path(steam_root, spec.name);
-            if hash_if_exists(&target)?.as_deref() == Some(file.sha256.as_str()) {
-                remove_if_exists(&backup)?;
-                report.confirmed.push(spec.name.to_owned());
-            } else if !target.exists() && backup.is_file() {
-                std::fs::rename(&backup, &target).map_err(|source| UpdateError::Io {
-                    path: target.clone(),
-                    source,
-                })?;
-                report.restored.push(spec.name.to_owned());
-            }
-        }
-        state::remove_state(steam_root)?;
-    } else {
-        let path = state_file(steam_root);
-        if path.is_file() {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-
+    let pending = state::read_state(steam_root)?;
+    let has_state = pending.is_some() || try_exists(&state_file(steam_root))?;
+    let mut unresolved = None;
     for spec in &COMPONENTS {
         let target = component_path(steam_root, spec.name);
         let backup = backup_path(steam_root, spec.name);
-        if !backup.is_file() {
+        let record = pending
+            .as_ref()
+            .and_then(|state| state.files.iter().find(|file| file.name == spec.name));
+        if let Some(file) = record {
+            if hash_if_exists(&target)?.as_deref() == Some(file.sha256.as_str()) {
+                remove_if_exists(&backup)?;
+                report.confirmed.push(spec.name.to_owned());
+                continue;
+            }
+        }
+        if !try_exists(&backup)? {
             continue;
         }
-        if target.exists() {
+        // 状态损坏或目标被手动换过时保留两份, 仍继续还原其他缺失的组件.
+        let target_exists = try_exists(&target)?;
+        if !backup.is_file() || (has_state && target_exists) {
+            unresolved.get_or_insert(spec.name);
+        } else if target_exists {
             remove_if_exists(&backup)?;
             report.cleaned += 1;
         } else {
             std::fs::rename(&backup, &target).map_err(|source| UpdateError::Io {
-                path: target.clone(),
+                path: target,
                 source,
             })?;
             report.restored.push(spec.name.to_owned());
         }
     }
-
+    if let Some(name) = unresolved {
+        return Err(UpdateError::UnconfirmedBackup(name.to_owned()));
+    }
+    if has_state {
+        state::remove_state(steam_root)?;
+    }
     clear_staging(steam_root);
     cleanup_update_dir(steam_root);
     Ok(report)
@@ -197,8 +192,15 @@ pub(crate) fn hash_if_exists(path: &Path) -> Result<Option<String>, UpdateError>
     }
 }
 
+fn try_exists(path: &Path) -> Result<bool, UpdateError> {
+    path.try_exists().map_err(|source| UpdateError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 fn remove_if_exists(path: &Path) -> Result<(), UpdateError> {
-    if !path.exists() {
+    if !try_exists(path)? {
         return Ok(());
     }
     let mut last = None;
@@ -332,6 +334,63 @@ mod tests {
         assert_eq!(report.confirmed, vec![spec.name.to_owned()]);
         assert!(!backup_path(root.path(), spec.name).exists());
         assert!(!state_file(root.path()).exists());
+    }
+
+    #[test]
+    fn recovery_keeps_both_versions_until_the_target_is_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let name = host_spec().name;
+        let target = component_path(root, name);
+        let backup = backup_path(root, name);
+        let mut pending = AppliedState::new("v1.0.0");
+        pending.upsert(name, &stt_platform::sha256_bytes(b"updated"));
+        write_state(root, &pending).unwrap();
+        std::fs::write(&target, b"unknown").unwrap();
+        std::fs::write(&backup, b"original").unwrap();
+
+        for _ in 0..2 {
+            assert!(matches!(
+                recover(root),
+                Err(UpdateError::UnconfirmedBackup(file)) if file == name
+            ));
+            assert_eq!(std::fs::read(&target).unwrap(), b"unknown");
+            assert_eq!(std::fs::read(&backup).unwrap(), b"original");
+            assert_eq!(state::read_state(root).unwrap().as_ref(), Some(&pending));
+        }
+        std::fs::write(&target, b"updated").unwrap();
+        assert_eq!(recover(root).unwrap().confirmed, [name]);
+        assert!(!backup.exists());
+        assert!(!state_file(root).exists());
+    }
+
+    #[test]
+    fn broken_state_protects_both_versions_and_other_files_still_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let host = host_spec().name;
+        let other = crate::DWMAPI_FILE_NAME;
+        std::fs::create_dir_all(update_dir(root)).unwrap();
+        std::fs::write(component_path(root, host), b"unknown").unwrap();
+        std::fs::write(backup_path(root, host), b"original").unwrap();
+        std::fs::write(backup_path(root, other), b"restore").unwrap();
+        for text in ["truncated", "tag=v1\nfile stbase.dll=bad"] {
+            std::fs::write(state_file(root), text).unwrap();
+            assert!(matches!(
+                recover(root),
+                Err(UpdateError::UnconfirmedBackup(name)) if name == host
+            ));
+            assert_eq!(
+                std::fs::read(component_path(root, host)).unwrap(),
+                b"unknown"
+            );
+            assert_eq!(std::fs::read(backup_path(root, host)).unwrap(), b"original");
+            assert_eq!(std::fs::read_to_string(state_file(root)).unwrap(), text);
+            assert_eq!(
+                std::fs::read(component_path(root, other)).unwrap(),
+                b"restore"
+            );
+        }
     }
 
     #[test]
