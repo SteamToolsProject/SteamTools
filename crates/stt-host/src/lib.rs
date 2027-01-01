@@ -1189,24 +1189,13 @@ pub fn run_init(steam_root: &Path) -> std::io::Result<()> {
     let channel_on = needs_cef_channel(&state);
     let cef = stt_steamui::wait_cef_debug_hook(channel_on, use_pipe, Duration::from_millis(2000));
 
-    // 旧版 stt_ 前缀的 lua 改回 {appid}.lua, 再加载.
+    // 先恢复中断的脚本变更, 再迁移能确认归属的旧文件.
     let rename = stt_config::migrate_legacy_lua_names(steam_root);
-    if !rename.renamed.is_empty()
-        || !rename.deduped.is_empty()
-        || !rename.displaced.is_empty()
-        || !rename.errors.is_empty()
-    {
+    if !rename.renamed.is_empty() || !rename.errors.is_empty() {
         let detail: Vec<String> = rename
             .renamed
             .iter()
             .map(|(from, to)| format!("{from}->{to}"))
-            .chain(rename.deduped.iter().map(|name| format!("{name}=same")))
-            .chain(
-                rename
-                    .displaced
-                    .iter()
-                    .map(|(from, to)| format!("{from}->{to}")),
-            )
             .chain(rename.errors.iter().map(|e| format!("err={e}")))
             .collect();
         append_host_log(
@@ -2159,6 +2148,23 @@ impl HostPanel {
             ConfigIntent::RemoveApp(_) => {
                 let dlc_only = is_dlc_only_managed(&self.state, &self.steam_root, app_id);
                 let out = remove_from_library(&self.state, &self.steam_root, app_id)?;
+                if out.preserved_count > 0 {
+                    let note = format!(
+                        "AppID {app_id} · 已移除 {} 个脚本，保留 {} 个来源不明或已修改的脚本",
+                        out.removed_count, out.preserved_count
+                    );
+                    push_infobar(
+                        &self.infobars,
+                        UiInfobar::new(
+                            format!("stt-job-{app_id}"),
+                            UiTone::Warning,
+                            "已保留共享脚本",
+                        )
+                        .message(note.clone())
+                        .duration(6000),
+                    );
+                    return Ok(note);
+                }
                 on_library_removed(&self.steam_root, &self.state, app_id);
                 // 条目与在途登记一起清, 只删条目会复活已移除 app.
                 self.clear_dlc_audit(app_id);
@@ -5857,6 +5863,24 @@ mod tests {
         panel.request_dlc_audits(&[730]);
         assert_eq!(audit_rx.try_recv().unwrap().app_id, 730);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_unrecorded_script_reports_preservation() {
+        let root = tempfile::tempdir().unwrap();
+        let (panel, _jobs, _audits) = test_panel(root.path());
+        let dir = root.path().join("config/lua");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("730.lua");
+        fs::write(&path, "-- user script").unwrap();
+        let intent = ConfigIntent::remove_app(730).unwrap();
+        let note = panel.apply_app_intent(&intent, 730).unwrap();
+        assert!(note.contains("已移除 0 个脚本，保留 1 个"));
+        let bars = panel.infobars.lock().unwrap();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].tone, UiTone::Warning);
+        assert_eq!(bars[0].message.as_deref(), Some(note.as_str()));
+        assert_eq!(fs::read(path).unwrap(), b"-- user script");
     }
 
     #[test]
