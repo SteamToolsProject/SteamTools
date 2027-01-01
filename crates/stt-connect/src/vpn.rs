@@ -88,7 +88,6 @@ impl VpnCore {
         self.started = true;
         self.routes.clear();
         self.heartbeat = HeartbeatManager::new();
-        self.negotiator.reset();
         self.negotiator.initialize(
             self.local_node_id,
             self.local_steam_id,
@@ -397,17 +396,8 @@ impl VpnCore {
                         );
                         self.last_heartbeat_sent_ms = now_ms;
                         out.push(VpnAction::ConfigureLocal { ip });
-                        if let Some(data) = payload_data(
-                            VpnMessageType::AddressAnnounce,
-                            &AddressAnnounce {
-                                ip,
-                                node_id: self.local_node_id,
-                            },
-                        ) {
-                            out.push(VpnAction::Broadcast {
-                                data,
-                                reliable: true,
-                            });
+                        if let Some(announce) = self.negotiator.announce_action() {
+                            out.extend(self.convert_negotiation(vec![announce]));
                         }
                         if let Some(data) = self.route_update_data() {
                             out.push(VpnAction::Broadcast {
@@ -440,8 +430,8 @@ impl VpnCore {
             for (node_id, ip) in self.heartbeat.expire(now_ms as i64) {
                 if self.routes.get(&ip).map(|route| route.node_id) == Some(node_id) {
                     self.routes.remove(&ip);
+                    self.negotiator.mark_ip_unused(ip);
                 }
-                self.negotiator.mark_ip_unused(ip);
             }
         }
         out
@@ -523,6 +513,7 @@ impl VpnCore {
             .collect();
         for existing_ip in stale {
             self.routes.remove(&existing_ip);
+            self.negotiator.mark_ip_unused(existing_ip);
         }
         self.routes.insert(
             ip,

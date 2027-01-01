@@ -50,18 +50,19 @@ impl HeartbeatManager {
     ) {
         if let Some(node) = self.by_node.get_mut(&heartbeat.node_id) {
             node.last_heartbeat_ms = now_ms;
+            if node.ip != heartbeat.ip && !node.is_local {
+                self.move_node(heartbeat.node_id, heartbeat.ip);
+            }
             return;
         }
-        let info = NodeInfo {
-            node_id: heartbeat.node_id,
+        self.register_node(
+            heartbeat.node_id,
             peer_id,
-            ip: heartbeat.ip,
-            last_heartbeat_ms: now_ms,
-            name: peer_name.to_owned(),
-            is_local: false,
-        };
-        self.by_ip.insert(info.ip, info.node_id);
-        self.by_node.insert(info.node_id, info);
+            heartbeat.ip,
+            peer_name,
+            now_ms,
+            false,
+        );
     }
 
     pub fn register_node(
@@ -81,14 +82,34 @@ impl HeartbeatManager {
             name: name.to_owned(),
             is_local,
         };
-        self.by_ip.insert(ip, node_id);
+        self.unregister_node(node_id);
         self.by_node.insert(node_id, info);
+        self.by_ip.insert(ip, node_id);
+    }
+
+    fn move_node(&mut self, node_id: NodeId, ip: u32) {
+        let Some(node) = self.by_node.get_mut(&node_id) else {
+            return;
+        };
+        if self.by_ip.get(&node.ip) == Some(&node_id) {
+            self.by_ip.remove(&node.ip);
+        }
+        node.ip = ip;
+        self.by_ip.insert(ip, node_id);
+    }
+
+    fn remove_node(&mut self, node_id: NodeId) -> Option<u32> {
+        let ip = self.by_node.remove(&node_id)?.ip;
+        // 仲裁后旧租约还可能存在, 不能清掉胜者的地址.
+        if self.by_ip.get(&ip) != Some(&node_id) {
+            return None;
+        }
+        self.by_ip.remove(&ip);
+        Some(ip)
     }
 
     pub fn unregister_node(&mut self, node_id: NodeId) {
-        if let Some(info) = self.by_node.remove(&node_id) {
-            self.by_ip.remove(&info.ip);
-        }
+        self.remove_node(node_id);
     }
 
     /// 回收租约过期的远端节点, 返回 (node_id, ip).
@@ -101,9 +122,8 @@ impl HeartbeatManager {
             .collect();
         let mut out = Vec::with_capacity(expired.len());
         for node in expired {
-            if let Some(info) = self.by_node.remove(&node) {
-                self.by_ip.remove(&info.ip);
-                out.push((node, info.ip));
+            if let Some(ip) = self.remove_node(node) {
+                out.push((node, ip));
             }
         }
         out
@@ -127,15 +147,16 @@ impl HeartbeatManager {
         if existing == sender_node {
             return None;
         }
+        // 首次心跳之前没有租约, 不把地址指向节点表外的发送方.
+        let sender = self.by_node.get(&sender_node)?;
         if existing.has_priority(&sender_node) {
-            let loser = self.by_node.get(&sender_node)?.peer_id;
             return Some(ConflictResolution {
-                loser_peer_id: loser,
+                loser_peer_id: sender.peer_id,
                 winner_node_id: existing,
             });
         }
         let loser_peer_id = self.by_node.get(&existing)?.peer_id;
-        self.by_ip.insert(source_ip, sender_node);
+        self.move_node(sender_node, source_ip);
         Some(ConflictResolution {
             loser_peer_id,
             winner_node_id: sender_node,
@@ -164,6 +185,11 @@ mod tests {
         let entries: Vec<_> = hb.nodes().collect();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].last_heartbeat_ms, 500);
+        hb.handle_heartbeat(&Heartbeat { ip: 2, ..payload }, 10, "a", 600);
+        assert_eq!(hb.find_node_by_ip(0x0A00_0001), None);
+        assert_eq!(hb.find_node_by_ip(2), Some(node(1)));
+        assert!(hb.detect_conflict(2, node(9)).is_none());
+        assert_eq!(hb.find_node_by_ip(2), Some(node(1)));
     }
 
     #[test]
@@ -186,5 +212,23 @@ mod tests {
         assert_eq!(resolution.winner_node_id, node(9));
         assert_eq!(resolution.loser_peer_id, 11);
         assert_eq!(hb.find_node_by_ip(0x0A00_0001), Some(node(9)));
+        hb.unregister_node(node(1));
+        assert_eq!(hb.find_node_by_ip(0x0A00_0001), Some(node(9)));
+        assert_eq!(hb.find_node_by_ip(0x0A00_0009), None);
+        hb.unregister_node(node(9));
+        assert_eq!(hb.find_node_by_ip(0x0A00_0001), None);
+    }
+
+    #[test]
+    fn replacing_or_expiring_a_node_keeps_the_current_mapping() {
+        let mut hb = HeartbeatManager::new();
+        hb.register_node(node(1), 1, 1, "a", 0, false);
+        hb.register_node(node(1), 1, 2, "a", 0, false);
+        assert_eq!(hb.find_node_by_ip(1), None);
+        hb.register_node(node(2), 2, 2, "b", 10, false);
+        assert!(hb.expire(LEASE_EXPIRY_MS).is_empty());
+        assert_eq!(hb.find_node_by_ip(2), Some(node(2)));
+        assert_eq!(hb.nodes().count(), 1);
+        assert_eq!(hb.expire(LEASE_EXPIRY_MS + 10), [(node(2), 2)]);
     }
 }

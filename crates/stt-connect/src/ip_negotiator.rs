@@ -51,7 +51,6 @@ pub enum NegotiationAction {
 #[derive(Debug)]
 pub struct IpNegotiator {
     local_node_id: NodeId,
-    local_peer_id: u64,
     base_ip: u32,
     subnet_mask: u32,
     state: NegotiationState,
@@ -67,7 +66,6 @@ impl IpNegotiator {
     pub fn new() -> Self {
         Self {
             local_node_id: NodeId::from_bytes([0u8; 32]),
-            local_peer_id: 0,
             base_ip: 0,
             subnet_mask: 0,
             state: NegotiationState::Idle,
@@ -83,12 +81,11 @@ impl IpNegotiator {
     pub fn initialize(
         &mut self,
         local_node_id: NodeId,
-        local_peer_id: u64,
+        _local_peer_id: u64,
         base_ip: u32,
         subnet_mask: u32,
     ) {
         self.local_node_id = local_node_id;
-        self.local_peer_id = local_peer_id;
         self.base_ip = base_ip;
         self.subnet_mask = subnet_mask;
         self.reset();
@@ -147,21 +144,11 @@ impl IpNegotiator {
         if now_ms.saturating_sub(started) < PROBE_TIMEOUT_MS {
             return None;
         }
-        let mut can_claim = true;
-        let mut force_release_to = Vec::new();
-        let conflicts = std::mem::take(&mut self.conflicts);
-        for conflict in conflicts {
-            if now_ms as i64 - conflict.last_heartbeat_ms >= HEARTBEAT_EXPIRY_MS {
-                continue;
-            }
-            if self.local_node_id.has_priority(&conflict.node_id) {
-                force_release_to.push(conflict.peer_id);
-            } else {
-                can_claim = false;
-                break;
-            }
-        }
-        if can_claim {
+        let can_claim = self.conflicts.drain(..).all(|conflict| {
+            (now_ms as i64).saturating_sub(conflict.last_heartbeat_ms) >= HEARTBEAT_EXPIRY_MS
+                || self.local_node_id.has_priority(&conflict.node_id)
+        });
+        if can_claim && !self.used_ips.contains(&self.candidate_ip) {
             let ip = self.candidate_ip;
             self.state = NegotiationState::Stable;
             self.local_ip = ip;
@@ -283,28 +270,25 @@ impl IpNegotiator {
         let bytes = self.local_node_id.as_bytes();
         let mut hash = bytes[31] as u32 | ((bytes[30] as u32) << 8) | ((bytes[29] as u32) << 16);
         hash = (hash.wrapping_add(offset)) & 0x00FF_FFFF;
-        let mut max_hosts = (!self.subnet_mask).saturating_sub(1);
-        if max_hosts == 0 {
-            max_hosts = 1;
-        }
-        let host_part = (hash % max_hosts) + 1;
+        let host_part = (hash % self.max_hosts()) + 1;
         (self.base_ip & self.subnet_mask) | host_part
     }
 
+    fn max_hosts(&self) -> u32 {
+        (!self.subnet_mask).saturating_sub(1).max(1)
+    }
+
     fn find_next_available(&self, start_ip: u32) -> u32 {
-        let mut max_hosts = (!self.subnet_mask).saturating_sub(1);
-        if max_hosts == 0 {
-            max_hosts = 1;
-        }
+        let max_hosts = self.max_hosts();
         let mut host_part = start_ip & !self.subnet_mask;
-        if host_part == 0 || host_part >= max_hosts {
+        if host_part == 0 || host_part > max_hosts {
             host_part = 1;
         }
         let mut candidate = (self.base_ip & self.subnet_mask) | host_part;
         let mut attempts = 0;
         while self.used_ips.contains(&candidate) && attempts < max_hosts {
             host_part = host_part.wrapping_add(1);
-            if host_part >= max_hosts {
+            if host_part > max_hosts {
                 host_part = 1;
             }
             candidate = (self.base_ip & self.subnet_mask) | host_part;
@@ -342,6 +326,21 @@ mod tests {
         };
         assert_eq!(req.ip & 0xFF00_0000, 0x0A00_0000);
         assert_eq!(n.state(), NegotiationState::Probing);
+    }
+
+    #[test]
+    fn final_host_is_usable_and_a_full_subnet_is_not_claimed() {
+        let mut n = IpNegotiator::new();
+        n.initialize(node(0), 1, 0, 0xffff_fffc);
+        n.mark_ip_used(1);
+        n.start(0);
+        assert_eq!(n.candidate_ip(), 2);
+        n.mark_ip_used(2);
+        n.check_timeout(PROBE_TIMEOUT_MS);
+        assert_eq!(n.state(), NegotiationState::Probing);
+        n.mark_ip_unused(1);
+        n.start(1000);
+        assert_eq!(n.candidate_ip(), 1);
     }
 
     #[test]
