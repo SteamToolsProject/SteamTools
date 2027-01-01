@@ -9,7 +9,6 @@ use stt_core::{AppId, CatalogBundle, DepotId};
 use stt_platform::WinHttpGetOptions;
 
 use crate::catalog_dlc::{expand_dlcs, CatalogDlcMode, DlcExpandOptions, DlcExpandReport};
-use crate::default_lua_dir;
 use crate::error::{ConfigError, Result};
 use crate::tools::ToolId;
 use crate::ConfigState;
